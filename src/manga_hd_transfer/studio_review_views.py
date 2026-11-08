@@ -771,10 +771,21 @@ class RegionSelectView(QGraphicsView):
         return max(0,min(self._pix.width()-1,int(round(x)))),max(0,min(self._pix.height()-1,int(round(y))))
 
     def set_interaction_mode(self,mode:str):
+        was_brushing=self._brush_last is not None
         key=str(mode or "selection").strip().lower()
         self._interaction_mode="brush" if key=="brush" else "selection"
         self._brush_last=None; self._brush_right=False
+        self._panning=False; self._pan_last=None; self._start=None
         self.viewport().setCursor(Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)
+        if was_brushing:
+            self.brush_stroke_finished.emit()
+
+    def focusOutEvent(self,event):
+        self._panning=False; self._pan_last=None
+        if self._brush_last is not None:
+            self._brush_last=None; self._brush_right=False
+            self.brush_stroke_finished.emit()
+        super().focusOutEvent(event)
 
     def interaction_mode(self)->str: return str(self._interaction_mode)
     def set_brush_size(self,value:int): self._brush_size=max(2,min(320,int(value)))
@@ -976,6 +987,16 @@ class RegionSelectView(QGraphicsView):
         event.accept()
 
     def mouseMoveEvent(self,event):
+        # A release outside the window, focus change or native tooltip can
+        # swallow mouseReleaseEvent. Never keep a stale pan/brush gesture alive
+        # once the physical button has been released.
+        buttons=event.buttons()
+        if self._panning and not (buttons & (Qt.MouseButton.MiddleButton | Qt.MouseButton.RightButton)):
+            self._panning=False; self._pan_last=None
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)
+        if self._brush_last is not None and not (buttons & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton)):
+            self._brush_last=None; self._brush_right=False
+            self.brush_stroke_finished.emit()
         if self._panning and self._pan_last is not None:
             now=event.position().toPoint(); delta=now-self._pan_last; self._pan_last=now; self.horizontalScrollBar().setValue(self.horizontalScrollBar().value()-delta.x()); self.verticalScrollBar().setValue(self.verticalScrollBar().value()-delta.y()); event.accept(); return
         if not self._editable:

@@ -126,6 +126,7 @@ class RegionCompositeDialog(QDialog):
         self._preview_dirty=set()
         self._preview_versions={}
         self._tile_counts={}
+        self._brush_count_dirty=set()
         self._brush_counts={"transparent_pixels":0,"hole_pixels":0,"restore_pixels":0,"union_pixels":0}
         self._preview_timer=QTimer(self); self._preview_timer.setSingleShot(True)
         # UI was creating stale QThreads at 60Hz even while a drag invalidated
@@ -166,6 +167,11 @@ class RegionCompositeDialog(QDialog):
         cn_card=QFrame(); cn_card.setObjectName("card"); cnl=QVBoxLayout(cn_card); cnl.setContentsMargins(6,6,6,6); cnl.setSpacing(4)
         cn_title=QLabel("旧版中文 · SOURCE 配准参考"); cn_title.setObjectName("sectionTitle"); cn_title.setWordWrap(True); cnl.addWidget(cn_title)
         self.source_view=RegionSelectView(self.source_path,editable=False,parent=self); self.source_view.setMinimumHeight(120); cnl.addWidget(self.source_view,1)
+        from .reference_hover_preview import ReferenceHoverPreview
+        jp_title.setText("高清日文原图 · TARGET 参考\n悬停放大")
+        cn_title.setText("旧版中文 · SOURCE 配准参考\n悬停放大")
+        self._reference_hovers = [ReferenceHoverPreview(self.jp_view, "日文 TARGET"),
+                                  ReferenceHoverPreview(self.source_view, "中文 SOURCE")]
         refs.addWidget(jp_card); refs.addWidget(cn_card); refs.setSizes([320,320])
 
         current_card=QFrame(); current_card.setObjectName("card"); current_card.setMinimumWidth(320); current_card.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding)
@@ -436,6 +442,7 @@ class RegionCompositeDialog(QDialog):
     def _pending_brush_pixels(self)->int:
         if not hasattr(self,"_brush_transparent"):
             return 0
+        self._update_dirty_brush_counts()
         return int(self._brush_counts["union_pixels"])
 
     def _invalidate_ocr_binding(self, *, keep_user_text:bool=False):
@@ -608,7 +615,7 @@ class RegionCompositeDialog(QDialog):
             preview[active]=np.rint(base[active].astype(np.float32)*.55+np.array([210,60,220])*.45).astype(np.uint8)
         else:
             under=self._source_tile(key)
-            preview,_patch=compose_reveal_patch(base,under,tr,ho,transparent_feather_px=int(self.brush_feather.value()),transparent_opacity=float(self.brush_opacity.value())/100.0,target_bgr=self._brush_target[y0:y1,x0:x1] if self._brush_target is not None else None,verified_white_mask=self._brush_white[y0:y1,x0:x1] if getattr(self,"_brush_white",None) is not None else None,restore_mask=restore,target_text_mask=self._brush_text_mask[y0:y1,x0:x1] if self._brush_text_mask is not None else None)
+            preview,_patch=compose_reveal_patch(base,under,tr,ho,glyph_scale=min(1.,1152./max(self._brush_base.shape[:2])),transparent_feather_px=int(self.brush_feather.value()),transparent_opacity=float(self.brush_opacity.value())/100.0,target_bgr=self._brush_target[y0:y1,x0:x1] if self._brush_target is not None else None,verified_white_mask=self._brush_white[y0:y1,x0:x1] if getattr(self,"_brush_white",None) is not None else None,restore_mask=restore,target_text_mask=self._brush_text_mask[y0:y1,x0:x1] if self._brush_text_mask is not None else None)
         rgb=cv2.cvtColor(preview,cv2.COLOR_BGR2RGB); hh,ww=rgb.shape[:2]
         q=QImage(rgb.data,ww,hh,int(rgb.strides[0]),QImage.Format.Format_RGB888).copy(); pix=QPixmap.fromImage(q)
         if item is None:
@@ -616,8 +623,9 @@ class RegionCompositeDialog(QDialog):
         else: item.setPixmap(pix)
         item.setPos(x0,y0)
 
-    def _refresh_brush_tiles(self,keys):
-        keys=set(keys or [])
+    def _update_dirty_brush_counts(self):
+        keys = set(self._brush_count_dirty)
+        self._brush_count_dirty.clear()
         for key in keys:
             x0,y0,x1,y1=self._tile_bounds(key)
             counts=brush_mask_counts(self._brush_transparent[y0:y1,x0:x1],self._brush_hole[y0:y1,x0:x1],self._brush_restore[y0:y1,x0:x1])
@@ -626,16 +634,23 @@ class RegionCompositeDialog(QDialog):
                 self._brush_counts[name]+=value-previous.get(name,0)
             if counts["union_pixels"]: self._tile_counts[key]=counts
             else: self._tile_counts.pop(key,None)
+
+    def _refresh_brush_tiles(self,keys):
+        keys=set(keys or [])
+        if getattr(self, "_lama_repair_active", False):
+            self._preview_epoch += 1
+        self._brush_count_dirty.update(keys)
+        for key in keys:
             self._preview_versions[key]=self._preview_versions.get(key,0)+1
             self._preview_dirty.add(key)
-        if self._lama_repair_active:
-            self._preview_epoch+=1;self._preview_timer.stop()
-            self._preview_dirty.difference_update(keys)
-            for key in keys: self._refresh_brush_tile(key)
-        elif self._preview_dirty and not self._preview_timer.isActive(): self._preview_timer.start()
-        self._update_brush_controls()
+        if self._preview_dirty and not self._preview_timer.isActive(): self._preview_timer.start()
+        if not self._brush_stroke_tiles:
+            self._update_dirty_brush_counts()
+            self._update_brush_controls()
 
     def _flush_brush_preview(self):
+        self._update_dirty_brush_counts()
+        self._update_brush_controls()
         if self._lama_repair_active:
             keys=set(self._preview_dirty);self._preview_dirty.clear()
             for key in keys:self._refresh_brush_tile(key)
@@ -679,7 +694,7 @@ class RegionCompositeDialog(QDialog):
                 local,_patch=compose_reveal_patch(
                     base[by0:by1,bx0:bx1],under[by0:by1,bx0:bx1],
                     tr[by0:by1,bx0:bx1],ho[by0:by1,bx0:bx1],
-                    transparent_feather_px=feather,transparent_opacity=opacity,
+                    transparent_feather_px=feather,transparent_opacity=opacity,glyph_scale=min(1.,1152./max(shape)),
                     target_bgr=target[by0:by1,bx0:bx1] if target is not None else None,
                     verified_white_mask=white[by0:by1,bx0:bx1] if white is not None else None,
                     restore_mask=restore[by0:by1,bx0:bx1],
@@ -717,8 +732,8 @@ class RegionCompositeDialog(QDialog):
         def finished():
             self._preview_worker=None
             if self._preview_dirty: self._preview_timer.start()
-        worker.done.connect(done); worker.failed.connect(failed)
-        worker.finished.connect(finished); worker.finished.connect(worker.deleteLater); worker.start()
+        worker.done.connect(done, Qt.ConnectionType.QueuedConnection); worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection); worker.finished.connect(worker.deleteLater); worker.start()
 
     def _refresh_all_brush_tiles(self):
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
@@ -834,6 +849,7 @@ class RegionCompositeDialog(QDialog):
         self.cancel_repair_preview_btn.hide()
         self._preview_epoch+=1; self._preview_dirty.clear(); self._preview_timer.stop()
         self._tile_counts.clear()
+        self._brush_count_dirty.clear()
         self._brush_counts={"transparent_pixels":0,"hole_pixels":0,"restore_pixels":0,"union_pixels":0}
         if final_path is not None and final_path.exists():
             image=cv2.imread(str(final_path),cv2.IMREAD_COLOR)
@@ -909,7 +925,7 @@ class RegionCompositeDialog(QDialog):
                 diag.update(smooth)
                 repair_diag.update(diag)
                 return result,diag
-        _preview,patch=compose_reveal_patch(snapshot["base"],under,tr,ho,transparent_feather_px=snapshot["feather"],transparent_opacity=snapshot["opacity"],target_bgr=snapshot["target"],verified_white_mask=snapshot.get("white"),restore_mask=restore,inpaint_callback=inpaint,target_text_mask=repair_text_mask,repair_full_selection=bool(snapshot.get('repair_outlined_background')))
+        _preview,patch=compose_reveal_patch(snapshot["base"],under,tr,ho,glyph_scale=min(1.,1152./max(snapshot["shape"])),transparent_feather_px=snapshot["feather"],transparent_opacity=snapshot["opacity"],target_bgr=snapshot["target"],verified_white_mask=snapshot.get("white"),restore_mask=restore,inpaint_callback=inpaint,target_text_mask=repair_text_mask,repair_full_selection=bool(snapshot.get('repair_outlined_background')))
         if cv2.countNonZero(patch[:,:,3])<=0:
             raise ValueError("笔触内没有可安全揭示的黑灰文字或可清除的日文；长直线和画面内容会被保护。请覆盖完整字形，或使用显式挖孔工具。")
         counts=brush_mask_counts(tr,ho,restore); kinds=[]
@@ -1002,6 +1018,9 @@ class RegionCompositeDialog(QDialog):
             records.append((key,before,after))
         if records:
             self._brush_history.append(records);self._brush_redo_stack.clear();self._refresh_brush_tiles(keys)
+            # Repair selections use a cheap tint, so show the completed range
+            # immediately instead of waiting for the ordinary brush debounce.
+            self._flush_brush_preview()
             self.selection_status.setText("已添加修复范围 · 可继续框选多处；粉色范围将一起修复。")
 
     def _repair_outlined_background(self):
@@ -1053,7 +1072,7 @@ class RegionCompositeDialog(QDialog):
             self._commit_worker=None;self._link_state.applying=False
             self.target_view.setEnabled(True);self._region_inspector.setEnabled(True)
             self._update_brush_controls()
-        worker.done.connect(done);worker.failed.connect(failed);worker.finished.connect(finished)
+        worker.done.connect(done, Qt.ConnectionType.QueuedConnection);worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection);worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(worker.deleteLater);worker.start()
 
     def _cancel_repair_preview(self):
@@ -1104,7 +1123,7 @@ class RegionCompositeDialog(QDialog):
             self.target_view.setEnabled(True); self._region_inspector.setEnabled(True)
             self._update_brush_controls()
             if succeeded and after_commit is not None: QTimer.singleShot(0,after_commit)
-        worker.done.connect(done); worker.failed.connect(failed); worker.finished.connect(finished)
+        worker.done.connect(done, Qt.ConnectionType.QueuedConnection); worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection); worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(worker.deleteLater); worker.start()
         return True
 
@@ -1272,7 +1291,7 @@ class RegionCompositeDialog(QDialog):
             self.ocr_btn.setEnabled(True); self.ocr_btn.setText("识别当前选区")
             self._update_region_action_state()
 
-        worker.done.connect(done); worker.failed.connect(failed); worker.finished.connect(finished); worker.finished.connect(worker.deleteLater)
+        worker.done.connect(done, Qt.ConnectionType.QueuedConnection); worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection); worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection); worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _row(self, *, selection_spec:dict[str,Any]|None=None, selection_box:list[int]|None=None, tool_key:str|None=None)->dict[str,Any]:
@@ -1353,18 +1372,20 @@ class RegionCompositeDialog(QDialog):
                 self._trace_region("region_apply_succeeded",{"tool":key,"target_bbox":box,"applied_count":self._applied})
             except Exception as exc:
                 self._trace_region("region_apply_failed",{"tool":key,"target_bbox":box,"reason":str(exc)})
-                QMessageBox.critical(self,"区域工具应用失败",str(exc))
+                self.selection_status.setText(f"区域工具未提交：{exc}")
+                notify(self, str(exc), "warning")
 
         def failed(message):
             detail=str(message or "区域处理失败").strip()
             self._trace_region("region_apply_failed",{"tool":key,"target_bbox":box,"reason":detail})
-            QMessageBox.critical(self,"区域工具应用失败",detail)
+            self.selection_status.setText(f"区域工具未提交：{detail.splitlines()[0]}")
+            notify(self, detail.splitlines()[0], "warning")
 
         def finished():
-            self._commit_worker=None; self._link_state.applying=False; self.apply_btn.setText(old_text); self._update_region_action_state()
             self.target_view.setEnabled(True); self._region_inspector.setEnabled(True)
+            self._commit_worker=None; self._link_state.applying=False; self.apply_btn.setText(old_text); self._update_region_action_state()
 
-        worker.done.connect(done); worker.failed.connect(failed); worker.finished.connect(finished); worker.finished.connect(worker.deleteLater)
+        worker.done.connect(done, Qt.ConnectionType.QueuedConnection); worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection); worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection); worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def applied_count(self)->int: return int(self._applied)

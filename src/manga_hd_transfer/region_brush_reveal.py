@@ -277,7 +277,21 @@ def _compact_text_components(candidate: np.ndarray, *, core: np.ndarray | None =
     return keep[labels]
 
 
-def _source_text_ink_layer(source_bgr: np.ndarray, *, scope: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def _light_text_mask(image: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compact neutral light strokes on dark paper, excluding broad white fills."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    dark = cv2.morphologyEx(gray, cv2.MORPH_OPEN, np.ones((31, 31), np.uint8))
+    contrast = gray.astype(np.int16) - dark.astype(np.int16)
+    neutral = image.max(axis=2).astype(np.int16) - image.min(axis=2).astype(np.int16) <= 24
+    dark_context = cv2.blur((gray <= 160).astype(np.float32), (41, 41)) >= .80
+    core = neutral & dark_context & (gray >= 190) & (dark <= 140) & (contrast >= 60)
+    strong = _compact_text_components(core)
+    near = cv2.dilate(strong, np.ones((3, 3), np.uint8)) > 0
+    candidate = neutral & near & (contrast >= 16) & (dark <= 140)
+    return _compact_text_components(candidate, core=strong), dark
+
+
+def _source_text_ink_layer(source_bgr: np.ndarray, *, scope: np.ndarray | None = None, glyph_scale: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
     """Extract compact black/grey SOURCE lettering and proven printed rims.
 
     The SOURCE may be colour artwork, so a global ``pixel < white`` threshold
@@ -385,9 +399,28 @@ def _source_text_ink_layer(source_bgr: np.ndarray, *, scope: np.ndarray | None =
         alpha = np.clip((observed @ direction) / denom, 0.0, 1.0)
         coverage[ys, xs] = alpha
         foreground[ys, xs] = ink_colour
+    light, dark_paper = _light_text_mask(source)
+    light_use = light > 0
+    light_alpha = np.clip(
+        (source_gray.astype(np.float32) - dark_paper) / np.maximum(255.0 - dark_paper, 1.0), 0, 1
+    )
+    coverage[light_use] = light_alpha[light_use]
+    foreground[light_use] = 255.0
     if scope is not None and np.any(scope):
-        from .outlined_text_mask import outlined_source_text_mask
-        glyphs=outlined_source_text_mask(source,scope,(coverage>0).astype(np.uint8)*255)
+        from .outlined_text_mask import outlined_source_text_mask, trim_source_white_backing
+        scale=max(.1,min(1.0,float(glyph_scale)))
+        if scale < .85:
+            small=cv2.resize(source,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+            size=(small.shape[1],small.shape[0])
+            small_scope=cv2.resize(scope,size,interpolation=cv2.INTER_NEAREST)
+            evidence=cv2.resize((coverage>0).astype(np.uint8)*255,size,interpolation=cv2.INTER_NEAREST)
+            glyphs=outlined_source_text_mask(small,small_scope,evidence,min_overlap_fraction=.10)
+            if glyphs is not None:
+                glyphs=cv2.resize(glyphs,(width,height),interpolation=cv2.INTER_NEAREST)
+        else:
+            glyphs=outlined_source_text_mask(source,scope,(coverage>0).astype(np.uint8)*255)
+        if glyphs is not None:
+            glyphs=trim_source_white_backing(source,glyphs,scale=scale)
         if glyphs is not None:
             use=glyphs>0
             coverage[use]=1.0;foreground[use]=source[use]
@@ -408,6 +441,7 @@ def compose_reveal_patch(
     inpaint_callback: Callable[[np.ndarray, np.ndarray], tuple[np.ndarray, dict]] | None = None,
     target_text_mask: np.ndarray | None = None,
     repair_full_selection: bool = False,
+    glyph_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Clean TARGET ink in the stroke, then reveal SOURCE ink over its colour.
 
@@ -418,6 +452,34 @@ def compose_reveal_patch(
         raise ValueError("brush reveal base/underlay shape mismatch")
     if transparent_mask.shape != base_bgr.shape[:2] or hole_mask.shape != base_bgr.shape[:2]:
         raise ValueError("brush reveal mask shape mismatch")
+    # Hole/restore brushes own exact pixels. They need no text segmentation,
+    # outline analysis or inpainting; the old shared path did all of those on
+    # every preview tile even though their output was discarded at the end.
+    support = (transparent_mask > 0) & (hole_mask == 0)
+    if not np.any(transparent_mask) and inpaint_callback is None and not repair_full_selection:
+        shape = base_bgr.shape[:2]
+        if target_bgr is not None and target_bgr.shape != base_bgr.shape:
+            raise ValueError("brush TARGET reference shape mismatch")
+        if verified_white_mask is not None and verified_white_mask.shape != shape:
+            raise ValueError("brush white-bubble authority shape mismatch")
+        if target_text_mask is not None and target_text_mask.shape != shape:
+            raise ValueError("brush TARGET text evidence mask shape mismatch")
+        if restore_mask is not None and restore_mask.shape != shape:
+            raise ValueError("brush restore mask shape mismatch")
+        restored = restore_mask > 0 if restore_mask is not None else np.zeros(shape, bool)
+        if np.any(restored) and target_bgr is None:
+            raise ValueError("brush restore requires original TARGET")
+        active = hole_mask > 0
+        preview = base_bgr.copy()
+        preview[active] = underlay_bgr[active]
+        patch = np.empty((*shape, 4), np.uint8)
+        patch[:, :, :3] = underlay_bgr
+        patch[:, :, 3] = active.astype(np.uint8) * 255
+        if np.any(restored):
+            preview[restored] = target_bgr[restored]
+            patch[restored, :3] = target_bgr[restored]
+            patch[restored, 3] = 255
+        return preview, patch
     alpha = reveal_alpha(
         transparent_mask, hole_mask,
         transparent_feather_px=transparent_feather_px,
@@ -426,8 +488,8 @@ def compose_reveal_patch(
     # Transparent strokes reveal the SOURCE lettering and proven printed white
     # rims, never SOURCE paper/art or coloured lettering.
     # Hole strokes deliberately retain their exact full-underlay semantics.
-    support = (transparent_mask > 0) & (hole_mask == 0)
-    ink, source_foreground = _source_text_ink_layer(underlay_bgr,scope=support.astype(np.uint8)*255)
+    evidence_scope=(np.asarray(transparent_mask)>0)|(np.asarray(hole_mask)>0)
+    ink, source_foreground = _source_text_ink_layer(underlay_bgr,scope=evidence_scope.astype(np.uint8)*255,glyph_scale=glyph_scale)
     # A small bright-background stroke may not contain enough of an outlined
     # run to establish its rim again. Keep the rim already present in both the
     # reviewed result and SOURCE instead of erasing it using old TARGET ink.
@@ -486,6 +548,9 @@ def compose_reveal_patch(
                    | ((base_max.astype(np.int16)-base_min.astype(np.int16) <= 25)
                       & (base_paper.astype(np.int16)-base_max.astype(np.int16) >= 8)))
     clear = (target_text & support & remaining_target & current_ink).astype(np.uint8) * 255
+    light_target, _ = _light_text_mask(reference)
+    light_current, _ = _light_text_mask(working)
+    clear[(light_target > 0) & (light_current > 0) & support & remaining_target] = 255
     # A manual transparent brush explicitly authorises TARGET ink cleanup.
     # The old SOURCE-ink prerequisite made a Japanese glyph return unchanged
     # when the paired Chinese area happened to be blank or offset.
@@ -604,8 +669,33 @@ def compose_reveal_patch(
             replacement[white_damage] = repaired[white_damage]
         publish_alpha = np.where(white_damage, alpha, publish_alpha)
     publish_alpha=np.where(preserve_rim,0,publish_alpha)
-    replacement = np.where((hole_mask > 0)[:, :, None], underlay_bgr, replacement)
-    alpha = np.where(hole_mask > 0, alpha, publish_alpha).astype(np.uint8)
+    hole_copy_mask=hole_mask>0
+    # A mixed transparent+hole stroke is a text replacement operation. On a
+    # white SOURCE scan, copying every white page pixel through the hole mask
+    # creates a rectangular patch over TARGET's screentone. Keep the exact
+    # SOURCE text/rim near the detected ink, and keep any verified white bubble,
+    # while letting TARGET's repaired background show through broad SOURCE
+    # paper. A pure hole stroke still has exact full-underlay semantics above.
+    if np.any(transparent_mask) and np.any(hole_copy_mask):
+        source_white=(underlay_bgr.min(axis=2)>=230)&(np.ptp(underlay_bgr,axis=2)<=24)
+        rim_near_ink=cv2.dilate(
+            (ink>0).astype(np.uint8),cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9))
+        )>0
+        permitted_white=rim_near_ink
+        if verified_white_mask is not None:
+            permitted_white|=verified_white_mask>0
+        distance_to_transparent=cv2.distanceTransform(
+            (np.asarray(transparent_mask)==0).astype(np.uint8),cv2.DIST_L2,3
+        )
+        mixed_text_area=(distance_to_transparent<=64.0)
+        broad_white=(hole_copy_mask&source_white&~permitted_white&mixed_text_area)
+        # A few deliberately punched white pixels remain exact SOURCE reveals;
+        # only suppress a substantial paper patch tied to the same text lane.
+        threshold=max(1024,int(round(cv2.countNonZero(hole_mask)*0.20)))
+        if int(np.count_nonzero(broad_white))>=threshold:
+            hole_copy_mask &= ~broad_white
+    replacement = np.where(hole_copy_mask[:, :, None], underlay_bgr, replacement)
+    alpha = np.where(hole_copy_mask, alpha, publish_alpha).astype(np.uint8)
     # Restore owns original TARGET pixels even when base already contains a
     # committed Chinese result. Clearing transient reveal masks cannot do this.
     if restore_mask is not None:

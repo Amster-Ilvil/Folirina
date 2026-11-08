@@ -623,6 +623,9 @@ def compose_direct_overlay(
     source_payload[~allowed] = 0
     actual_changed = (np.any(candidate != target_region, axis=2)).astype(np.uint8) * 255
     write_mask = cv2.bitwise_and((write_mask > 0).astype(np.uint8) * 255, actual_changed)
+    # Keep unchanged SOURCE ink in the published foreground. TARGET pixels
+    # that happen to match Chinese ink are removed by later blank-first passes.
+    write_mask = cv2.bitwise_or(write_mask, source_payload)
     diag = dict(diag)
     diag["requested_white_mode"] = requested_white_mode
     diag["target_colored_fill_ratio"] = colored_fill_ratio

@@ -22,10 +22,15 @@ def shadow_free_ink(gray, support):
     mean = cv2.boxFilter(f,-1,(31,31),borderType=cv2.BORDER_REPLICATE)
     variance = np.maximum(0,cv2.boxFilter(f*f,-1,(31,31),borderType=cv2.BORDER_REPLICATE)-mean*mean)
     threshold = mean * (1 + .18 * (np.sqrt(variance)/128 - 1))
-    core = (f < threshold).astype(np.uint8)
+    # A thick solid stroke can occupy the whole statistics window. Sauvola
+    # then lowers its threshold below the stroke itself (even 0 < 0 is false),
+    # punching white islands into original black ink. Absolute dark evidence
+    # is independent of neighbourhood contrast and must survive both gates.
+    solid_ink = f <= 96
+    core = ((f < threshold) | solid_ink).astype(np.uint8)
     # Include one antialias pixel, not a broad shadow halo.
     near = cv2.dilate(core,np.ones((3,3),np.uint8)) > 0
-    near &= f < (mean - 4)
+    near = (near & (f < (mean - 4))) | solid_ink
     ink = empty.copy(); ink[y0:y1,x0:x1] = near
     ink &= use
     return ink

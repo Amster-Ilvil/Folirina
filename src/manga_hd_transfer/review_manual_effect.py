@@ -432,7 +432,7 @@ def _apply_manual_effect_only_review(page_dir: Path, project: dict, overrides: d
     # Only the newly requested TARGET text-clear pixels are updated here.
     clean_base = base.copy()
     if cv2.countNonZero(clear_mask) > 0:
-        cleaned = inpaint_image(target, clear_mask, cfg.inpainting).image
+        cleaned = inpaint_image(target, clear_mask, cfg.inpainting.model_copy(update={"backend": "opencv"})).image
         from .white_bubble_composite import fill_verified_white_under_mask
         cleaned = fill_verified_white_under_mask(target, cleaned, clear_mask, project.get("target_bubbles", []))
         clean_base[clear_mask > 0] = cleaned[clear_mask > 0]

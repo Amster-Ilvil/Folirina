@@ -2160,6 +2160,15 @@ def build_source_direct_container_plan(
             "changed_after_restore": int(changed_after_restore),
             "post_structural_restore": post_structural_restore_diag,
         })
+        # A flattened result can reuse an identical TARGET pixel, but its
+        # editable Chinese foreground cannot omit that pixel. Blank-first
+        # composition clears TARGET later; a difference-only layer would then
+        # expose white pinholes wherever Chinese and Japanese ink coincided.
+        # SOURCE authority has already been clipped to semantic support and
+        # stripped of protected borders/restored structural pixels above.
+        unchanged_source = (local_source_text_mask > 0) & (local_write_mask == 0)
+        local_write_mask = cv2.bitwise_or(local_write_mask, local_source_text_mask)
+        colored_transfer_diag['retained_unchanged_source_pixels'] = int(np.count_nonzero(unchanged_source))
         colored_transfer_diag["source_ink_pixels"] = int(cv2.countNonZero(local_source_text_mask))
         colored_transfer_diag["write_pixels"] = int(cv2.countNonZero(local_write_mask))
         colored_transfer_diag["target_border_preservation"] = target_border_diag

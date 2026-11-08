@@ -6,6 +6,7 @@ from typing import Any, Callable
 import os
 import shutil
 import tempfile
+import filecmp
 
 import cv2
 import numpy as np
@@ -234,6 +235,78 @@ def run_manual_review_transaction(
     finally:
         snapshot.close()
 
+def _try_incremental_brush_review(page_dir, row, previous_rows, overrides, config):
+    """Append an exact brush patch to an already audited manual-only render.
+
+    Older actions remain durable and are replayed normally on undo/redo. Avoid
+    rerunning their detectors and LaMa merely to append one saved raster patch.
+    Complex review routes retain the full compositor as their authority.
+    """
+    if row.get("mode") != "region_brush_reveal" or not row.get("enabled", True):
+        return None
+    rows = as_dict_rows(overrides.get("manual_effect_regions"))
+    if rows[:-1] != previous_rows or not rows or rows[-1] != row:
+        return None
+    if bool(getattr(config.export, "layer_bundle", False)):
+        return None
+    if overrides.get("page_force_action") or overrides.get("accepted_source_units"):
+        return None
+    from .review_manual_effect import _manual_effect_can_overlay_final
+    if not _manual_effect_can_overlay_final(page_dir, overrides):
+        return None
+    # These operations own additional base snapshots and ordering side effects.
+    if any((page_dir / name).exists() for name in (
+        "manual_target_layer_erase_mask.png", "manual_target_layer_restore_mask.png",
+        "manual_force_transfer_mask.png",
+    )):
+        return None
+    required = ("review_applied.json", "project.json", "final_reviewed.png",
+                "manual_effect_transfer_layer.png", "manual_effect_clear_mask.png", "review_base.png")
+    if not all((page_dir / name).is_file() for name in required):
+        return None
+    audit = normalize_review_applied(load_json(page_dir / "review_applied.json"))
+    if audit.get("mode") != "manual_effect_only":
+        return None
+    records = as_dict_rows(audit.get("manual_effect_applied"))
+    successful = {str(r.get("id")) for r in records if r.get("success")}
+    if any(str(r.get("id")) not in successful for r in previous_rows if r.get("enabled", True)):
+        return None
+    project = as_dict(load_json(page_dir / "project.json"))
+    from .review_apply import _has_active_manual_ocr
+    mode = str(as_dict(project.get("meta")).get("transfer_mode", ""))
+    if any(str(owner or "").strip().lower() not in {"", mode} for owner in (
+        row.get("owner_transfer_mode"), overrides.get("owner_transfer_mode"),
+    )):
+        return None
+    if mode == "reletter" or _has_active_manual_ocr(page_dir, mode):
+        return None
+    local = page_dir / "final.png"
+    if not local.is_file() or not filecmp.cmp(local, page_dir / "final_reviewed.png", shallow=False):
+        return None
+    current = cv2.imread(str(page_dir / "final_reviewed.png"), cv2.IMREAD_COLOR)
+    layer_path = page_dir / "manual_effect_transfer_layer.png"
+    layer = cv2.imread(str(layer_path), cv2.IMREAD_UNCHANGED)
+    if current is None or layer is None or layer.shape != (*current.shape[:2], 4):
+        return None
+    from .region_composite import apply_region_action
+    from .review_common import _alpha_over_bgra
+    # The brush branch uses TARGET only for dimensions and never reads SOURCE.
+    rendered, added, _, rec = apply_region_action(
+        current, current, current, project, row, config, page_dir=page_dir,
+    )
+    x0, y0, x1, y1 = rec["target_bbox"]
+    layer[y0:y1, x0:x1] = _alpha_over_bgra(layer[y0:y1, x0:x1], added[y0:y1, x0:x1])
+    write_image(layer_path, layer)
+    final = page_dir / "final_reviewed.png"
+    write_image(final, rendered)
+    rec["diagnostics"]["incremental_commit"] = True
+    audit["manual_effect_applied"] = records + [rec]
+    audit["status"] = overrides.get("status", "reviewed_with_manual_effect")
+    audit["final"] = str(final)
+    save_json(page_dir / "review_applied.json", audit)
+    return commit_reviewed_result(page_dir, final)
+
+
 def commit_manual_effect(
     page_dir: str | Path,
     row: dict[str, Any],
@@ -290,6 +363,7 @@ def commit_manual_effect(
             if mode == "reveal_text" and int(row["reveal_patch_pixels"]) <= 0:
                 raise ValueError("Reveal 补丁为空，拒绝提交。")
 
+        previous_rows = as_dict_rows(overrides.get("manual_effect_regions"))
         rows = []
         duplicate_region_ids: list[str] = []
         for value in as_dict_rows(overrides.get("manual_effect_regions")):
@@ -324,7 +398,11 @@ def commit_manual_effect(
             deduplicated_region_ids=duplicate_region_ids,
         )
 
-        final_reviewed = Path(apply_review_page(page_dir, config))
+        final_reviewed = _try_incremental_brush_review(page_dir, row, previous_rows, overrides, config)
+        incremental = final_reviewed is not None
+        if final_reviewed is None:
+            final_reviewed = Path(apply_review_page(page_dir, config))
+        _trace(trace, "review_render_route", row_id=rid, incremental_brush=incremental)
         _trace(trace, "review_applied", row_id=rid)
 
         final_local = page_dir / "final.png"

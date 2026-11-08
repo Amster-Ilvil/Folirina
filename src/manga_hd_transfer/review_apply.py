@@ -564,7 +564,7 @@ def _apply_mask_replace_review(page_dir: Path, project: dict, cfg: PipelineConfi
     # strokes removed by a manual open-text region also disappear from the base,
     # while the recovered Chinese raster is merged into the transfer layer.
     if cv2.countNonZero(effect_clear_mask) > 0:
-        effect_clean = inpaint_image(target, effect_clear_mask, cfg.inpainting).image
+        effect_clean = inpaint_image(target, effect_clear_mask, cfg.inpainting.model_copy(update={"backend": "opencv"})).image
         from .white_bubble_composite import fill_verified_white_under_mask
         effect_clean = fill_verified_white_under_mask(target, effect_clean, effect_clear_mask, project.get("target_bubbles", []))
         base[effect_clear_mask > 0] = effect_clean[effect_clear_mask > 0]
@@ -1045,7 +1045,7 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
     inpainted[white.clear_mask > 0] = 255
     rendered, effect_layer, effect_clear_mask, effect_applied = _apply_manual_effect_regions(rendered, target, page_dir, project, overrides, cfg)
     if cv2.countNonZero(effect_clear_mask) > 0:
-        effect_clean = inpaint_image(target, effect_clear_mask, cfg.inpainting).image
+        effect_clean = inpaint_image(target, effect_clear_mask, cfg.inpainting.model_copy(update={"backend": "opencv"})).image
         effect_clean = fill_verified_white_under_mask(target, effect_clean, effect_clear_mask, project.get("target_bubbles", []))
         inpainted[effect_clear_mask > 0] = effect_clean[effect_clear_mask > 0]
     rendered, force_layer, force_clear_mask, force_diag = _apply_manual_force_transfer_mask(page_dir, rendered, target, project, cfg)

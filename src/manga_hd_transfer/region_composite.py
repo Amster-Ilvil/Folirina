@@ -88,16 +88,86 @@ def _feather(mask: np.ndarray, amount: int) -> np.ndarray:
     return np.clip(alpha * 255.0, 0, 255).astype(np.uint8)
 
 
+def _semantic_text_scope(project, side, shape, selection, row):
+    """Bound a paper-backed text extraction to saved detector text polygons."""
+    from .registration_geometry import registration_homography
+    gate = np.zeros(shape, np.uint8)
+    for block in project.get(side + '_blocks', []) or []:
+        meta = block.get('meta', {})
+        if meta.get('backend') != 'koharu_layout' or meta.get('layout_label') != 'text' or block.get('confidence', 0) < .8:
+            continue
+        points = np.asarray(block.get('polygon', []), np.float32)
+        if points.ndim != 2 or points.shape[0] < 3:
+            continue
+        if side == 'source':
+            points = cv2.perspectiveTransform(points[None], registration_homography(project))[0]
+            points += [int(row.get('source_offset_x', 0)), int(row.get('source_offset_y', 0))]
+        candidate = np.zeros(shape, np.uint8)
+        cv2.fillPoly(candidate, [np.round(points).astype(np.int32)], 255)
+        area = cv2.countNonZero(candidate)
+        if area and cv2.countNonZero(candidate & selection) >= .70 * area:
+            gate |= candidate
+    # TARGET ruby/ellipsis can extend beyond the detector's main text box.
+    radius = 24 if side == 'target' else 2
+    return cv2.dilate(gate, np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)) & selection
+
+
 def _outlined_source_glyphs(aligned_source: np.ndarray, selection: np.ndarray,
-                           source_mask: np.ndarray) -> np.ndarray | None:
+                           source_mask: np.ndarray, target: np.ndarray | None = None) -> np.ndarray | None:
     """Recover SOURCE glyphs and their printed rim, without the erase halo."""
     from .outlined_text_mask import outlined_source_text_mask
     xa,ya,xb,yb=_roi_bounds(selection,halo=24)
     scope=selection[ya:yb,xa:xb]
     crop=aligned_source[ya:yb,xa:xb]
-    glyphs=outlined_source_text_mask(crop,scope,source_mask[ya:yb,xa:xb])
+    # Glyph-size limits are defined at detector resolution. High-resolution
+    # review pages must use the same scale or whole outlined characters are
+    # rejected while fine screentone strokes remain eligible.
+    scale=min(1.0,1152.0/max(aligned_source.shape[:2]))
+    if scale < .85:
+        small=cv2.resize(crop,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+        small_scope=cv2.resize(scope,(small.shape[1],small.shape[0]),interpolation=cv2.INTER_NEAREST)
+        evidence=cv2.resize(source_mask[ya:yb,xa:xb],(small.shape[1],small.shape[0]),interpolation=cv2.INTER_NEAREST)
+        glyphs=outlined_source_text_mask(small,small_scope,evidence,min_overlap_fraction=.10)
+        if glyphs is not None:
+            glyphs=cv2.resize(glyphs,(crop.shape[1],crop.shape[0]),interpolation=cv2.INTER_NEAREST)
+    else:
+        glyphs=outlined_source_text_mask(crop,scope,source_mask[ya:yb,xa:xb])
     if glyphs is None:return None
     result=np.zeros_like(selection);result[ya:yb,xa:xb]=glyphs
+    result[selection == 0] = 0
+    if target is not None:
+        # A large display glyph can touch a black character silhouette. Recover
+        # its SOURCE component while excluding independently shared TARGET art.
+        gate=selection[ya:yb,xa:xb]>0
+        sg=cv2.cvtColor(crop,cv2.COLOR_BGR2GRAY)
+        tg=cv2.cvtColor(target[ya:yb,xa:xb],cv2.COLOR_BGR2GRAY)
+        dark=((sg<180)&gate&(source_mask[ya:yb,xa:xb]>0)).astype(np.uint8)
+        td=((tg<180)&gate).astype(np.uint8)
+        n,tl,ts,_=cv2.connectedComponentsWithStats(td,8)
+        shared=np.zeros_like(td)
+        boundary=gate & (cv2.erode(gate.astype(np.uint8),np.ones((3,3),np.uint8))==0)
+        for k in range(1,n):
+            comp=tl==k
+            if ts[k,cv2.CC_STAT_AREA]>.08*np.count_nonzero(gate) and np.any(comp&boundary):
+                shared[comp]=255
+        shared=cv2.dilate(shared,np.ones((5,5),np.uint8))>0
+        n,labels,stats,_=cv2.connectedComponentsWithStats(dark,8)
+        local=result[ya:yb,xa:xb]
+        for k in range(1,n):
+            comp=labels==k
+            if (stats[k,cv2.CC_STAT_AREA]<100 or not np.any(comp&shared)
+                    or np.count_nonzero(comp&(local>0))<32):
+                continue
+            core=comp&~shared
+            if np.count_nonzero(core)<100:continue
+            ring=cv2.dilate(core.astype(np.uint8),np.ones((7,7),np.uint8))>0
+            local[core|(ring&(sg>=220)&gate&~shared)]=255
+        result[selection==0]=0
+    # Old translations can put a whole white backing strip behind open text.
+    # Its broad paper must not travel with a transparent glyph. Keep the black
+    # raster and a narrow printed rim; leave counter/background pixels to TARGET.
+    from .outlined_text_mask import trim_source_white_backing
+    result[ya:yb,xa:xb]=trim_source_white_backing(crop,result[ya:yb,xa:xb],scale=scale)
     return result
 
 
@@ -729,24 +799,114 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
         request = deepcopy(row); request["mode"] = "effect_text"
         masks = local_ops.build_manual_effect_masks(source, target, project, request, cfg)
         src_mask = cv2.bitwise_and(np.asarray(masks.source_mask, np.uint8), selection)
-        outlined_source=_outlined_source_glyphs(masks.aligned_source,selection,src_mask)
+        # Manual transparent rectangles must support the same light-on-dark
+        # lettering as the brush. Otherwise a dark balloon has no authority
+        # and commit rolls back after successfully saving preceding strokes.
+        from .region_brush_reveal import _light_text_mask
+        lx,ly,rx,ry=_roi_bounds(selection,halo=64)
+        light_source=np.zeros_like(selection)
+        light_source[ly:ry,lx:rx], _ = _light_text_mask(masks.aligned_source[ly:ry,lx:rx])
+        light_source = cv2.bitwise_and(light_source * 255, selection)
+        src_mask = cv2.bitwise_or(src_mask, light_source)
+        outlined_source=_outlined_source_glyphs(masks.aligned_source,selection,src_mask,target)
         if outlined_source is not None:
             src_mask=outlined_source
+        if outlined_source is None:
+            src_mask = cv2.bitwise_or(src_mask, light_source)
+        source_paper_filtered=False
+        semantic_source = _semantic_text_scope(project, 'source', selection.shape, selection, row)
+        if np.any(semantic_source):
+            semantic_pixels=masks.aligned_source[semantic_source>0]
+            if (np.mean((semantic_pixels.min(1)>=230)&(np.ptp(semantic_pixels,axis=1)<=24))>.45
+                    and np.median(semantic_pixels)>=220):
+                # A partial outlined run on white artwork must not prevent
+                # complete semantic ink recovery (large strokes may merge
+                # with paper and disappear from the paired-difference seed).
+                outlined_source=None
+        if outlined_source is None:
+            xa,ya,xb,yb=_roi_bounds(selection,halo=64)
+            scope=selection[ya:yb,xa:xb]
+            sc=masks.aligned_source[ya:yb,xa:xb]
+            tc=target[ya:yb,xa:xb]
+            use=scope>0
+            if np.any(semantic_source):
+                use &= semantic_source[ya:yb,xa:xb]>0
+            source_white=(sc.min(2)>=230)&(np.ptp(sc,axis=2)<=24)
+            target_neutral=(np.ptp(tc,axis=2)<=24)
+            if (np.mean(source_white[use])>(.45 if np.any(semantic_source) else .65) and np.mean(target_neutral[use])>.70
+                    and (np.any(semantic_source) or np.median(tc[use])<200)):
+                from .region_brush_reveal import _source_text_ink_layer
+                coverage,_foreground=_source_text_ink_layer(sc,scope=scope)
+                semantic_ink=bool(np.any(semantic_source))
+                strong=((sc.max(2)<140)&use&((coverage>.10)|semantic_ink)).astype(np.uint8)
+                n,labels,stats,_=cv2.connectedComponentsWithStats(strong,8)
+                keep=np.zeros(n,np.uint8)
+                minimum=max(6,int(np.count_nonzero(use)*.00015))
+                for k in range(1,n):
+                    if stats[k,cv2.CC_STAT_AREA]>=minimum:keep[k]=1
+                near=cv2.dilate(keep[labels],np.ones((3,3),np.uint8))>0
+                evidence=((coverage>.02)|semantic_ink)&near&use&(sc.max(2)<235)
+                src_mask[:]=0;src_mask[ya:yb,xa:xb]=evidence.astype(np.uint8)*255
+                source_paper_filtered=True
+        diag['source_white_backing_filtered']=source_paper_filtered
+        target_scope = selection
+        semantic_target = _semantic_text_scope(project, 'target', selection.shape, selection, row)
+        if source_paper_filtered and np.any(semantic_source):
+            if np.any(semantic_target):
+                target_scope = semantic_target
+            diag['semantic_paper_backing_scope'] = True
         clear_base = cv2.bitwise_and(np.asarray(masks.target_clear_mask, np.uint8), selection)
         clear, clear_diag = _strengthen_region_transparent_clear_mask(
             target, masks.aligned_source, src_mask, clear_base, selection
         )
-        if outlined_source is not None:
+        target_has_outlined_glyphs=False
+        target_glyphs=np.zeros_like(selection)
+        if cv2.countNonZero(src_mask):
             from .outlined_text_mask import outlined_target_text_mask
             xa,ya,xb,yb=_roi_bounds(selection,halo=24)
-            target_glyphs=outlined_target_text_mask(target[ya:yb,xa:xb],scope=selection[ya:yb,xa:xb])
-            if np.any(target_glyphs):
+            target_crop=target[ya:yb,xa:xb]
+            target_scope_crop=target_scope[ya:yb,xa:xb]
+            scale=min(1.0,1152.0/max(target.shape[:2]))
+            if scale < .85:
+                small=cv2.resize(target_crop,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA)
+                small_scope=cv2.resize(target_scope_crop,(small.shape[1],small.shape[0]),interpolation=cv2.INTER_NEAREST)
+                target_glyph_roi=outlined_target_text_mask(small,scope=small_scope)
+                target_glyph_roi=cv2.resize(target_glyph_roi,(target_crop.shape[1],target_crop.shape[0]),interpolation=cv2.INTER_NEAREST)
+            else:
+                target_glyph_roi=outlined_target_text_mask(target_crop,scope=target_scope_crop)
+            if np.any(target_glyph_roi):
                 # Gray halftone differences near the lane are background, not
                 # Japanese strokes. Prefer proven outlined glyphs to the broad
                 # paired-difference corridor on these textured backgrounds.
-                clear[:]=0;clear[ya:yb,xa:xb]=target_glyphs
+                clear[:]=0;clear[ya:yb,xa:xb]=target_glyph_roi
+                target_glyphs[ya:yb,xa:xb]=target_glyph_roi
                 clear_diag['authority_policy']='outlined_target_glyphs_only'
                 clear_diag['final_target_clear_pixels']=int(np.count_nonzero(clear))
+                target_has_outlined_glyphs=True
+            # Koharu's detector mask can retain small ruby kana that do not
+            # form a large enough white-outline component for the raster
+            # detector. The manually drawn selection remains the write bound.
+            from .outlined_text_mask import trusted_project_text_mask
+            trusted_text=trusted_project_text_mask(project,selection.shape)
+            trusted_text=cv2.bitwise_and(trusted_text,target_scope)
+            trusted_pixels=int(cv2.countNonZero(trusted_text))
+            if trusted_pixels:
+                clear=cv2.bitwise_or(clear,trusted_text)
+                target_glyphs=cv2.bitwise_or(target_glyphs,trusted_text)
+                clear_diag['trusted_project_text_pixels']=trusted_pixels
+                clear_diag['authority_policy']='koharu_foreground_plus_outlined_glyphs'
+                clear_diag['final_target_clear_pixels']=int(cv2.countNonZero(clear))
+        light_target=np.zeros_like(selection)
+        light_target[ly:ry,lx:rx], _ = _light_text_mask(target[ly:ry,lx:rx])
+        if np.count_nonzero(light_source) >= .75 * max(1, np.count_nonzero(src_mask)):
+            # On a dark white-lettering field the generic dark-stroke lane
+            # finds halftone texture instead of Japanese. Only light glyphs
+            # grant cleanup authority in this polarity.
+            clear = cv2.bitwise_and(
+                cv2.dilate(light_target * 255, np.ones((3, 3), np.uint8)), selection
+            )
+        else:
+            clear = cv2.bitwise_or(clear, cv2.bitwise_and(light_target * 255, selection))
         flat_clear = np.zeros_like(clear); flat_domain = np.zeros_like(clear); flat_paper = None
         if cv2.countNonZero(src_mask):
             flat_clear, flat_domain, flat_paper, flat_diag = _manual_flat_colour_clear(target, selection)
@@ -785,8 +945,86 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
         # Re-assert the explicit manual authority boundary after every recovery
         # stage.  This remains a TARGET-background-preserving operation: unlike
         # brush reveal, we do not replace the whole corridor with SOURCE pixels.
-        clear = cv2.bitwise_and(clear, selection)
+        clear = cv2.bitwise_and(clear, target_scope)
+        if target_has_outlined_glyphs and ((source_paper_filtered and np.any(semantic_source)) or np.any(semantic_target)):
+            # Tiny ruby kana may sit beside the main outlined run and be absent
+            # from Koharu's foreground. Recover whole compact ink components;
+            # boundary-connected hair and large illustration components cannot
+            # grant cleanup authority.
+            xa,ya,xb,yb=_roi_bounds(target_scope,halo=1)
+            gray=cv2.cvtColor(target[ya:yb,xa:xb],cv2.COLOR_BGR2GRAY)
+            gate=(semantic_target if np.any(semantic_target) else target_scope)[ya:yb,xa:xb]>0
+            seed=clear[ya:yb,xa:xb]
+            near=cv2.dilate(seed,np.ones((21,21),np.uint8))>0
+            boundary=gate & (cv2.erode(gate.astype(np.uint8),np.ones((3,3),np.uint8))==0)
+            n,labels,stats,_=cv2.connectedComponentsWithStats(((gray<170)&gate).astype(np.uint8),8)
+            extra=np.zeros_like(seed)
+            for k in range(1,n):
+                x,y,bw,bh,area=map(int,stats[k])
+                if not 2<=area<=2000 or max(bw,bh)>100:
+                    continue
+                comp=labels[y:y+bh,x:x+bw]==k
+                if np.any(comp & boundary[y:y+bh,x:x+bw]) or not np.any(comp & near[y:y+bh,x:x+bw]):
+                    continue
+                extra[y:y+bh,x:x+bw][comp]=255
+            extra=cv2.dilate(extra,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(7,7)))
+            seed[:]=cv2.bitwise_or(seed,extra & target_scope[ya:yb,xa:xb])
+            clear_diag['compact_ruby_recovery_pixels']=int(cv2.countNonZero(extra))
+        outlined_neutral = bool(outlined_source is not None and target_has_outlined_glyphs
+            and np.mean(np.ptp(target[selection > 0], axis=1) <= 24) > .95
+            and np.median(target[selection > 0]) < 200)
+        if outlined_neutral:
+            # Small ruby and disconnected white contour fragments can lack a
+            # closed black core. Recover only compact bright components touching
+            # the proven TARGET text run; never a panel/paper component.
+            xa,ya,xb,yb=_roi_bounds(selection,halo=1)
+            crop=target[ya:yb,xa:xb]
+            gate=selection[ya:yb,xa:xb]>0
+            seed=clear[ya:yb,xa:xb]
+            near=cv2.dilate(seed,np.ones((65,65),np.uint8))>0
+            n,labels,stats,_=cv2.connectedComponentsWithStats(((crop.min(2)>=220)&gate).astype(np.uint8),8)
+            recovered=0
+            for k in range(1,n):
+                x,y,bw,bh,area=map(int,stats[k])
+                if not 2<=area<=12000 or max(bw,bh)>400 or min(bw,bh)>160:
+                    continue
+                comp=labels[y:y+bh,x:x+bw]==k
+                if x == 0 or y == 0 or x+bw == crop.shape[1] or y+bh == crop.shape[0]:
+                    continue
+                if np.any(comp & near[y:y+bh,x:x+bw]):
+                    # Include enclosed dark kana too. Clearing only its white
+                    # ring leaves the ink as a conditioning cue for LaMa.
+                    holes=cv2.copyMakeBorder((~comp).astype(np.uint8),1,1,1,1,cv2.BORDER_CONSTANT,value=1)
+                    cv2.floodFill(holes,None,(0,0),0)
+                    seed[y:y+bh,x:x+bw][comp | (holes[1:-1,1:-1]>0)]=255
+                    recovered+=area
+            clear_diag['disconnected_target_rim_pixels']=recovered
+        if (source_paper_filtered or outlined_neutral) and target_has_outlined_glyphs and cv2.countNonZero(clear):
+            # Resampling can leave a faint outer edge just beyond the detected
+            # Japanese white rim. If LaMa sees that remnant beside a tight mask,
+            # it hallucinates a pale blob in screentone. Extend cleanup only
+            # a small halo into neutral background; never grow
+            # through black line art, colour, or outside the user's
+            # manual selection.
+            xa,ya,xb,yb=_roi_bounds(selection,halo=3)
+            clear_roi=clear[ya:yb,xa:xb]
+            selection_roi=selection[ya:yb,xa:xb]>0
+            target_crop=target[ya:yb,xa:xb]
+            halo_px = 7 if np.any(semantic_source) or outlined_neutral else 3
+            grown=cv2.dilate(clear_roi,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*halo_px+1,2*halo_px+1)))
+            shell=(grown>0)&(clear_roi==0)&selection_roi
+            target_gray=cv2.cvtColor(target_crop,cv2.COLOR_BGR2GRAY)
+            neutral=(np.ptp(target_crop,axis=2)<=24)
+            safe_background=neutral&(target_gray>=40)&((target_gray<=245) | bool(np.any(semantic_source)) | outlined_neutral)
+            added=shell&safe_background
+            clear_roi[added]=255
+            clear_diag['target_background_halo_pixels']=int(np.count_nonzero(added))
+            clear_diag['target_background_halo_px']=halo_px
+            clear_diag['final_target_clear_pixels']=int(cv2.countNonZero(clear))
         repaired=np.zeros_like(selection,dtype=bool)
+        clear_target=bool(row.get('auto_clear_target',True))
+        if not clear_target:
+            clear[:]=0
         if repaired_background_mask is not None:
             if repaired_background_mask.shape!=selection.shape:
                 raise ValueError('repaired background mask shape mismatch')
@@ -796,20 +1034,13 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
         # Build a canonical TARGET-derived base for this region.  Never add the
         # SOURCE text delta to the *current* reviewed raster: doing so made a
         # repeated identical region action progressively darker/thicker.
-        canonical_base = target.copy()
+        canonical_base = target.copy() if clear_target else current.copy()
         canonical_base[repaired]=current[repaired]
         if cv2.countNonZero(clear):
-            from .lama_manga_runtime import status as lama_status, inpaint_koharu_text
-            model_path = getattr(cfg.inpainting, "lama_model_path", None)
-            colour = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)[..., 1]
-            colour_background = bool(np.mean(colour[selection > 0] > 25) >= 0.10)
             if flat_paper is not None and not np.any((clear > 0) & (flat_domain == 0)):
                 cleaned = target.copy(); cleaned[clear > 0] = flat_paper
                 clean_diag = {"mode": "verified_flat_colour_fill", "model_invoked": False,
                               "background_policy": "exact_target_paper_before_source_ink"}
-            elif colour_background and lama_status(model_path).ready:
-                cleaned, clean_diag = inpaint_koharu_text(target, clear, model_path=model_path)
-                clean_diag["background_policy"] = "lama_manga_colour_target_before_source_ink"
             else:
                 cleaned, clean_diag = local_ops.clean_manual_target_text(target, clear, bbox=bbox)
             if flat_paper is not None:
@@ -822,14 +1053,58 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
             alpha_u8 = _feather(src_mask, int(row.get("feather_px", 0) or 0))
             write = alpha_u8 > 0
             paper_safe, paper_diag = _neutral_paper_selection(canonical_base, selection)
-            if outlined_source is not None or np.any(repaired):
+            if outlined_source is not None or source_paper_filtered or np.any(repaired) or np.any(light_source):
                 # A white outline is part of the lettering. Copy its exact
                 # SOURCE raster, never a brightness delta against old Japanese
                 # or the gray scan background around the glyph.
                 canonical=_alpha_composite(canonical_base,masks.aligned_source,alpha_u8)
                 delta_diag={'mode':'exact_outlined_source_raster','source_exact_pixels':int(np.count_nonzero(write)),
                             'source_exact_byte_match':bool(int(row.get('feather_px',0) or 0)==0 and np.array_equal(canonical[write],masks.aligned_source[write]))}
-                if outlined_source is None:delta_diag['mode']='exact_source_raster_over_repaired_background'
+                if outlined_source is None:delta_diag['mode']='exact_light_source_raster' if np.any(light_source) else 'exact_source_raster_over_repaired_background'
+                if source_paper_filtered and target_has_outlined_glyphs:
+                    # A white SOURCE page has no visible rim around black
+                    # lettering. Copying its paper would create a rectangle;
+                    # copying only its ink can make the text disappear on
+                    # TARGET's dark screentone. Rebuild a narrow white rim
+                    # from TARGET's measured outline width, around confirmed
+                    # SOURCE text strokes only.
+                    tx0,ty0,tx1,ty1=_roi_bounds(selection,halo=8)
+                    target_crop=target[ty0:ty1,tx0:tx1]
+                    clear_crop=clear[ty0:ty1,tx0:tx1]>0
+                    target_gray=cv2.cvtColor(target_crop,cv2.COLOR_BGR2GRAY)
+                    target_ink=clear_crop&(target_gray<170)
+                    target_rim=clear_crop&(target_gray>=220)
+                    outline_radius=0
+                    if np.any(target_ink) and np.any(target_rim):
+                        distance=cv2.distanceTransform((~target_ink).astype(np.uint8),cv2.DIST_L2,3)
+                        widths=distance[target_rim]
+                        widths=widths[(widths>=1.0)&(widths<=10.0)]
+                        if widths.size:
+                            outline_radius=int(np.clip(round(float(np.percentile(widths,65))),1,6))
+                    if outline_radius<=0:
+                        outline_radius=3
+                    source_crop=masks.aligned_source[ty0:ty1,tx0:tx1]
+                    source_gray=cv2.cvtColor(source_crop,cv2.COLOR_BGR2GRAY)
+                    source_core=((src_mask[ty0:ty1,tx0:tx1]>0)&(source_gray<190)).astype(np.uint8)
+                    if np.any(source_core):
+                        diameter=2*outline_radius+1
+                        expanded=cv2.dilate(
+                            source_core,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(diameter,diameter)),
+                        )>0
+                        source_support=src_mask[ty0:ty1,tx0:tx1]>0
+                        manual_scope=selection[ty0:ty1,tx0:tx1]>0
+                        rim=expanded&~source_support&manual_scope
+                        local=canonical[ty0:ty1,tx0:tx1]
+                        local[rim]=255
+                        canonical[ty0:ty1,tx0:tx1]=local
+                        alpha_crop=alpha_u8[ty0:ty1,tx0:tx1]
+                        alpha_crop[rim]=255
+                        alpha_u8[ty0:ty1,tx0:tx1]=alpha_crop
+                        write=alpha_u8>0
+                        paper_diag['synthesized_outline_pixels']=int(np.count_nonzero(rim))
+                        paper_diag['target_outline_radius_px']=outline_radius
+                        delta_diag['mode']='source_raster_with_target_style_outline'
                 paper_diag['policy']=delta_diag['mode']
             elif paper_safe:
                 # Match the successful brush-reveal contract: on white/neutral

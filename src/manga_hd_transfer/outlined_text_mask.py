@@ -201,8 +201,22 @@ def outlined_target_text_mask(target: np.ndarray, *, scope: np.ndarray | None = 
     return out
 
 
+def trim_source_white_backing(source: np.ndarray, glyphs: np.ndarray, *, scale: float = 1.0) -> np.ndarray:
+    """Keep a printed rim while excluding a translation's broad white paper."""
+    result=glyphs.copy()
+    gray=cv2.cvtColor(source,cv2.COLOR_BGR2GRAY)
+    dark=(result>0)&(gray<190)
+    bright=(result>0)&(gray>=220)
+    if np.any(dark) and np.any(bright):
+        distance=cv2.distanceTransform((~dark).astype(np.uint8),cv2.DIST_L2,3)
+        scale=max(.05,float(scale))
+        if np.percentile(distance[bright],95)*scale>4.5:
+            result[bright&(distance>2.5/scale)]=0
+    return result
+
+
 def outlined_source_text_mask(source: np.ndarray, scope: np.ndarray,
-                              source_mask: np.ndarray) -> np.ndarray | None:
+                              source_mask: np.ndarray, *, min_overlap_fraction: float = .30) -> np.ndarray | None:
     """Copy proven SOURCE lettering across dark and bright backgrounds.
 
     TARGET erasure requires independent evidence for every glyph. SOURCE
@@ -213,7 +227,11 @@ def outlined_source_text_mask(source: np.ndarray, scope: np.ndarray,
     if not np.any(glyphs):return None
     gray=cv2.cvtColor(source,cv2.COLOR_BGR2GRAY)
     paper=cv2.morphologyEx(gray,cv2.MORPH_CLOSE,np.ones((9,9),np.uint8))
-    cores=((gray<190)&(paper.astype(np.int16)-gray.astype(np.int16)>32)&(source_mask>0)&(scope>0)).astype(np.uint8)
+    # Once an outlined run is established, recover complete compact dark
+    # components. The paired-difference seed can contain only fragments where
+    # Chinese overlaps old Japanese, and local closing can hollow thick strokes.
+    # Size, white-ring, column and proximity checks below still reject artwork.
+    cores=((gray<190)&(scope>0)).astype(np.uint8)
     n,labels,stats,_=cv2.connectedComponentsWithStats(cores,8)
     # Keep the confirmed run's horizontal extent. This admits missing glyphs
     # in the same columns without following neighbouring eyes or drawing lines.
@@ -245,7 +263,7 @@ def outlined_source_text_mask(source: np.ndarray, scope: np.ndarray,
     glyphs[(scope==0)|(envelope==0)]=0
     candidates=(source_mask>0)&(scope>0)
     overlap=int(np.count_nonzero((glyphs>0)&candidates))
-    if overlap<32 or overlap<np.count_nonzero(candidates)*.30:return None
+    if overlap<32 or overlap<np.count_nonzero(candidates)*min_overlap_fraction:return None
     return glyphs
 
 
