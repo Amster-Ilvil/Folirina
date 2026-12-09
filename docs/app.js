@@ -40,6 +40,7 @@ function nativeEffectiveMatrix(pair,tgtWidth,tgtHeight){
  ];
 }
 async function nativeRender(pair,srcItem,tgtItem){
+ if(pair.edits.some(e=>e.kind==='reviewed'))throw Error('这页含浏览器人工复核记录，请切换到 Lite 引擎再预览或导出，以免遗漏已应用的掩码。');
  const target=await bitmap(tgtItem);
  const matrix=Array.isArray(pair.nativeMatrix)?nativeEffectiveMatrix(pair,target.width,target.height):
    (pair.edits.some(e=>e.kind==='transfer')?null:[[1,0,0],[0,1,0],[0,0,1]]);
@@ -68,8 +69,9 @@ async function engineInit(){
 }
 $('engineToggle').addEventListener('click',()=>{
  if(!nativeEngine.ready)return;
+ if(!canLoseDraft('切换引擎'))return;
  if(state.pairs.some(p=>p.edits.length)&&!confirm('切换引擎会改变现有编辑的合成效果。建议先保存工作区，确认切换？'))return;
- nativeEngine.enabled=!nativeEngine.enabled;
+ clearDraft();nativeEngine.enabled=!nativeEngine.enabled;
  document.querySelector('[data-transfer-mode=precision]').disabled=!nativeEngine.enabled;
  if(!nativeEngine.enabled&&state.transferMode==='precision'){state.transferMode='hole';document.querySelectorAll('[data-transfer-mode]').forEach(b=>b.classList.toggle('active',b.dataset.transferMode==='hole'));}
  $('engineToggle').textContent='引擎：'+(nativeEngine.enabled?'原生 Python':'浏览器 Lite');
@@ -120,8 +122,12 @@ $('zoomPercent').addEventListener('change',()=>{zoomState.mode='manual';zoomStat
 if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{if(zoomState.mode!=='manual')applyZoom()}).observe($('canvasScroller'));
 $('canvasScroller').addEventListener('wheel',e=>{
  if(!(e.ctrlKey||e.metaKey))return;e.preventDefault();
+ const box=cvs.getBoundingClientRect();if(!box.width||!box.height)return;
+ const anchorX=(e.clientX-box.left)/box.width,anchorY=(e.clientY-box.top)/box.height;
  const effective=Math.round((parseFloat(cvs.style.width)||cvs.width)/Math.max(cvs.width,1)*100);
  zoomState.mode='manual';zoomState.percent=Math.max(10,Math.min(300,effective+(e.deltaY<0?10:-10)));applyZoom();
+ const after=cvs.getBoundingClientRect(),sc=$('canvasScroller');
+ sc.scrollLeft+=after.left+anchorX*after.width-e.clientX;sc.scrollTop+=after.top+anchorY*after.height-e.clientY;
 },{passive:false});
 for(const btn of document.querySelectorAll('[data-transfer-mode]'))btn.addEventListener('click',()=>{
  if(btn.dataset.transferMode==='precision'&&!nativeEngine.enabled){toast('精准蒙版需要本地原生 Python 引擎，请先启动 web_bridge.py');return;}
@@ -156,13 +162,14 @@ for(const [button,input,kind] of [['sourceFolder','sourceFolderInput','source'],
  $(button).addEventListener('click',()=>$(input).click());$(input).addEventListener('change',async()=>{const f=[...$(input).files];$(input).value='';if(f.length)await importImages(kind,f)})
 }
 async function importImages(kind,files){
+ if(!canLoseDraft("更换图片"))return;
  if((state.targets.length||state.sources.length)&&state.pairs.some(p=>p.edits.length)&&!confirm('重新导入将清除尚未保存的编辑。请确认已保存工作区。'))return;
  busy(true,'读取图片',`解析 ${files.length} 个文件...`);
  try{
    const items=await unpack(files,kind);if(!items.length)throw Error('没有找到支持的图片（PNG / JPG / WebP / BMP / GIF）');
    if(items.length>1000)throw Error('单批最多导入 1000 页');
    const old=kind==='source'?state.sources:state.targets;
-   releaseItems(old);
+   clearDraft();releaseItems(old);
    if(kind==='source'){state.sources=items;state.pairs.forEach(p=>{p.edits=[];p.undo=[];p.redo=[];p.dx=0;p.dy=0;p.scale=1;p.affine=null;p.homography=null;p.nativeMatrix=null;p.alignDiagnostics=null;p.alignError=null});freshPairsForSources()}else{state.targets=items;createPairs()}
    toast(`已导入 ${items.length} 张${kind==='source'?'中文 SOURCE':'日文 TARGET'}图片`);
    trackUsage(kind==='source'?'source_import_success':'target_import_success');
@@ -185,7 +192,7 @@ function refreshPageList(){
 }
 function updateUI(){
  $('sourceCount').textContent=state.sources.length+' 页';$('targetCount').textContent=state.targets.length+' 页';
- const p=current();$('pagePosition').textContent=p?`${state.index+1} / ${state.pairs.length}`:'— / —';
+ const p=current();$('drawerTitle').textContent=p?'页列表 · '+(state.index+1)+' / '+state.pairs.length+' · '+(currentTarget()?.name||''):'页面配对与列表';$('pagePosition').textContent=p?`${state.index+1} / ${state.pairs.length}`:'— / —';
  $('previousPage').disabled=!p||state.index===0;$('nextPage').disabled=!p||state.index===state.pairs.length-1;
  $('exportAll').disabled=!p;$('exportPage').disabled=!p;$('saveProject').disabled=!p;
  $('autoPair').disabled=!state.sources.length||!state.targets.length;$('autoAlign').disabled=!currentSrc()||!currentTarget();
@@ -200,18 +207,18 @@ function updateUI(){
    p?.src===null?'尚未配对中文 SOURCE':'尚未对齐：系统将自动计算，未对齐前禁止文字迁移';
  $('editCount').textContent=(p?.edits.length||0)+' 次编辑';$('clearEdits').disabled=!p||!p.edits.length;$('undoButton').disabled=!p||!p.undo.length;$('redoButton').disabled=!p||!p.redo.length;
  $('pairSummary').textContent=state.targets.length?`${state.pairs.filter(x=>x.src!==null).length} / ${state.pairs.length} 页已配对 · ${state.pairs.filter(x=>x.skip).length} 页跳过`:'按自然文件名顺序配对；请手工核对。';
- refreshPageList();renderPage();
+ showReviewButtons();refreshPageList();renderPage();
  // No need to press a separate button: automatically register the selected
  // page after import, pairing, page navigation or loading an old workspace.
  if(pairNeedsAlignment(p))void alignPage(p).catch(err=>console.error(err));
 }
-function goPage(index){if(index<0||index>=state.pairs.length)return;state.inspection=null;state.index=index;state.cloneAnchor=null;state.hover=null;updateUI()}
+function goPage(index){if(index===state.index||index<0||index>=state.pairs.length||!canLoseDraft("切换页面"))return;clearDraft();state.index=index;state.cloneAnchor=null;state.hover=null;updateUI()}
 $('previousPage').addEventListener('click',()=>goPage(state.index-1));$('nextPage').addEventListener('click',()=>goPage(state.index+1));
-$('sourceSelect').addEventListener('change',e=>{const p=current();if(!p)return;if(p.edits.length&&!confirm('修改 SOURCE 配对会改变本页已有迁移结果，确定继续？')){e.target.value=String(p.src??'');return}p.src=e.target.value===''?null:Number(e.target.value);p.affine=null;p.homography=null;p.nativeMatrix=null;p.alignDiagnostics=null;p.alignError=null;p.dx=0;p.dy=0;p.scale=1;updateUI()});
+$('sourceSelect').addEventListener('change',e=>{const p=current();if(!p)return;if(!canLoseDraft('更换 SOURCE')){e.target.value=String(p.src??'');return}if(p.edits.length&&!confirm('修改 SOURCE 配对会改变本页已有迁移结果，确定继续？')){e.target.value=String(p.src??'');return}clearDraft();p.src=e.target.value===''?null:Number(e.target.value);p.affine=null;p.homography=null;p.nativeMatrix=null;p.alignDiagnostics=null;p.alignError=null;p.dx=0;p.dy=0;p.scale=1;updateUI()});
 $('skipPage').addEventListener('change',e=>{const p=current();if(p){p.skip=e.target.checked;updateUI()}});
-for(const name of ['alignX','alignY'])$(name).addEventListener('change',()=>{const p=current();if(!p)return;p.dx=Number($('alignX').value)||0;p.dy=Number($('alignY').value)||0;updateUI()});
+for(const name of ['alignX','alignY'])$(name).addEventListener('change',()=>{const p=current();if(!p)return;if(!canLoseDraft('调整偏移')){updateUI();return}clearDraft();p.dx=Number($('alignX').value)||0;p.dy=Number($('alignY').value)||0;updateUI()});
 $('alignScale').addEventListener('input',()=>{$('scaleValue').textContent=Number($('alignScale').value).toFixed(1)+'%'});
-$('alignScale').addEventListener('change',()=>{const p=current();if(!p)return;p.scale=Number($('alignScale').value)/100;updateUI()});
+$('alignScale').addEventListener('change',()=>{const p=current();if(!p)return;if(!canLoseDraft('调整缩放')){updateUI();return}clearDraft();p.scale=Number($('alignScale').value)/100;updateUI()});
 function updateBrushSize(next){
  const size=Math.max(2,Math.min(240,Math.round(Number(next)||24)));
  state.brush=size;$('brushSize').value=size;$('brushSizeNumber').value=size;
@@ -219,16 +226,36 @@ function updateBrushSize(next){
 }
 $('brushSize').addEventListener('input',()=>updateBrushSize($('brushSize').value));
 $('brushSizeNumber').addEventListener('change',()=>updateBrushSize($('brushSizeNumber').value));
-$('threshold').addEventListener('input',()=>{state.threshold=Number($('threshold').value);$('thresholdValue').textContent=state.threshold});
-$('paperColor').addEventListener('input',()=>{state.paper=Number($('paperColor').value);$('paperValue').textContent=state.paper});
-for(const button of document.querySelectorAll('[data-view]'))button.addEventListener('click',()=>{state.view=button.dataset.view;document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b===button));renderPage()});
-for(const button of document.querySelectorAll('[data-tool]'))button.addEventListener('click',()=>{state.tool=button.dataset.tool;document.querySelectorAll('[data-tool]').forEach(b=>b.classList.toggle('active',b===button));drawOverlay()});
+$('threshold').addEventListener('input',()=>{state.threshold=Number($('threshold').value);$('thresholdValue').textContent=state.threshold;compositionSettingsChanged()});
+$('paperColor').addEventListener('input',()=>{state.paper=Number($('paperColor').value);$('paperValue').textContent=state.paper;compositionSettingsChanged()});
+function compositionSettingsChanged(){
+ // Older workspace strokes may inherit the current global settings.
+ if(state.reviewPreview){view('masks');invalidatePreview();renderPage();}
+ else if(current()?.edits.some(e=>e.kind==='transfer'&&(e.threshold==null||e.paper==null)))renderPage();
+}
+function view(name){
+ state.view=name;
+ document.querySelectorAll('[data-view]').forEach(b=>{const on=b.dataset.view===name;b.classList.toggle('active',on);b.setAttribute('aria-pressed',String(on))});
+}
+function setTool(name){
+ state.tool=name;over.dataset.pan=String(name==='pan');
+ document.querySelectorAll('[data-tool]').forEach(b=>{const on=b.dataset.tool===name;b.classList.toggle('active',on);b.setAttribute('aria-pressed',String(on))});
+}
+for(const b of document.querySelectorAll('[data-view]'))b.addEventListener('click',()=>{
+ invalidatePreview();view(b.dataset.view);renderPage();
+});
+for(const b of document.querySelectorAll('[data-tool]'))b.addEventListener('click',()=>{
+ state.gesture=null;setTool(b.dataset.tool);
+ if(reviewTools.has(state.tool)){invalidatePreview();view('masks');renderPage();}
+ else drawOverlay();
+});
 async function alignPage(pair,{manual=false}={}){
  if(!pair||pair.src===null||pair.skip)return false;
  if(pendingAlignment.has(pair))return pendingAlignment.get(pair);
- const sourceIndex=pair.src,targetIndex=pair.tgt;
+ const sourceIndex=pair.src,targetIndex=pair.tgt,sourceItem=state.sources[sourceIndex],targetItem=state.targets[targetIndex];
  if(manual&&pair.edits.length&&!confirm('重新对齐会改变本页已有文字迁移效果。请先保存工作区，确定重新对齐？'))return false;
  if(!manual&&!pairNeedsAlignment(pair))return false;
+ if(manual&&pair===current()){if(!canLoseDraft("重新配准"))return false;clearDraft();}
  pair.alignError=null;
  const task=(async()=>{
    if(manual)busy(true,'正在重新配准','匹配 SOURCE 和 TARGET 结构特征...');
@@ -241,7 +268,7 @@ async function alignPage(pair,{manual=false}={}){
        if(manual)$('busyDetail').textContent=detail;
      });
      // Never use an outdated result if the user imported/re-paired another page.
-     if(!state.pairs.includes(pair)||pair.src!==sourceIndex||pair.tgt!==targetIndex)return false;
+     if(!state.pairs.includes(pair)||pair.src!==sourceIndex||pair.tgt!==targetIndex||state.sources[sourceIndex]!==sourceItem||state.targets[targetIndex]!==targetItem)return false;
      pair.affine=nativeEngine.enabled?result.affine:result.matrix;
      pair.homography=nativeEngine.enabled?null:(result.homography||null);
      pair.nativeMatrix=nativeEngine.enabled?result.matrix:null;
@@ -251,7 +278,7 @@ async function alignPage(pair,{manual=false}={}){
      if(pair===current())toast(`本页已${result.homography?'透视':'仿射'}配准（${result.inliers} 组特征）；请在叠加检查中确认线条重合`);
      return true;
    }catch(e){
-     if(state.pairs.includes(pair)&&pair.src===sourceIndex){
+     if(state.pairs.includes(pair)&&pair.src===sourceIndex&&state.sources[sourceIndex]===sourceItem&&state.targets[targetIndex]===targetItem){
        pair.alignError=e.message||'不可靠的特征匹配';
        if(pair===current())toast(`自动配准失败：${pair.alignError}`);
      }
@@ -273,13 +300,13 @@ $('autoAlign').addEventListener('click',()=>{
 });
 $('resetAlign').addEventListener('click',()=>{
  const p=current();if(!p)return;if(p.edits.length&&!confirm('重置对齐会影响当前页的已有文字迁移，确定继续？'))return;
- p.affine=null;p.homography=null;p.nativeMatrix=null;p.alignDiagnostics=null;p.alignError=null;p.dx=0;p.dy=0;p.scale=1;updateUI();toast('已重置对齐');
+ if(!canLoseDraft('重置对齐'))return;clearDraft();p.affine=null;p.homography=null;p.nativeMatrix=null;p.alignDiagnostics=null;p.alignError=null;p.dx=0;p.dy=0;p.scale=1;updateUI();toast('已重置对齐');
 });
 $('autoPair').addEventListener('click',async()=>{
- if(!state.sources.length||!state.targets.length)return;
+ if(!state.sources.length||!state.targets.length||!canLoseDraft('重新配对'))return;
  if(state.pairs.some(p=>p.edits.length)&&!confirm('智能配对会改变页面对应关系，从而影响已编辑页面的迁移效果。是否继续？'))return;
  busy(true,'非 AI 页面结构配对','提取小尺寸结构特征...');
- try{const oldPairs=state.pairs;state.pairs=await smartPairs(state.sources,state.targets,state.pairs,text=>$('busyDetail').textContent=text);state.pairs.forEach((p,i)=>{if(p.src!==oldPairs[i]?.src){p.affine=null;p.homography=null;p.nativeMatrix=null;p.alignDiagnostics=null;p.alignError=null;p.dx=0;p.dy=0;p.scale=1}});toast('智能配对已完成；相似图片或封面仍可能配错，请核对后导出');updateUI()}
+ try{const oldPairs=state.pairs;const matched=await smartPairs(state.sources,state.targets,state.pairs,text=>$('busyDetail').textContent=text);clearDraft();state.pairs=matched;state.pairs.forEach((p,i)=>{if(p.src!==oldPairs[i]?.src){p.affine=null;p.homography=null;p.nativeMatrix=null;p.alignDiagnostics=null;p.alignError=null;p.dx=0;p.dy=0;p.scale=1}});toast('智能配对已完成；相似图片或封面仍可能配错，请核对后导出');updateUI()}
  catch(e){toast(`智能配对失败：${e.message}`);console.error(e)}finally{busy(false)}
 });
 // Independently inspect the SOURCE Chinese-ink and TARGET Japanese-ink
@@ -319,9 +346,8 @@ function reviewFor(target,source,pair){
  const {box,inspection}=inspectCurrentMask(target,source,pair,selection);
  state.review={pair,edit:selection,box,
    sourceMask:new Uint8Array(inspection.sourceMask),targetMask:new Uint8Array(inspection.targetMask),
-   summary:inspection.summary,history:[],touched:0};
- state.reviewPreview=false;
- return state.review;
+   summary:inspection.summary,history:[],redo:[],touched:0};
+ invalidatePreview();return state.review;
 }
 function updateReviewMask(review,gesture,mode){
  const {box}=review;if(!box)throw Error('缺少审阅区域');
@@ -330,11 +356,14 @@ function updateReviewMask(review,gesture,mode){
  const patch=brushOrSelectionMask(gesture,box.x,box.y,box.w,box.h);
  const key=mode.startsWith('mask-source')?'sourceMask':'targetMask';
  const value=mode.endsWith('add')?1:0;
- review.history.push({sourceMask:new Uint8Array(review.sourceMask),targetMask:new Uint8Array(review.targetMask)});
- if(review.history.length>15)review.history.shift();
  let changed=0;
- for(let i=0;i<box.w*box.h;i++)if(patch[i*4+3]>=128&&review[key][i]!==value){review[key][i]=value;changed++}
- if(!changed)review.history.pop();else {review.touched++;state.reviewPreview=false;} 
+ for(let i=0;i<review[key].length;i++)if(patch[i*4+3]>=128&&review[key][i]!==value)changed++;
+ if(!changed)return 0;
+ // Store only the changed layer; the other layer has not been touched.
+ review.redo=[];review.history.push({key,before:review[key].slice()});
+ if(review.history.length>15)review.history.shift();
+ for(let i=0;i<review[key].length;i++)if(patch[i*4+3]>=128)review[key][i]=value;
+ review.touched++;invalidatePreview();
  return changed;
 }
 function reviewEdit(){
@@ -344,40 +373,63 @@ function reviewEdit(){
  if(!r.touched)throw Error('请先用红绿掩码补画/擦除工具进行人工修正，再申请修复');
  return reviewedEdit(r,$('maskRepairMode').value);
 }
-function showReviewButtons(){
- const has=!!state.review&&state.review.pair===current();
- for(const id of ['previewReview','applyReview','resetReview','reviewUndo']){
-  const el=$(id);if(el)el.disabled=!has||(id==='reviewUndo'&&!state.review.history.length);
- }
+// A temporary mask is not a committed edit. Only the exact, successfully
+// drawn preview ticket can be applied; controls never authorize a render.
+let previewTicket=null;
+function canLoseDraft(action){
+ return !state.review?.touched||confirm(action+'会放弃本页尚未应用的掩码修订。继续并放弃？');
 }
-$('reviewUndo').addEventListener('click',()=>{
- const r=state.review;if(!r?.history.length)return;
- const h=r.history.pop();r.sourceMask=h.sourceMask;r.targetMask=h.targetMask;r.touched=Math.max(0,r.touched-1);
- showReviewButtons();renderPage();
-});
-$('maskRepairMode').addEventListener('change',()=>{state.reviewPreview=false;});
+function invalidatePreview(){
+ previewTicket=null;state.reviewPreview=false;showReviewButtons();
+}
+function clearDraft(){
+ state.gesture=null;state.review=null;state.inspection=null;
+ if(state.view==='masks'||state.reviewPreview)view('result');
+ invalidatePreview();
+}
+function publishedOnly(){
+ return !state.review?.touched||confirm('尚有未应用的掩码修订。本次文件只包含已应用的编辑，不包含这份草稿。仍然继续？');
+}
+window.addEventListener('beforeunload',e=>{if(state.review?.touched){e.preventDefault();e.returnValue='';}});
+function showReviewButtons(){
+ const r=state.review?.pair===current()?state.review:null;
+ const ready=!!(r&&previewTicket?.review===r&&previewTicket.drawn&&state.reviewPreview&&state.view==='result');
+ $('reviewSteps').hidden=!r;
+ $('reviewRedo').disabled=!r?.redo.length;
+ $('reviewUndo').disabled=!r?.history.length;$('resetReview').disabled=!r;
+ $('previewReview').disabled=!r?.touched||nativeEngine.enabled;$('applyReview').disabled=!ready;
+ const status=!r?'用「差异检查」在已配准页面上画出待核区域。':ready?'已显示当前修订的临时预览；核对图像后可确认应用。':
+   previewTicket?'正在生成临时预览…':r.touched?'有 '+r.touched+' 笔未应用修订。请重新预览后确认。':'候选尚未应用。选绿笔修中文、红笔修日文。';
+ if($('reviewStatus').textContent!==status)$('reviewStatus').textContent=status;
+ for(const b of document.querySelectorAll('.mask-review-tools [data-tool]'))b.disabled=!r||nativeEngine.enabled;
+}
+function reviewHistory(back){
+ const r=state.review;if(!r)return;
+ const from=back?r.history:r.redo,to=back?r.redo:r.history;if(!from.length)return;
+ const h=from.pop();to.push({key:h.key,before:r[h.key]});r[h.key]=h.before;r.touched=Math.max(0,r.touched+(back?-1:1));
+ view('masks');invalidatePreview();renderPage();
+}
+$('reviewUndo').addEventListener('click',()=>reviewHistory(true));
+$('reviewRedo').addEventListener('click',()=>reviewHistory(false));
+$('maskRepairMode').addEventListener('change',()=>{if(state.review){view('masks');invalidatePreview();renderPage();}});
 $('outlinedTargetInk').addEventListener('change',e=>{
- if(state.review?.touched>0&&!confirm('重新提取候选会丢弃尚未确认的掩码笔画，是否继续？')){
-   e.target.checked=!e.target.checked;return;
- }
- state.review=null;state.reviewPreview=false;renderPage();
+ if(!canLoseDraft('重新提取候选')){e.target.checked=!e.target.checked;return}
+ if(!state.review)return;state.review=null;invalidatePreview();view('masks');renderPage();
 });
-$('resetReview').addEventListener('click',()=>{state.review=null;state.reviewPreview=false;showReviewButtons();renderPage();});
+$('resetReview').addEventListener('click',()=>{
+ if(!canLoseDraft('放弃候选'))return;clearDraft();view('target');setTool('mask-inspect');renderPage();
+});
 $('previewReview').addEventListener('click',()=>{
- try{reviewEdit();state.reviewPreview=true;state.view='result';
- document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view==='result'));
- renderPage();toast('这是临时修复预览，尚未保存为正式编辑；确认画质后再点击应用');}
- catch(e){toast(e.message)}
+ try{const edit=reviewEdit();previewTicket={review:state.review,edit,drawn:false};
+ state.reviewPreview=true;view('result');showReviewButtons();renderPage();}
+ catch(e){invalidatePreview();toast(e.message)}
 });
 $('applyReview').addEventListener('click',()=>{
- try{
-  const edit=reviewEdit(),p=current();
-  if(!state.reviewPreview){toast('先点击「预览修复」，检查原始线条有没有受损');return}
-  if(!confirm('确认应用人工修正的 SOURCE/TARGET 掩码？复杂网点的修补仍可能有痕迹；之后可撤销或右键恢复。'))return;
-  p.undo.push(structuredClone(p.edits));if(p.undo.length>50)p.undo.shift();p.redo=[];p.edits.push(edit);
-  state.reviewPreview=false;state.review=null;state.inspection=null;state.view='result';
-  state.pendingStroke=null;updateUI();toast('已应用人工审阅掩码，可 Ctrl/⌘+Z 撤销');trackUsage('review_apply_success');
- }catch(e){toast(e.message)}
+ const ticket=previewTicket,p=current();
+ if(!ticket?.drawn||!state.reviewPreview||state.view!=='result'||ticket.review!==state.review||ticket.review.pair!==p)return;
+ if(!confirm('确认应用刚刚预览的红绿掩码？之后可撤销。'))return;
+ p.undo.push(structuredClone(p.edits));if(p.undo.length>50)p.undo.shift();p.redo=[];p.edits.push(ticket.edit);
+ clearDraft();view('result');setTool('mask-inspect');state.pendingStroke=null;updateUI();toast('已应用人工复核，可撤销');trackUsage('review_apply_success');
 });
 async function renderPage(){
  const stamp=++state.stamp;const p=current();if(!p){$('emptyState').classList.remove('hidden');$('canvasScroller').classList.add('hidden');$('imageDims').textContent='未加载图片';return}
@@ -398,13 +450,16 @@ async function renderPage(){
      $('renderHint').textContent='原生 Python 处理 · '+(tail?tail.mode+' · '+(tail.changed??0)+' 处像素变更':'已处理')+
        '；预览与导出调用同一原生区域处理函数；画笔越界写入由桌面源码校验';
    }else if(state.view==='result'){const guarded=[],strokeResults=[];
-     const renderedPair=state.reviewPreview&&state.review?.pair===p?{...p,edits:[...p.edits,reviewEdit()]}:p;
+     const ticket=state.reviewPreview&&previewTicket?.review.pair===p?previewTicket:null;
+     const renderedPair=ticket?{...p,edits:[...p.edits,ticket.edit]}:p;
      const composite=compose(target,source,renderedPair,{threshold:state.threshold,paper:state.paper,onGuard:(reason,edit)=>guarded.push({reason,edit}),onStrokeResult:(edit,result)=>strokeResults.push({edit,result})});
      if(guarded.length){$('renderHint').textContent='⚠ '+guarded.at(-1).reason+'。请检查配准或缩小画笔。';}
      else $('renderHint').textContent='纯色区域贴字；建筑／网点等复杂背景自动采用 SOURCE 配准纹理，不会涂白；纹理色差需要人工检查';
      ctx.drawImage(composite,0,0);composite.width=0;composite.height=0;
-     if(state.reviewPreview&&state.review?.pair===p){
-       const result=strokeResults.find(r=>r.edit.kind==='reviewed')?.result;
+     if(ticket){
+       const result=strokeResults.find(r=>r.edit===ticket.edit)?.result;
+       if(guarded.length||!result?.applied||!result.changed){invalidatePreview();view('masks');toast('预览未通过：没有可提交的像素变化或有操作受保护。');queueMicrotask(renderPage);return;}
+       ticket.drawn=true;showReviewButtons();
        const extra=$('maskRepairMode').value==='directional'&&result
          ?` · 定向连接 ${result.lineBridges??0} 像素，普通邻域修复 ${result.uncertain??0} 像素`
          :'';
@@ -471,6 +526,7 @@ async function renderPage(){
    drawOverlay();
  }catch(err){
    if(stamp===state.stamp){
+     if(previewTicket){invalidatePreview();view('masks');}
      toast(`加载页面失败：${err.message}`);
      if(nativeEngine.enabled&&state.pendingStroke?.pair===p&&p.edits.at(-1)===state.pendingStroke.edit){
        p.edits.pop();p.undo.pop();p.redo=[];state.pendingStroke=null;
@@ -484,7 +540,7 @@ async function renderPage(){
 function pointFromEvent(e){const r=over.getBoundingClientRect();return{x:Math.round((e.clientX-r.left)*over.width/r.width),y:Math.round((e.clientY-r.top)*over.height/r.height)}}
 function drawOverlay(){
  oc.clearRect(0,0,over.width,over.height);
- const e=state.gesture;
+ const e=state.gesture;if(e?.kind==='pan')return;
  if(!e){
   const pointer=state.hover;
   if(pointer && ['paint-transfer','erase','clone','restore','mask-inspect',...reviewTools].includes(state.tool)){
@@ -501,7 +557,12 @@ function drawOverlay(){
 }
 over.addEventListener('contextmenu',e=>e.preventDefault());
 over.addEventListener('pointerdown',e=>{
- if(!currentTarget())return;if(e.button!==0&&e.button!==2)return;
+ if(state.gesture||!currentTarget())return;if(e.button!==0&&e.button!==2)return;
+ if(state.tool==='pan'){
+   if(e.button!==0)return;
+   const sc=$('canvasScroller');state.gesture={kind:'pan',x:e.clientX,y:e.clientY,left:sc.scrollLeft,top:sc.scrollTop};
+   state.gestureOwner={id:e.pointerId,pair:current()};try{over.setPointerCapture(e.pointerId)}catch{}e.preventDefault();return;
+ }
  const rightRestore=e.button===2;
  const point=pointFromEvent(e);if(!rightRestore&&state.tool==='clone'&&e.altKey){state.cloneAnchor=point;toast(`克隆取样点 (${point.x}, ${point.y}) 已设定`);return}
  if(!rightRestore&&state.tool==='clone'&&!state.cloneAnchor){toast('请先按住 Alt，在原图的干净背景处单击取样');return}
@@ -511,22 +572,41 @@ over.addEventListener('pointerdown',e=>{
    if(pairNeedsAlignment(p))void alignPage(p);
    return;
  }
- if(state.view!=='result'&&!reviewTools.has(state.tool)&&!(rightRestore&&state.view==='masks')){state.view='result';document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view==='result'));/* Deferred redraw until stroke completes to retain pointer capture. */}
+ if(state.view!=='result'&&state.tool!=='mask-inspect'&&!state.review&&!reviewTools.has(state.tool)&&!(rightRestore&&state.view==='masks')){view('result');/* Deferred redraw until stroke completes to retain pointer capture. */}
  const tool=rightRestore?(state.view==='masks'?'mask-target-remove':'restore'):state.tool;
  if(reviewTools.has(tool)&&(!state.review||state.review.pair!==current())){toast('请先使用差异检查圈选区域');return}
+ if(!reviewTools.has(tool)&&tool!=='mask-inspect'&&state.review&&!canLoseDraft('使用其他画笔'))return;
+ if(!reviewTools.has(tool)&&tool!=='mask-inspect'&&state.review)clearDraft();
  const shape=['ellipse','rect'].includes(tool)?tool:'brush';
  state.gesture={kind:['ellipse','rect','paint-transfer'].includes(tool)?'transfer':tool,
    mode:state.transferMode,shape,start:point,end:point,points:shape==='brush'?[point]:undefined,
    brush:state.brush,threshold:state.threshold,paper:state.paper};
  if(tool==='clone')state.gesture.cloneOffset={x:state.cloneAnchor.x-point.x,y:state.cloneAnchor.y-point.y};
+ state.gestureOwner={id:e.pointerId,pair:current()};
  try{over.setPointerCapture(e.pointerId)}catch{}drawOverlay();e.preventDefault();
 });
-over.addEventListener('pointermove',e=>{const p=pointFromEvent(e);state.hover=p;if(!state.gesture){drawOverlay();return}const g=state.gesture;g.end=p;if(g.shape==='brush'){const prev=g.points.at(-1),d=Math.hypot(prev.x-p.x,prev.y-p.y);if(d>=1.7)g.points.push(p)}drawOverlay()});
-function finishGesture(e){const g=state.gesture;if(!g)return;state.gesture=null;drawOverlay();
+function sample(g,e,last=false){
+ const p=pointFromEvent(e);g.end=p;
+ if(g.shape==='brush'){const prev=g.points.at(-1),d=Math.hypot(prev.x-p.x,prev.y-p.y);if(d>0&&(last||d>=1.7))g.points.push(p);}
+}
+over.addEventListener('pointermove',e=>{
+ if(!state.gesture){state.hover=pointFromEvent(e);drawOverlay();return}
+ if(e.pointerId!==state.gestureOwner?.id)return;
+ if(state.gesture.kind==='pan'){
+   const sc=$('canvasScroller'),g=state.gesture;sc.scrollLeft=g.left+g.x-e.clientX;sc.scrollTop=g.top+g.y-e.clientY;return;
+ }
+ const events=e.getCoalescedEvents?.()||[];for(const event of events)sample(state.gesture,event);
+ sample(state.gesture,e);drawOverlay();
+});
+function finishGesture(e){
+ const g=state.gesture,owner=state.gestureOwner;
+ if(!g||owner?.id!==e.pointerId)return;
+ state.gesture=null;state.gestureOwner=null;drawOverlay();
+ if(owner.pair!==current()||g.kind==='pan')return;
+ sample(g,e,true);
  if(state.tool==='mask-inspect'&&g.kind==='mask-inspect'){
    const p=current();if(!p)return;
-   state.inspection={pair:p,edit:g};state.view='masks';
-   document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view==='masks'));
+   if(!canLoseDraft('重新圈选'))return;clearDraft();state.inspection={pair:p,edit:g};view('masks');
    renderPage();toast('差异候选已生成。先调整红绿掩码，预览修复，再显式确认应用。');return;
  }
  if(reviewTools.has(g.kind)){
@@ -540,16 +620,17 @@ function finishGesture(e){const g=state.gesture;if(!g)return;state.gesture=null;
  $('editCount').textContent=p.edits.length+' 次编辑';$('clearEdits').disabled=!p.edits.length;
  $('undoButton').disabled=!p.undo.length;$('redoButton').disabled=true;
  renderPage();}
-over.addEventListener('pointerup',finishGesture);over.addEventListener('pointercancel',()=>{state.gesture=null;drawOverlay()});over.addEventListener('pointerleave',()=>{if(!state.gesture){state.hover=null;drawOverlay()}});
-function undo(){const p=current();if(!p||!p.undo.length)return;p.redo.push(structuredClone(p.edits));p.edits=p.undo.pop();updateUI()}
-function redo(){const p=current();if(!p||!p.redo.length)return;p.undo.push(structuredClone(p.edits));p.edits=p.redo.pop();updateUI()}
+function cancelGesture(e){if(state.gestureOwner?.id===e.pointerId){state.gesture=null;state.gestureOwner=null;drawOverlay();}}
+over.addEventListener('pointerup',finishGesture);over.addEventListener('pointercancel',cancelGesture);over.addEventListener('lostpointercapture',cancelGesture);over.addEventListener('pointerleave',()=>{if(!state.gesture){state.hover=null;drawOverlay()}});
+function undo(){const p=current();if(!p||!p.undo.length||!canLoseDraft('撤销正式编辑'))return;clearDraft();p.redo.push(structuredClone(p.edits));p.edits=p.undo.pop();updateUI()}
+function redo(){const p=current();if(!p||!p.redo.length||!canLoseDraft('重做正式编辑'))return;clearDraft();p.undo.push(structuredClone(p.edits));p.edits=p.redo.pop();updateUI()}
 $('undoButton').addEventListener('click',undo);$('redoButton').addEventListener('click',redo);
-$('clearEdits').addEventListener('click',()=>{const p=current();if(!p||!p.edits.length)return;if(!confirm('清空本页全部编辑？可以用撤销恢复。'))return;p.undo.push(structuredClone(p.edits));p.edits=[];p.redo=[];updateUI()});
-document.addEventListener('keydown',e=>{if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName))return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();e.shiftKey?redo():undo()}if(e.key==='ArrowRight')goPage(state.index+1);if(e.key==='ArrowLeft')goPage(state.index-1);if(e.key==='['||e.key===']'){e.preventDefault();updateBrushSize(state.brush+(e.key===']'?8:-8))}});
+$('clearEdits').addEventListener('click',()=>{const p=current();if(!p||!p.edits.length)return;if(!canLoseDraft('清空本页编辑')||!confirm('清空本页全部编辑？可以用撤销恢复。'))return;clearDraft();p.undo.push(structuredClone(p.edits));p.edits=[];p.redo=[];updateUI()});
+document.addEventListener('keydown',e=>{if(['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName))return;if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();if(state.review&&(state.review.touched||state.review.redo.length||state.view==='masks'))reviewHistory(!e.shiftKey);else e.shiftKey?redo():undo()}if(e.key==='ArrowRight')goPage(state.index+1);if(e.key==='ArrowLeft')goPage(state.index-1);if(e.key==='['||e.key===']'){e.preventDefault();updateBrushSize(state.brush+(e.key===']'?8:-8))}});
 function selectedDelivery(){return deliverySettings($('deliveryFormat').value,Number($('deliveryQuality').value));}
 $('deliveryFormat').addEventListener('change',()=>{const fmt=$('deliveryFormat').value,lossy=fmt!=='png';$('deliveryQuality').disabled=!lossy;$('deliveryQualityHint').textContent=lossy?'（数值越大画质越高）':'（PNG 为无损原图输出）';$('exportPage').textContent='导出当前页 '+(fmt==='jpeg'?'JPEG':fmt.toUpperCase());});
 $('deliveryFormat').dispatchEvent(new Event('change'));
-async function exportOne(){const p=current();if(!p)return;
+async function exportOne(){const p=current();if(!p||!publishedOnly())return;
  if(p.edits.some(e=>['transfer','reviewed'].includes(e.kind))&&!isRegistered(p)){toast('本页含未配准的迁移操作，禁止错位导出；请先自动配准');return;}
  busy(true,'导出图片','按原始 TARGET 分辨率合成...');try{
    const spec=selectedDelivery();let blob;
@@ -563,7 +644,7 @@ async function exportOne(){const p=current();if(!p)return;
  }catch(e){toast(`导出失败：${e.message}`);console.error(e)}finally{busy(false)}}
 $('exportPage').addEventListener('click',exportOne);
 $('exportAll').addEventListener('click',async()=>{
- if(!state.targets.length)return;busy(true,'导出整册','正在生成成品图片...');try{
+ if(!state.targets.length||!publishedOnly())return;busy(true,'导出整册','正在生成成品图片...');try{
  const spec=selectedDelivery();
  const zip=new JSZip(),dir=zip.folder('Folirina_Output');let count=0;
  for(let i=0;i<state.pairs.length;i++){
@@ -596,7 +677,7 @@ $('exportMasks').addEventListener('click',async()=>{
  }catch(err){toast('掩码导出失败：'+err.message)}finally{busy(false)}
 });
 $('saveProject').addEventListener('click',async()=>{
- if(!state.targets.length)return;busy(true,'打包工作区','保存原图、配对关系、编辑记录...');
+ if(!state.targets.length||!publishedOnly())return;busy(true,'打包工作区','保存原图、配对关系、编辑记录...');
  try{const zip=new JSZip();
  const sources=state.sources.map((i,k)=>({name:i.name,path:`source/${String(k).padStart(4,'0')}.${(i.name.split('.').at(-1)||'png').toLowerCase()}`}));
  const targets=state.targets.map((i,k)=>({name:i.name,path:`target/${String(k).padStart(4,'0')}.${(i.name.split('.').at(-1)||'png').toLowerCase()}`}));
@@ -608,6 +689,7 @@ $('saveProject').addEventListener('click',async()=>{
 $('openProject').addEventListener('click',()=>$('projectInput').click());
 $('projectInput').addEventListener('change',async e=>{
  const f=e.target.files?.[0];e.target.value='';if(!f)return;
+ if(!canLoseDraft('打开工作区'))return;
  if(state.pairs.some(p=>p.edits.length)&&!confirm('打开工作区将替换当前未保存的编辑，是否继续？'))return;
  busy(true,'加载工作区','读取 project.json 和原始图像...');let newSources=[],newTargets=[];
  try{
@@ -626,10 +708,12 @@ $('projectInput').addEventListener('change',async e=>{
       throw Error('工作区包含无效或过大的人工审核掩码');
  }
  }return {...defaultPair(i,newSources.length),...p,undo:[],redo:[]}});
- releaseItems(state.sources);releaseItems(state.targets);state.sources=newSources;state.targets=newTargets;state.pairs=pairs;state.inspection=null;state.review=null;state.reviewPreview=false;state.index=Math.min(Math.max(0,data.index||0),pairs.length-1);newSources=[];newTargets=[];updateUI();toast(`工作区加载成功，共 ${pairs.length} 页`);trackUsage('workspace_open_success');
+ clearDraft();releaseItems(state.sources);releaseItems(state.targets);state.sources=newSources;state.targets=newTargets;state.pairs=pairs;state.inspection=null;state.review=null;state.reviewPreview=false;state.index=Math.min(Math.max(0,data.index||0),pairs.length-1);newSources=[];newTargets=[];updateUI();toast(`工作区加载成功，共 ${pairs.length} 页`);trackUsage('workspace_open_success');
  }catch(err){releaseItems(newSources);releaseItems(newTargets);toast(`加载失败：${err.message}`);console.error(err)}finally{busy(false)}
 });
-folirinaAnalytics.initialize();
+const smallScreen=matchMedia('(max-width:850px)');
+const syncDrawer=()=>{$('pageDrawer').open=!smallScreen.matches;};syncDrawer();smallScreen.addEventListener('change',syncDrawer);
+view(state.view);setTool(state.tool);folirinaAnalytics.initialize();
 if('serviceWorker' in navigator && location.protocol.startsWith('http'))navigator.serviceWorker.register('./sw.js').catch(()=>{});
 updateUI();
 // For smoke/regression tests only: no privileged APIs or network actions.

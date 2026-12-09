@@ -125,3 +125,93 @@ html,body{min-width:965px;overflow-x:auto}
 :root[data-theme="light"] .toast{background:#fcfffe;color:#22685d;border-color:#67b9a8;box-shadow:0 5px 22px #0b254922}
 :root[data-theme="light"] .engine-status{color:#218072}
 :root[data-theme="light"] .engine-help{color:#226f9a}
+
+/* Manual review: keep the candidate, its brushes, and the exact preview decision
+   next to the drawing surface. Native file inputs and all brush coordinates stay local. */
+html,body,.layout {min-width:0}
+.topbar {height:44px;min-height:44px;padding:4px 12px}
+.brand-mark {width:28px;height:28px;border-radius:6px}
+.brand small,.panel-heading .eyebrow,.toolbar-left .eyebrow {display:none}
+.sidebar {padding:10px}
+.panel-heading {margin-bottom:7px}.panel-heading h2 {font-size:15px;margin:0}
+.panel-heading p,.empty-tags {display:none}
+.upload-card {padding:8px;border-radius:7px;margin-bottom:7px}
+.upload-message {padding:3px 4px;margin-top:4px}
+.upload-bottom {margin-top:4px}.upload-top {gap:6px}
+.section-title {margin-top:4px}
+.workspace,.layout,.sidebar,.editor-toolbar,.toolstrip,.review-dock {min-width:0}
+.layout {grid-template-columns:clamp(180px,16vw,230px) minmax(0,1fr) clamp(202px,18vw,260px)!important}
+#pageDrawer {min-height:0;display:flex;flex-direction:column;overflow:auto}
+#drawerTitle {display:none}
+.rail-jumps {display:none}
+.editor-toolbar {min-height:40px;gap:6px;padding:3px 8px;flex-wrap:wrap}
+.toolstrip {min-height:38px;padding:3px 6px;flex:none}
+.toolstrip>* {flex-shrink:0}
+.empty-state {margin:0 auto;padding:15px;display:grid;grid-template-columns:auto 1fr;gap:3px 10px;text-align:left;align-items:start}
+.empty-icon {grid-row:1/3;width:35px;height:38px;font-size:20px;border-radius:6px;margin:0}
+.empty-state h2 {font-size:15px;margin:0}
+.empty-state p {grid-column:2;line-height:1.5;margin:0}
+.review-dock {flex:none;background:#f4faf8;border-bottom:1px solid #c8dfd8;padding:5px 8px}
+.review-heading,.review-steps {display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.review-heading>button {border:1px solid #93bdb4!important;background:white;font-weight:650}
+#reviewStatus {color:#345950;font-size:12px;flex:1;min-width:110px;margin:0;line-height:1.45}
+.quick-brush {display:flex;align-items:center;gap:4px;font-size:11px;color:#526674}
+.quick-brush input {width:53px;height:30px;border:1px solid #b4c8c5;border-radius:5px;padding:2px 4px;background:#fff;color:#26384b}
+.review-steps[hidden] {display:none}
+.review-steps .mask-review-tools,.review-steps .mask-review-actions {display:flex;flex-wrap:wrap;margin:5px 0 0;gap:3px}
+.review-dock .tool,.review-dock .button.slim {padding:4px 7px;font-size:12px;min-height:30px}
+.review-dock [data-tool^="mask-source"] {color:#176448!important;border-color:#72ac94!important}
+.review-dock [data-tool^="mask-target"] {color:#8d3345!important;border-color:#be8e98!important}
+.review-dock .tool.active {outline:2px solid currentColor;outline-offset:-2px;font-weight:750}
+:where(button,a,input,select,summary,[tabindex]):focus-visible{outline:2px solid #116e60!important;outline-offset:2px}
+.rightbar .inspector-block {padding:10px 0}
+.app-shell {height:100dvh;min-height:560px}
+.canvas-footer {flex-wrap:wrap;gap:4px;padding:4px 8px;min-height:30px}
+#renderHint {overflow-wrap:anywhere}
+#manual-workbench,#settings {scroll-margin-top:5px}
+@media(max-width:850px){
+ html,body {height:auto;overflow-x:visible}
+ .app-shell {height:auto!important;min-height:100dvh}
+ .layout {display:flex!important;flex-direction:column!important;overflow:visible!important}
+ .topbar {height:auto;min-height:42px;padding:3px 8px;gap:4px 8px}
+ .top-actions {gap:4px;max-width:100%;flex-wrap:wrap}
+ .top-actions .button {min-height:40px}
+ .leftbar {display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:4px 6px;padding:6px 8px;border-bottom:1px solid var(--line)!important}
+ .leftbar>.panel-heading,.leftbar>.folder-links,.leftbar>#pageDrawer,.leftbar>.sidebar-footer {grid-column:1/-1}
+ .leftbar>.panel-heading {margin:0}
+ .leftbar .upload-card {min-width:0;min-height:44px;margin:0!important;padding:6px}
+ .upload-message,.upload-bottom>span+span {display:none}
+ .upload-card .upload-top div>span,.upload-bottom,.folder-links {font-size:11px}
+ .upload-top {align-items:center}.upload-bottom {margin-top:0}
+ .leftbar .folder-links {justify-content:space-around;margin:0}
+ .folder-links button,.rail-jumps a {min-height:38px}
+ .leftbar .sidebar-footer {margin:0;padding:2px 0 0}
+ .sidebar-footer button {min-height:40px}
+ .rail-jumps {display:flex;gap:10px;align-items:center;float:right}
+ .rail-jumps a {display:inline-flex;align-items:center;color:#12675b;font-size:12px;font-weight:650}
+ #pageDrawer {display:block;overflow:visible}
+ #drawerTitle {display:list-item;min-height:40px;align-content:center;text-overflow:ellipsis;overflow:hidden;white-space:nowrap;font-size:12px;cursor:pointer}
+ .leftbar .page-list {min-height:0;max-height:150px!important}
+ .workspace {width:100%;display:flex!important;min-height:0!important;height:auto!important;overflow:visible}
+ .editor-toolbar {flex-direction:column!important;align-items:stretch!important;padding:4px 6px}
+ .toolbar-left strong {max-width:100%}
+ .view-tabs,.toolstrip {max-width:100%;overflow:auto;flex-wrap:nowrap}
+ .view-tabs {align-self:stretch}
+ .view-tabs button,.toolstrip .tool,.mode-btn {flex:none;min-height:40px}
+ .transfer-mode {flex-wrap:nowrap}
+ .review-dock {padding:4px 6px}
+ .review-heading>button,.review-steps .tool,.review-steps .button.slim {min-height:42px}
+ .review-steps {gap:0}
+ .canvas-area {height:clamp(350px,70svh,680px);flex:none}
+ .canvas-area:has(.canvas-scroller.hidden) {height:auto;min-height:100px}
+ .canvas-scroller {padding:10px}
+ .canvas-footer {align-items:flex-start}
+ .canvas-footer .zoom-controls {margin-left:0}
+ .rightbar {display:grid!important;grid-template-columns:repeat(auto-fit,minmax(min(250px,100%),1fr));gap:6px 12px;padding:8px}
+ .rightbar .panel-heading {grid-column:1/-1}
+ .rightbar .inspector-block {margin:0;width:auto!important;min-width:0}
+ .statusbar {height:auto;min-height:24px;flex-wrap:wrap}
+}
+
+.canvas-holder #overlayCanvas[data-pan="true"] {cursor:grab}
+.canvas-holder #overlayCanvas[data-pan="true"]:active {cursor:grabbing}
