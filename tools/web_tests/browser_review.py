@@ -68,6 +68,10 @@ def verify(page, origin, fixture):
     stroke("mask-source-add", (173, 153), (176, 153), 10)
     stroke("mask-target-add", (209, 184), (210, 184), 10)
     expect(page.locator("#reviewStatus")).to_contain_text("2 笔")
+    for lang, text in [("en", "2 pending strokes"), ("ja", "2 件"), ("zh-CN", "2 笔")]:
+        page.select_option("#language", lang)
+        expect(page.locator("#reviewStatus")).to_contain_text(text)
+        expect(page.locator("#applyReview")).to_be_disabled()
     # Dispatch through shipped controls: touching Preview is NOT an immediate approval.
     assert page.evaluate("()=>{document.querySelector('#previewReview').click();return document.querySelector('#applyReview').disabled}")
     expect(page.locator("#applyReview")).to_be_enabled()
@@ -97,6 +101,49 @@ def verify(page, origin, fixture):
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth"), width
 
 
+def verify_languages(page, origin, fixture):
+    page.goto(origin)
+    page.locator("#projectInput").set_input_files(fixture)
+    expect(page.locator("#overlayCanvas")).to_be_visible()
+    page.evaluate("""() => {
+        window.firstRow = document.querySelector('.page-row')
+        window.firstOption = document.querySelector('#sourceSelect').options[1]
+    }""")
+    page.locator("#nextPage").click()
+    expect(page.locator("#pagePosition")).to_have_text("2 / 2")
+    assert page.evaluate("""() => firstRow === document.querySelector('.page-row')
+        && firstOption === document.querySelector('#sourceSelect').options[1]""")
+    page.locator("#focusMode").click()
+    expect(page.locator("#materials")).to_be_hidden()
+    page.keyboard.press("Escape")
+    expect(page.locator("#materials")).to_be_visible()
+    page.locator('[data-panel="export"]').click()
+    page.select_option("#deliveryFormat", "webp")
+    for lang, label in [("en", "Open project"), ("zh-CN", "打开工作区"), ("ja", "開く")]:
+        page.select_option("#language", lang)
+        expect(page.locator("html")).to_have_attribute("lang", lang)
+        expect(page.locator("#openProject")).to_have_text(label)
+        expect(page.locator("#pagePosition")).to_have_text("2 / 2")
+        expect(page.locator("#deliveryFormat")).to_have_value("webp")
+        expect(page.locator("#exportPage")).to_contain_text("WEBP")
+        for width in [320, 390, 768, 850, 851, 1024, 1440]:
+            page.set_viewport_size({"width": width, "height": 850})
+            assert page.evaluate("document.documentElement.scrollWidth<=innerWidth"), (lang, width)
+    page.select_option("#deliveryFormat", "png")
+    with page.expect_download() as exported:
+        page.locator("#exportAll").click()
+    with zipfile.ZipFile(exported.value.path()) as book, zipfile.ZipFile(fixture) as source:
+        entries = sorted(n for n in book.namelist() if n.endswith(".png"))
+        assert len(entries) == 2
+        for i, name in enumerate(entries):
+            image = Image.open(io.BytesIO(book.read(name))).convert("RGB")
+            original = Image.open(io.BytesIO(source.read(f"target/{i:04d}.png")))
+            assert image.size == original.size and image.tobytes() == original.tobytes()
+    page.reload()
+    expect(page.locator("#language")).to_have_value("ja")
+    expect(page.locator("#openProject")).to_have_text("開く")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         fixture = Path(tmp) / "test.zip"
@@ -114,8 +161,12 @@ if __name__ == "__main__":
                     origin=f"http://127.0.0.1:{srv.server_port}/"
                     ctx.route("**/*", lambda route:route.continue_() if route.request.url.startswith(origin) else route.abort())
                     verify(page,origin,fixture)
+                    fresh = ctx.new_page()
+                    fresh.on("pageerror", lambda error: errors.append(str(error)))
+                    fresh.on("dialog", lambda d: d.accept())
+                    verify_languages(fresh,origin,fixture)
                     assert not errors,errors
                     browser.close()
             finally:
                 srv.shutdown()
-    print("PASS: preview receipt/undo-redo, draft guards, read-only pan, seven viewport widths")
+    print("PASS: preview receipt/undo-redo, draft guards, read-only pan, three languages, seven viewport widths, focus, page reuse, lossless ZIP")

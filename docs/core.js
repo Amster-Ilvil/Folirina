@@ -25,10 +25,15 @@ export async function unpack(files,prefix){
      const z=await JSZip.loadAsync(f);
      const entries=Object.values(z.files).filter(e=>!e.dir&&!/(^|\/)__MACOSX\//i.test(e.name)&&!/(^|\/)\._/.test(e.name)&&isImageName(e.name)).sort((a,b)=>naturalCompare(a.name,b.name));
      if(entries.length>1000)throw Error('单个 ZIP 最多导入 1000 张图片');
-     for(const e of entries){if(e._data?.uncompressedSize>60*1024*1024)throw Error('ZIP 内有超过 60MB 的图片，请分卷导入');const blob=await e.async('blob');out.push({id:`${prefix}-${++seq}-${Date.now()}`,name:e.name,blob,url:URL.createObjectURL(blob)})}
-   }else if(isImageName(f.name))out.push({id:`${prefix}-${++seq}-${Date.now()}`,name:f.webkitRelativePath||f.name,blob:f,url:URL.createObjectURL(f)});
+     if(out.length+entries.length>1000)throw Error('单批最多导入 1000 页');
+     for(const e of entries){if(e._data?.uncompressedSize>60*1024*1024)throw Error('ZIP 内有超过 60MB 的图片，请分卷导入');const blob=await e.async('blob');out.push({id:`${prefix}-${++seq}-${Date.now()}`,name:e.name,blob})}
+   }else if(isImageName(f.name))out.push({id:`${prefix}-${++seq}-${Date.now()}`,name:f.webkitRelativePath||f.name,blob:f});
  }
- return out.sort((a,b)=>naturalCompare(a.name,b.name));
+ if(out.length>1000)throw Error('单批最多导入 1000 页');
+ out.sort((a,b)=>naturalCompare(a.name,b.name));
+ // Allocate URLs only after every archive was successfully read.
+ for(const item of out)item.url=URL.createObjectURL(item.blob);
+ return out;
 }
 export function releaseItems(items){items.forEach(i=>URL.revokeObjectURL(i.url));clearBitmaps()}
 export function defaultPair(targetIndex,sourceCount){return {tgt:targetIndex,src:targetIndex<sourceCount?targetIndex:null,skip:false,dx:0,dy:0,scale:1,affine:null,homography:null,alignDiagnostics:null,edits:[],undo:[],redo:[],score:null}}
@@ -45,16 +50,23 @@ export function brushOrSelectionMask(edit,x,y,w,h){
  }else{
    const p=edit.points||[];cx.lineWidth=edit.brush||20;
    if(p.length===1){cx.beginPath();cx.arc(p[0].x-x,p[0].y-y,cx.lineWidth/2,0,Math.PI*2);cx.fill()}
-   else if(p.length>1){cx.beginPath();cx.moveTo(p[0].x-x,p[0].y-y);p.slice(1).forEach(k=>cx.lineTo(k.x-x,k.y-y));cx.stroke()}
+   else if(p.length>1){cx.beginPath();cx.moveTo(p[0].x-x,p[0].y-y);for(let i=1;i<p.length;i++)cx.lineTo(p[i].x-x,p[i].y-y);cx.stroke()}
  }
- return cx.getImageData(0,0,w,h).data;
+ const mask=cx.getImageData(0,0,w,h).data;
+ c.width=c.height=0;
+ return mask;
 }
 export function getBounds(edit,W,H){
  const brush=edit.shape==='brush';
  const pts=brush?(edit.points||[]):[edit.start,edit.end].filter(Boolean);if(!pts.length)return null;
  const r=brush?((edit.brush||20)/2+3):2;
- const x=clamp(Math.floor(Math.min(...pts.map(p=>p.x))-r),0,W),y=clamp(Math.floor(Math.min(...pts.map(p=>p.y))-r),0,H);
- const xx=clamp(Math.ceil(Math.max(...pts.map(p=>p.x))+r),0,W),yy=clamp(Math.ceil(Math.max(...pts.map(p=>p.y))+r),0,H);
+ let left=Infinity,top=Infinity,right=-Infinity,bottom=-Infinity;
+ for(const p of pts){
+   left=Math.min(left,p.x);right=Math.max(right,p.x);
+   top=Math.min(top,p.y);bottom=Math.max(bottom,p.y);
+ }
+ const x=clamp(Math.floor(left-r),0,W),y=clamp(Math.floor(top-r),0,H);
+ const xx=clamp(Math.ceil(right+r),0,W),yy=clamp(Math.ceil(bottom+r),0,H);
  return xx>x&&yy>y?{x,y,w:xx-x,h:yy-y}:null;
 }
 const projectiveCache=new WeakMap();
@@ -69,31 +81,38 @@ function projectiveSourceCanvas(source,W,H,pair){
  const inv=invertH(h);if(!inv)throw Error('透视配准矩阵不可逆');
  const from=nativeCanvas(source.width,source.height),fc=from.getContext('2d',{willReadFrequently:true});fc.drawImage(source,0,0);
  const pixels=fc.getImageData(0,0,source.width,source.height).data;
+ from.width=from.height=0;
  const out=nativeCanvas(W,H),oc=out.getContext('2d',{willReadFrequently:true});
- const image=oc.createImageData(W,H),data=image.data,sw=source.width,sh=source.height;
+ // Reuse a strip of up to 4 MiB instead of allocating another full RGBA page.
+ const rows=Math.min(H,Math.max(1,Math.floor(1048576/W)));
+ const image=oc.createImageData(W,rows),data=image.data,sw=source.width,sh=source.height;
  // Incremental projective coordinates avoid 9 multiplications per output pixel.
  // Bilinear filtering is essential for gray screentones / fine manga contours.
- for(let y=0;y<H;y++){
-  let ax=inv[1]*y+inv[2],ay=inv[4]*y+inv[5],aw=inv[7]*y+inv[8];
-  for(let x=0;x<W;x++,ax+=inv[0],ay+=inv[3],aw+=inv[6]){
-   if(aw<=1e-10)continue;
-   const fx=ax/aw,fy=ay/aw;
-   if(fx<0||fy<0||fx>=sw-1||fy>=sh-1)continue;
-   const xx=Math.floor(fx),yy=Math.floor(fy),rx=fx-xx,ry=fy-yy;
-   const i=(yy*sw+xx)*4,j=(y*W+x)*4;
-   const a=(1-rx)*(1-ry),b=rx*(1-ry),c=(1-rx)*ry,d=rx*ry;
-   for(let k=0;k<4;k++)data[j+k]=Math.round(pixels[i+k]*a+pixels[i+4+k]*b+pixels[i+sw*4+k]*c+pixels[i+sw*4+4+k]*d);
+ for(let start=0;start<H;start+=rows){
+  if(start)data.fill(0);
+  const end=Math.min(start+rows,H);
+  for(let y=start;y<end;y++){
+   let ax=inv[1]*y+inv[2],ay=inv[4]*y+inv[5],aw=inv[7]*y+inv[8];
+   for(let x=0;x<W;x++,ax+=inv[0],ay+=inv[3],aw+=inv[6]){
+    if(aw<=1e-10)continue;
+    const fx=ax/aw,fy=ay/aw;
+    if(fx<0||fy<0||fx>=sw-1||fy>=sh-1)continue;
+    const xx=Math.floor(fx),yy=Math.floor(fy),rx=fx-xx,ry=fy-yy;
+    const i=(yy*sw+xx)*4,j=((y-start)*W+x)*4;
+    const a=(1-rx)*(1-ry),b=rx*(1-ry),c=(1-rx)*ry,d=rx*ry;
+    for(let k=0;k<4;k++)data[j+k]=Math.round(pixels[i+k]*a+pixels[i+4+k]*b+pixels[i+sw*4+k]*c+pixels[i+sw*4+4+k]*d);
+   }
   }
+  oc.putImageData(image,0,start);
  }
- oc.putImageData(image,0,0);from.width=from.height=0;
  // One cached high-resolution warp per loaded bitmap; repeated brush strokes
  // do not reprocess the entire page unless registration settings change.
  projectiveCache.set(source,{key,canvas:out});return out;
 }
 export function warpedSource(source,targetWidth,targetHeight,pair){
+  if(source&&Array.isArray(pair.homography)&&pair.homography.length===9&&pair.homography.every(Number.isFinite))return projectiveSourceCanvas(source,targetWidth,targetHeight,pair);
  const c=nativeCanvas(targetWidth,targetHeight);const ctx=c.getContext('2d',{willReadFrequently:true});
  if(source){
-  if(Array.isArray(pair.homography)&&pair.homography.length===9&&pair.homography.every(Number.isFinite))return projectiveSourceCanvas(source,targetWidth,targetHeight,pair);
   if(Array.isArray(pair.affine)&&pair.affine.length===6&&pair.affine.every(Number.isFinite)){
    const [a,b,c,d,e,f]=pair.affine,zoom=pair.scale||1;
    const midX=targetWidth/2,midY=targetHeight/2;
@@ -120,9 +139,8 @@ function sampleSafePaper(ctx,box,mask,pixelData,W,H){
     const w=x2-x,h=y2-y;
     if(w<2||h<2)continue;
     const surrounding=ctx.getImageData(x,y,w,h);
-    const sampleMask=new Uint8ClampedArray(w*h*4);
-    for(let k=3;k<sampleMask.length;k+=4)sampleMask[k]=255;
-    const profile=samplePaper(surrounding.data,sampleMask);
+    // samplePaper already rejects transparent pixels at the same alpha cutoff.
+    const profile=samplePaper(surrounding.data,surrounding.data);
     // Trust the closest coherent flat-color neighborhood, not an arbitrary
     // distant all-page bright region. Deliberately never force art to white.
     if(profile.safe)return {...profile,sampledRadius:pad};
@@ -134,55 +152,79 @@ export function compose(target,source,pair,settings={}){
  if(!target)throw Error('缺少 TARGET');
  const W=target.width,H=target.height;const canvas=nativeCanvas(W,H);const ctx=canvas.getContext('2d',{willReadFrequently:true});ctx.drawImage(target,0,0);
  if(!pair.edits?.length)return canvas;
- const base=nativeCanvas(W,H),baseCtx=base.getContext('2d',{willReadFrequently:true});baseCtx.drawImage(target,0,0);
- const srcC=warpedSource(source,W,H,pair),srcCtx=srcC.getContext('2d',{willReadFrequently:true});
- for(const edit of pair.edits){
-   const box=edit.kind==='reviewed'?edit.box:getBounds(edit,W,H);if(!box)continue;
-   if(edit.kind==='reviewed'&&(box.x<0||box.y<0||box.w<1||box.h<1||box.x+box.w>W||box.y+box.h>H||box.w*box.h>4_000_000))throw Error('人工掩码区域越界');
-   const mask=edit.kind==='reviewed'?null:brushOrSelectionMask(edit,box.x,box.y,box.w,box.h);
-   const current=ctx.getImageData(box.x,box.y,box.w,box.h),dst=current.data;
-   const original=baseCtx.getImageData(box.x,box.y,box.w,box.h).data;
-   const src=['transfer','reviewed'].includes(edit.kind)?srcCtx.getImageData(box.x,box.y,box.w,box.h).data:null;
-   if(edit.kind==='reviewed'){
-     const result=applyReviewedTransfer(dst,original,src,edit,box.w,box.h);
-     settings.onStrokeResult?.(edit,result);ctx.putImageData(current,box.x,box.y);continue;
-   }
-   const threshold=edit.threshold??settings.threshold??185;
-   const paper=edit.paper??settings.paper??255;
-   const offset=edit.cloneOffset||{x:0,y:0};
-   const origFull=edit.kind==='clone'?baseCtx.getImageData(0,0,W,H).data:null;
-   if(edit.kind==='transfer'){
-     const targetProfile=edit.mode==='texture'?null:sampleSafePaper(baseCtx,box,mask,original,W,H);
-     const sourceProfile=edit.mode==='texture'?null:(src?sampleSafePaper(srcCtx,box,mask,src,W,H):{safe:false,reason:'缺少中文源图'});
-     let result;
-     if(edit.mode==='texture'){
-       result=src?applyRegisteredTexturePatch(dst,original,src,mask,box.w,box.h,'texture'):{applied:false,reason:'缺少中文 SOURCE'};
-     }else if(!targetProfile.safe || !sourceProfile.safe){
-       // Structured background / screen-tones: never paint it white. Use the
-       // aligned SOURCE image only under the user's explicit brush path.
-       result=src?applyRegisteredTexturePatch(dst,original,src,mask,box.w,box.h,edit.mode||'hole'):{applied:false,reason:'缺少中文 SOURCE'};
-     }else{
-       result=applyProtectedInk(dst,original,src||new Uint8ClampedArray(dst.length),mask,targetProfile,sourceProfile,edit.mode||'hole',threshold);
-     }
-     if(!result.applied){
-       if(settings.rejectUnsafe)throw Error('背景保护已阻止不安全的文字替换：'+result.reason);
-       settings.onGuard?.(result.reason,edit);
-     }
-     settings.onStrokeResult?.(edit,result);
-     // No paint on uncertain backgrounds; no destructive fallback.
-   }else for(let y=0;y<box.h;y++)for(let x=0;x<box.w;x++){
-     const i=(y*box.w+x)*4;if(mask[i+3]<128)continue;
-     if(edit.kind==='erase'){dst[i]=paper;dst[i+1]=paper;dst[i+2]=paper}
-     else if(edit.kind==='restore'){dst[i]=original[i];dst[i+1]=original[i+1];dst[i+2]=original[i+2]}
-     else if(edit.kind==='clone'){
-       const sx=clamp(Math.round(box.x+x+offset.x),0,W-1),sy=clamp(Math.round(box.y+y+offset.y),0,H-1),j=(sy*W+sx)*4;
-       dst[i]=origFull[j];dst[i+1]=origFull[j+1];dst[i+2]=origFull[j+2];
-     }
-     dst[i+3]=255;
-   }
-   ctx.putImageData(current,box.x,box.y);
+ // Until the first write, ctx itself is the immutable target.
+ let base=null,baseCtx=ctx,srcC=null,srcCtx=null;
+ let written=false;
+ try{
+  for(const edit of pair.edits){
+    const box=edit.kind==='reviewed'?edit.box:getBounds(edit,W,H);if(!box)continue;
+    if(edit.kind==='reviewed'&&(box.x<0||box.y<0||box.w<1||box.h<1||box.x+box.w>W||box.y+box.h>H||box.w*box.h>4_000_000))throw Error('人工掩码区域越界');
+    const mask=edit.kind==='reviewed'?null:brushOrSelectionMask(edit,box.x,box.y,box.w,box.h);
+    const current=ctx.getImageData(box.x,box.y,box.w,box.h),dst=current.data;
+    const transfer=edit.kind==='transfer'||edit.kind==='reviewed';
+    if(written&&!base&&edit.kind!=='erase'){
+      base=nativeCanvas(W,H);baseCtx=base.getContext('2d',{willReadFrequently:true});
+      baseCtx.drawImage(target,0,0);
+    }
+    if(transfer&&!srcCtx){
+      srcC=warpedSource(source,W,H,pair);
+      srcCtx=srcC.getContext('2d',{willReadFrequently:true});
+    }
+    const original=transfer||edit.kind==='restore'?baseCtx.getImageData(box.x,box.y,box.w,box.h).data:null;
+    const src=transfer?srcCtx.getImageData(box.x,box.y,box.w,box.h).data:null;
+    written=true;
+    if(edit.kind==='reviewed'){
+      const result=applyReviewedTransfer(dst,original,src,edit,box.w,box.h);
+      settings.onStrokeResult?.(edit,result);ctx.putImageData(current,box.x,box.y);continue;
+    }
+    const threshold=edit.threshold??settings.threshold??185;
+    const paper=edit.paper??settings.paper??255;
+    const offset=edit.cloneOffset||{x:0,y:0};
+    // Read only the translated footprint, including clamped edge samples.
+    let clone,x0,y0;
+    if(edit.kind==='clone'){
+      x0=clamp(Math.round(box.x+offset.x),0,W-1);
+      y0=clamp(Math.round(box.y+offset.y),0,H-1);
+      const x1=clamp(Math.round(box.x+box.w-1+offset.x),0,W-1);
+      const y1=clamp(Math.round(box.y+box.h-1+offset.y),0,H-1);
+      clone=baseCtx.getImageData(x0,y0,x1-x0+1,y1-y0+1);
+    }
+    if(edit.kind==='transfer'){
+      const targetProfile=edit.mode==='texture'?null:sampleSafePaper(baseCtx,box,mask,original,W,H);
+      const sourceProfile=edit.mode==='texture'?null:(src?sampleSafePaper(srcCtx,box,mask,src,W,H):{safe:false,reason:'缺少中文源图'});
+      let result;
+      if(edit.mode==='texture'){
+        result=src?applyRegisteredTexturePatch(dst,original,src,mask,box.w,box.h,'texture'):{applied:false,reason:'缺少中文 SOURCE'};
+      }else if(!targetProfile.safe || !sourceProfile.safe){
+        // Structured background / screen-tones: never paint it white. Use the
+        // aligned SOURCE image only under the user's explicit brush path.
+        result=src?applyRegisteredTexturePatch(dst,original,src,mask,box.w,box.h,edit.mode||'hole'):{applied:false,reason:'缺少中文 SOURCE'};
+      }else{
+        result=applyProtectedInk(dst,original,src||new Uint8ClampedArray(dst.length),mask,targetProfile,sourceProfile,edit.mode||'hole',threshold);
+      }
+      if(!result.applied){
+        if(settings.rejectUnsafe)throw Error('背景保护已阻止不安全的文字替换：'+result.reason);
+        settings.onGuard?.(result.reason,edit);
+      }
+      settings.onStrokeResult?.(edit,result);
+      // No paint on uncertain backgrounds; no destructive fallback.
+    }else for(let y=0;y<box.h;y++)for(let x=0;x<box.w;x++){
+      const i=(y*box.w+x)*4;if(mask[i+3]<128)continue;
+      if(edit.kind==='erase'){dst[i]=paper;dst[i+1]=paper;dst[i+2]=paper}
+      else if(edit.kind==='restore'){dst[i]=original[i];dst[i+1]=original[i+1];dst[i+2]=original[i+2]}
+      else if(edit.kind==='clone'){
+        const sx=clamp(Math.round(box.x+x+offset.x),0,W-1),sy=clamp(Math.round(box.y+y+offset.y),0,H-1),j=((sy-y0)*clone.width+sx-x0)*4;
+        dst[i]=clone.data[j];dst[i+1]=clone.data[j+1];dst[i+2]=clone.data[j+2];
+      }
+      dst[i+3]=255;
+    }
+    ctx.putImageData(current,box.x,box.y);
+  }
+  return canvas;
+ }finally{
+   if(base)base.width=base.height=0;
+   if(srcC&&projectiveCache.get(source)?.canvas!==srcC)srcC.width=srcC.height=0;
  }
- return canvas;
 }
 export function alignmentScore(source,target,dx=0,dy=0){
  const w=95,h=Math.round(95*target.height/target.width),a=nativeCanvas(w,h),b=nativeCanvas(w,h);
