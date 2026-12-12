@@ -300,3 +300,34 @@ html,body,.layout {min-width:0}
  .view-tabs{flex-wrap:wrap}
  .view-tabs button{flex:auto}
 }
+
+/* Opt-in detector. Keep manual tools visible when collapsed. */
+#modelPanel{flex:none;grid-column:1/-1;min-width:0;max-width:100%;margin:10px 0;padding:0 10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);font-size:12px;overflow-wrap:anywhere}
+#modelPanel [hidden]{display:none!important}
+#modelPanel summary{padding:11px 0;font-weight:600;color:var(--accent);cursor:pointer}
+#modelBadge{display:inline-block;border-radius:12px;padding:2px 6px;margin-left:3px;background:var(--surface2);color:var(--text);font-size:11px}
+#modelPanel .model-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px 16px;padding-bottom:12px}
+#modelPanel section{display:flex;flex-direction:column;gap:7px;min-width:0;border-top:1px solid var(--line);padding-top:10px}
+#modelPanel p,#modelPanel output{font-size:12px;line-height:1.55;margin:0;color:var(--muted);white-space:pre-line}
+#modelPanel output:empty{display:none}
+#modelPanel #jobStatus[data-error=true]{color:var(--warning)}
+#modelPanel label{margin:0;font-size:12px;color:var(--text);font-weight:600}
+#modelPanel input[type=url],#modelPanel select{box-sizing:border-box;width:100%;min-width:0;padding:7px;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:7px;font:inherit}
+#modelPanel .model-actions{display:flex;gap:6px;flex-wrap:wrap}
+#modelPanel button{flex:1 1 auto;min-width:0;white-space:normal;min-height:32px;font-size:12px;padding:5px;justify-content:center;height:auto}
+#modelPanel #batchStart,#modelPanel #jobCancel{flex:none;width:100%}
+#modelPanel progress{width:100%;accent-color:var(--accent)}
+#modelPanel #batchResults{max-height:172px;overflow:auto;list-style:none;margin:0;padding:0}
+#modelPanel li{padding:5px 0;border-top:1px solid var(--line)}
+@media(max-width:850px){
+ #modelPanel button,#modelPanel select,#modelPanel input[type=url]{min-height:44px}
+ #modelPanel input[type=url],#modelPanel select{font-size:16px}
+ #modelPanel summary{padding-block:14px}
+}
+#batchLog #batchFilter{margin:5px 0}
+#batchLog #batchFound{display:block;margin:5px 0}
+#batchLog #batchResults li{padding:0}
+#batchLog #batchResults button{display:block;min-height:38px;text-align:start;width:100%;color:var(--text);background:transparent;border:0;border-inline-start:3px solid transparent;overflow-wrap:anywhere}
+#batchLog #batchResults button:is(:hover,:focus-visible){background:var(--surface2)}
+#batchLog #batchResults button[aria-current=page]{border-color:var(--accent);background:var(--surface2);color:var(--accent)}
+@media(max-width:850px){#batchLog #batchResults button{min-height:44px}}

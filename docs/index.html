@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#ffffff">
-  <meta name="description" content="Folirina Web Lite — 中文漫画 SOURCE 与高清日文 TARGET 本地对齐、遮罩、Direct Patch 和批量导出。不需要 AI 模型、不上传漫画图片；按质量门槛选择仿射或透视配准。">
+  <meta name="description" content="Folirina Web Lite — 中文漫画 SOURCE 与高清日文 TARGET 本地对齐、遮罩、Direct Patch 和批量导出。手动编辑无需模型、不上传漫画图片；按质量门槛选择仿射或透视配准。">
   <title>Folirina Web v0.3.9 · 漫画修复工作台</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" type="image/png" href="icon-192.png">
-  <link rel="stylesheet" href="styles.css?v=studio-1">
+  <link rel="stylesheet" href="styles.css?v=batch-1">
 </head>
 <body>
   <div class="app-shell">
@@ -53,9 +53,57 @@
         <div class="canvas-area" id="canvasArea"><div class="empty-state" id="emptyState"><svg class="spread" viewBox="0 0 148 104" aria-hidden="true">
 <g fill="white" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
 <g transform="rotate(-10 60 60)"><rect x="24" y="15" width="60" height="78" rx="5"/><path fill="var(--surface2)" d="M31 22h45v27H31zM31 55h19v30H31zM56 55h20v30H56z"/></g>
-<g transform="rotate(8 98 52)"><rect x="67" y="9" width="60" height="82" rx="5"/><path fill="#e3f6f2" d="M74 16h46v40H74zM74 62h46v22H74z"/><path d="M81 34a16 12 0 1 1 17 12l-9 5 2-6Q81 42 81 34z"/><path d="M89 32h16m-14 5h9M81 76l10-9 6 6 6-4 10 9" fill="none"/></g><path d="M15 5v16M7 13h16m110 56h12m-6-6v12"/></g></svg><h2>等待导入中日图片</h2><p>分别导入中文版与日文底图。同页配准完成后，用差异检查圈选文字。</p><div class="start-actions"><button class="button primary" id="startSource">导入中文版</button><button class="button" id="startTarget">导入日文版</button></div><div class="empty-tags"><span>无 AI 模型</span><span>高清底图保护</span><span>纯浏览器运行</span></div></div><div id="canvasScroller" class="canvas-scroller hidden"><div class="canvas-holder" id="canvasHolder"><canvas id="editorCanvas" aria-label="漫画图像编辑画布"></canvas><canvas id="overlayCanvas" aria-hidden="true"></canvas></div></div><div class="canvas-footer" id="canvasFooter"><span id="imageDims">未加载图片</span><span id="renderHint">选择迁移区域时请避开气泡边框和人物线条</span><div class="zoom-controls"><label for="viewZoom">显示</label><select id="viewZoom" aria-label="漫画显示比例"><option value="fit">适应窗口</option><option value="width">适应宽度</option><option value="25">25%</option><option value="50">50%</option><option value="75">75%</option><option value="100">100%</option><option value="125">125%</option><option value="150">150%</option><option value="200">200%</option><option id="customZoom" value="custom" hidden>自定义</option></select><input id="zoomPercent" type="number" min="10" max="300" step="1" value="100" aria-label="自定义显示百分比"><span>%</span><span id="zoomInfo">适应窗口</span></div></div></div>
+<g transform="rotate(8 98 52)"><rect x="67" y="9" width="60" height="82" rx="5"/><path fill="#e3f6f2" d="M74 16h46v40H74zM74 62h46v22H74z"/><path d="M81 34a16 12 0 1 1 17 12l-9 5 2-6Q81 42 81 34z"/><path d="M89 32h16m-14 5h9M81 76l10-9 6 6 6-4 10 9" fill="none"/></g><path d="M15 5v16M7 13h16m110 56h12m-6-6v12"/></g></svg><h2>等待导入中日图片</h2><p>分别导入中文版与日文底图。同页配准完成后，用差异检查圈选文字。</p><div class="start-actions"><button class="button primary" id="startSource">导入中文版</button><button class="button" id="startTarget">导入日文版</button></div><div class="empty-tags"><span>手动模式无需模型</span><span>高清底图保护</span><span>纯浏览器运行</span></div></div><div id="canvasScroller" class="canvas-scroller hidden"><div class="canvas-holder" id="canvasHolder"><canvas id="editorCanvas" aria-label="漫画图像编辑画布"></canvas><canvas id="overlayCanvas" aria-hidden="true"></canvas></div></div><div class="canvas-footer" id="canvasFooter"><span id="imageDims">未加载图片</span><span id="renderHint">选择迁移区域时请避开气泡边框和人物线条</span><div class="zoom-controls"><label for="viewZoom">显示</label><select id="viewZoom" aria-label="漫画显示比例"><option value="fit">适应窗口</option><option value="width">适应宽度</option><option value="25">25%</option><option value="50">50%</option><option value="75">75%</option><option value="100">100%</option><option value="125">125%</option><option value="150">150%</option><option value="200">200%</option><option id="customZoom" value="custom" hidden>自定义</option></select><input id="zoomPercent" type="number" min="10" max="300" step="1" value="100" aria-label="自定义显示百分比"><span>%</span><span id="zoomInfo">适应窗口</span></div></div></div>
       </section>
-      <aside class="sidebar rightbar" id="settings" data-section="edit" tabindex="-1"><div class="panel-heading"><div class="rail-jumps"><a href="#manual-workbench">返回复核 ↑</a></div><div class="eyebrow">INSPECTOR</div><h2>局部处理</h2><p>不依赖 OCR / AI。对齐后在 TARGET 画布上标记文字迁移区域。</p></div>
+      <aside class="sidebar rightbar" id="settings" data-section="edit" tabindex="-1"><div class="panel-heading"><div class="rail-jumps"><a href="#manual-workbench">返回复核 ↑</a></div><div class="eyebrow">INSPECTOR</div><h2>局部处理</h2><p>手动模式无需模型。对齐后在 TARGET 画布上标记文字迁移区域。</p></div>
+        <details id="modelPanel" class="model-panel">
+          <summary><span>模型与批量替换</span> <small id="modelBadge">可选</small></summary>
+          <div class="model-grid">
+            <section>
+              <label for="modelChoice">文字检测器</label>
+              <select id="modelChoice" disabled></select>
+              <output id="modelState" for="modelChoice"></output>
+              <label for="modelMirror">模型直链（可选）</label>
+              <input id="modelMirror" type="url" autocomplete="off" spellcheck="false" aria-describedby="mirrorInfo">
+              <p id="mirrorInfo">填写模型文件的 HTTPS 链接，留空时点击下载才会访问发布源。文件校验通过后保存在本机。</p>
+              <div class="model-actions">
+                <button type="button" class="button slim" id="modelDownload" disabled>下载模型</button>
+                <button type="button" class="button slim" id="modelSelectFile" disabled>导入模型</button>
+              </div>
+              <input id="modelImport" type="file" accept=".onnx" hidden>
+              <div class="model-actions">
+                <button type="button" class="link-button" id="modelRefresh">检查缓存</button>
+                <button type="button" class="link-button" id="modelRelease" hidden>释放内存</button>
+                <button type="button" class="link-button" id="modelClear" disabled>清除此模型</button>
+              </div>
+            </section>
+            <section>
+              <label for="batchScope">替换范围</label>
+              <select id="batchScope">
+                <option value="current">仅当前页</option>
+                <option value="all">全部页面</option>
+              </select>
+              <p>仅替换已配准页面中通过检查的白底文字。跳过已编辑页。请逐页复核后导出。</p>
+              <button type="button" class="button primary" id="batchStart" disabled>开始替换</button>
+              <progress hidden id="jobProgress" aria-label="任务进度"></progress>
+              <output id="jobStatus" role="status" aria-live="polite"></output>
+              <button type="button" class="button slim" id="jobCancel" hidden>停止任务</button>
+              <details id="batchLog" hidden>
+                <summary>上次运行记录</summary>
+                <label for="batchFilter">按处理结果筛选</label>
+                <select id="batchFilter">
+                  <option value="all">所有记录</option>
+                  <option value="applied">已替换</option>
+                  <option value="skipped">已跳过</option>
+                  <option value="error">出错</option>
+                </select>
+                <p id="batchGuide">点击页码定位，仅切换页面，不会确认结果。</p>
+                <output id="batchFound" aria-live="polite"></output>
+                <ul id="batchResults" aria-describedby="batchGuide"></ul>
+              </details>
+            </section>
+          </div>
+        </details>
         <div class="sections"><button data-panel="edit" aria-pressed="true">调整</button><button data-panel="mask" aria-pressed="false">掩码</button><button data-panel="export" aria-pressed="false">导出</button></div>
 <div data-group="edit" class="inspector-block"><label for="sourceSelect">对应中文页</label><select id="sourceSelect"><option value="">无对应页</option></select><label class="checkline"><input id="skipPage" type="checkbox"> 导出时跳过此页</label></div>
         <div data-group="edit" class="inspector-block"><div class="inspector-title"><strong>图像对齐</strong><button id="autoAlign" class="link-button" type="button">自动配准</button><button id="resetAlign" class="link-button" type="button">重置</button></div><div class="two-col"><label>水平偏移 X<input id="alignX" type="number" step="1" value="0"></label><label>垂直偏移 Y<input id="alignY" type="number" step="1" value="0"></label></div><label>相对缩放 <span id="scaleValue" class="value">100%</span></label><input id="alignScale" type="range" min="85" max="115" value="100" step="0.2"><details class="guide"><summary>操作说明</summary><p class="field-help">页面配对不等于图像配准：选择页面后自动计算特征配准。未对齐前禁止迁移；偏移单位为 TARGET 像素。自动配准可识别画面特征，矫正横纵缩放、轻微旋转与剪切；不使用 AI 或 OCR。复杂非刚性变形建议桌面版。</p></details><p class="field-help" id="alignStatus">未配准，选中页面后将自动计算</p></div>
@@ -70,7 +118,8 @@
     <footer class="statusbar"><button id="engineToggle" class="button ghost" type="button" disabled title="原生功能需要启动本机 Folirina Python 服务。GitHub Pages 仍为免费纯浏览器 Lite 版。">引擎：浏览器 Lite</button><span class="engine-status" id="engineStatus" title="原生功能需要从本机启动 python tools/web_bridge.py">仅浏览器</span><a class="engine-help" href="native.html" target="_blank" rel="noopener">原生引擎说明</a><a href="https://github.com/Amster-Ilvil/Folirina">GitHub ↗</a><span>浏览器端仿射／透视配准 · 图片不经过服务器</span></footer>
   </div>
   <script src="vendor/jszip.min.js"></script>
-  <script type="module" src="app.js?v=studio-1"></script>
+  <script type="module" src="app.js?v=batch-1"></script>
+  <script type="module" src="model_panel.js"></script>
 <script type="application/json" id="engineVersion">{"bridge":"0.3.0"}</script>
 </body>
 </html>

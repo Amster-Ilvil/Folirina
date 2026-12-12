@@ -1,3 +1,4 @@
+import {alignmentKey} from './auto_replace.js';
 import {invertH} from './homography.js';
 import {applyReviewedTransfer} from './reviewed_masks.js';
 import {samplePaper,applyProtectedInk,applyRegisteredTexturePatch} from './color_composite.js';
@@ -157,11 +158,13 @@ export function compose(target,source,pair,settings={}){
  let written=false;
  try{
   for(const edit of pair.edits){
-    const box=edit.kind==='reviewed'?edit.box:getBounds(edit,W,H);if(!box)continue;
-    if(edit.kind==='reviewed'&&(box.x<0||box.y<0||box.w<1||box.h<1||box.x+box.w>W||box.y+box.h>H||box.w*box.h>4_000_000))throw Error('人工掩码区域越界');
-    const mask=edit.kind==='reviewed'?null:brushOrSelectionMask(edit,box.x,box.y,box.w,box.h);
+    const masked=edit.kind==='reviewed'||edit.kind==='auto';
+    if(edit.kind==='auto'&&edit.alignment!==alignmentKey(pair))throw Error('自动候选的配准已变化，请撤销候选后重新处理。');
+    const box=masked?edit.box:getBounds(edit,W,H);if(!box)continue;
+    if(masked&&(box.x<0||box.y<0||box.w<1||box.h<1||box.x+box.w>W||box.y+box.h>H||box.w*box.h>4_000_000))throw Error('人工掩码区域越界');
+    const mask=masked?null:brushOrSelectionMask(edit,box.x,box.y,box.w,box.h);
     const current=ctx.getImageData(box.x,box.y,box.w,box.h),dst=current.data;
-    const transfer=edit.kind==='transfer'||edit.kind==='reviewed';
+    const transfer=edit.kind==='transfer'||masked;
     if(written&&!base&&edit.kind!=='erase'){
       base=nativeCanvas(W,H);baseCtx=base.getContext('2d',{willReadFrequently:true});
       baseCtx.drawImage(target,0,0);
@@ -173,7 +176,7 @@ export function compose(target,source,pair,settings={}){
     const original=transfer||edit.kind==='restore'?baseCtx.getImageData(box.x,box.y,box.w,box.h).data:null;
     const src=transfer?srcCtx.getImageData(box.x,box.y,box.w,box.h).data:null;
     written=true;
-    if(edit.kind==='reviewed'){
+    if(masked){
       const result=applyReviewedTransfer(dst,original,src,edit,box.w,box.h);
       settings.onStrokeResult?.(edit,result);ctx.putImageData(current,box.x,box.y);continue;
     }
