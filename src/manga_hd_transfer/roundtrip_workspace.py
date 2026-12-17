@@ -1,0 +1,373 @@
+"""Desk projects for extracts, independent of the CN/JP replacement state.
+
+Only relative source basenames are recorded. Opening a portable directory is
+read-only: a pre-manifest workspace is upgraded only on an explicit change.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import unicodedata
+
+from .io_utils import IMAGE_EXTENSIONS, load_json, natural_key, save_json
+from .project_workspace import PROJECT_FILE, _now_iso, _safe_component
+from .workspace_lifecycle import reset_sections, retire
+
+GROUP = "提取与回贴"
+MARKER = ".folirina-roundtrip.json"
+FORMAT = "folirina-roundtrip"
+SECTIONS = ("00_原图", "01_透明导出", "02_导入回传", "02_配准预览", "03_回贴成品",
+            "04_一键预览", "05_单框预览", "06_透明字层", "07_清底预览", "08_手动清底图", "09_白底翻译图", "复核记录", "检测草稿")
+
+
+def stem_key(path: Path) -> str:
+    return unicodedata.normalize("NFC", path.stem).casefold()
+
+
+def _check_directories(root: Path) -> None:
+    if (root / PROJECT_FILE).exists() or any((p / PROJECT_FILE).is_file() for p in root.parents):
+        raise ValueError("这是中日替换项目，请从工作区的「中日替换」打开。")
+    for section in (*SECTIONS, MARKER):
+        item = root / section
+        if item.is_symlink():
+            raise ValueError(f"工作区不能用链接代替 {section}。")
+        if section == MARKER and item.exists() and not item.is_file():
+            raise ValueError("工作区清单不是普通文件。")
+        if section != MARKER and item.exists() and not item.is_dir():
+            raise ValueError(f"工作区目录被同名文件占用：{section}")
+
+
+def read_manifest(path: Path) -> dict | None:
+    root = Path(path).resolve()
+    _check_directories(root)
+    if not (root / MARKER).is_file():
+        return None
+    data = load_json(root / MARKER)
+    if (not isinstance(data, dict) or data.get("format") != FORMAT
+            or data.get("schema_version") != 1 or not isinstance(data.get("pages"), list)):
+        raise ValueError("提取与回贴工作区清单不受支持。")
+    return data
+
+
+def write_queue(root: Path, originals) -> None:
+    root = Path(root).resolve()
+    data = read_manifest(root) or {
+        "format": FORMAT, "schema_version": 1, "name": root.name, "created_at": _now_iso(),
+    }
+    names = []
+    seen = set()
+    for p in originals:
+        p = Path(p)
+        if (p.parent.resolve() != root / SECTIONS[0] or p.is_symlink() or not p.is_file()
+                or p.suffix.casefold() not in IMAGE_EXTENSIONS or stem_key(p) in seen):
+            raise ValueError(f"不是工作区中的唯一原图：{p.name}")
+        names.append(p.name)
+        seen.add(stem_key(p))
+    data.update(pages=names, updated_at=_now_iso())
+    save_json(root / MARKER, data)
+
+
+def _legacy_layout(root: Path) -> bool:
+    # An arbitrary folder called 00_原图 is not proof of project ownership.
+    return (root / SECTIONS[0]).is_dir() and any((root / name).is_dir() for name in SECTIONS[1:])
+
+
+def read_queue(path: Path, *, skip_missing: bool = False) -> list[Path]:
+    root = Path(path).resolve()
+    data = read_manifest(root)
+    folder = root / SECTIONS[0]
+    if not folder.is_dir():
+        raise ValueError("请选择包含 00_原图 的提取与回贴工作区根目录。")
+    if data is None:
+        files = sorted((p for p in folder.iterdir() if p.suffix.casefold() in IMAGE_EXTENSIONS
+                        and not p.is_symlink() and p.is_file()), key=natural_key)
+        if not files and not skip_missing:
+            raise ValueError("旧工作区未找到原图，请添加原图后读取旧导出目录。")
+    else:
+        files = []
+        for name in data["pages"]:
+            if (not isinstance(name, str) or Path(name).name != name or "\\" in name
+                    or Path(name).suffix.casefold() not in IMAGE_EXTENSIONS):
+                raise ValueError("工作区清单包含不安全的原图路径。")
+            p = folder / name
+            if p.is_symlink() or (p.exists() and not p.is_file()):
+                raise ValueError(f"工作区原图路径不是普通文件：{name}")
+            if not p.is_file():
+                if skip_missing:
+                    continue
+                raise ValueError(f"工作区缺少原图：{name}")
+            files.append(p)
+    if len({stem_key(p) for p in files}) != len(files):
+        raise ValueError("多张原图同名，无法安全恢复配对。请先检查 00_原图 中的文件。")
+    return files
+
+
+def create(workspace_root: Path, name: str) -> Path:
+    group = Path(workspace_root).expanduser().resolve() / GROUP
+    if group.is_symlink() or (group / PROJECT_FILE).is_file() or (group / MARKER).is_file():
+        raise ValueError("工作区下的「提取与回贴」被其他项目或链接占用，请更换工作区位置。")
+    _check_directories(group)
+    group.mkdir(parents=True, exist_ok=True)
+    base = _safe_component(name, "未命名")
+    # A fully formed, empty project is visible even before the first import.
+    with tempfile.TemporaryDirectory(prefix=".building-", dir=group) as staging:
+        new = Path(staging) / "new"
+        for section in SECTIONS:
+            (new / section).mkdir(parents=True)
+        dest = group / base
+        number = 1
+        while dest.exists() or dest.is_symlink():
+            number += 1
+            dest = group / f"{base} {number}"
+        now = _now_iso()
+        save_json(new / MARKER, dict(format=FORMAT, schema_version=1, name=dest.name,
+                                     created_at=now, updated_at=now, pages=[]))
+        new.rename(dest)
+        return dest
+
+
+def list_projects(root: Path, extra=()) -> list[Path]:
+    """Discover current managed projects and older portable folders safely."""
+    root = Path(root).expanduser().resolve()
+    results = {}
+    candidates = [Path(p) for p in extra if p]
+    for container in [root / GROUP, root]:
+        if container.is_dir() and not container.is_symlink():
+            try:
+                candidates.extend(container.iterdir())
+            except OSError:
+                pass
+    for path in candidates:
+        try:
+            if (path.is_symlink() or not path.is_dir() or (path / PROJECT_FILE).exists()
+                    or ".folirina-recovery" in path.resolve().parts):
+                continue
+            tag = path / MARKER
+            if not tag.is_file() and not (path / SECTIONS[0]).is_dir():
+                continue
+            if tag.is_symlink():
+                continue
+            results[path.resolve()] = (tag if tag.is_file() else path).stat().st_mtime_ns
+        except OSError:
+            pass
+    return sorted(results, key=lambda p: (results[p], p.name.casefold()), reverse=True)
+
+
+def reset_processing(path: Path) -> Path:
+    original = Path(path).expanduser()
+    if original.is_symlink():
+        raise ValueError("不能重置链接指向的工作区。")
+    root = original.resolve()
+    manifest = read_manifest(root)
+    if manifest is None and not _legacy_layout(root):
+        raise ValueError("未识别为 Folirina 提取与回贴工作区，未重置。")
+    sources = read_queue(root, skip_missing=True)
+    updated = manifest is None or manifest["pages"] != [p.name for p in sources]
+    return reset_sections(root, SECTIONS[1:], SECTIONS[1:],
+                          after=(lambda: write_queue(root, sources)) if updated else None,
+                          metadata_files=(MARKER,) if updated else ())
+
+
+def delete_project(workspace_root: Path, path: Path) -> Path:
+    original = Path(path).expanduser()
+    group = Path(workspace_root).expanduser().resolve() / GROUP
+    if original.is_symlink() or group.is_symlink():
+        raise ValueError("不能删除链接指向的项目。")
+    root = original.resolve()
+    if root == group or group.is_relative_to(root):
+        raise ValueError("这是工作区容器，不是独立项目。")
+    manifest = read_manifest(root)
+    if manifest is None and not _legacy_layout(root):
+        raise ValueError("未识别为 Folirina 提取与回贴工作区，未删除。")
+    # Moving a verified project is safe even if an original page is offline or
+    # has been removed. Opening it and deleting it need not have identical requirements.
+    if root.parent != group or manifest is None:
+        # Portable projects can be managed too, but a folder
+        # containing unrelated top-level data must never be retired wholesale.
+        unknown = [item.name for item in root.iterdir()
+                   if item.name not in {*SECTIONS, MARKER}
+                   and not (item.name == ".DS_Store" and not item.is_symlink() and item.is_file())]
+        if unknown:
+            raise ValueError("此搬移工作区含其他文件，请先移走它们；项目未删除。")
+    return retire(root)
+
+
+# Generated file stems are parsed by section rather than using a prefix glob:
+# resetting 40 must not take 400.png, 40-extra.png or another page's result.
+_PAGE_RESET_MARKER = "单页重置记录.json"
+
+
+def _page_file_owners(relative: Path) -> set[str]:
+    import re
+    if len(relative.parts) != 2:
+        return set()
+    section, name = relative.parts
+    p = Path(name)
+    stem, ext = stem_key(p), p.suffix.casefold()
+    plain = {
+        "01_透明导出": {".png", ".json"}, "02_导入回传": IMAGE_EXTENSIONS,
+        "02_配准预览": {".png"}, "03_回贴成品": {".png", ".json"},
+        "04_一键预览": {".png", ".json"}, "07_清底预览": {".png"},
+        "08_手动清底图": {".json"}, "09_白底翻译图": {".png"},
+        "复核记录": {".json"}, "检测草稿": {".json"},
+    }
+    owners = {stem} if ext in plain.get(section, ()) else set()
+    lengths = {"02_导入回传": 16, "05_单框预览": 12,
+               "06_透明字层": 16, "08_手动清底图": 64}
+    allowed = IMAGE_EXTENSIONS if section == "02_导入回传" else (
+        {".png"} if section == "08_手动清底图" else {".png", ".json"})
+    if section in lengths and ext in allowed:
+        match = re.fullmatch(r"(.+)-[0-9a-f]{%s}" % lengths[section], stem)
+        if match:
+            owners.add(match[1])
+    suffixes = {
+        ("03_回贴成品", ".png"): ("-直接回贴",),
+        ("03_回贴成品", ".json"): ("-直接回贴",),
+        ("07_清底预览", ".png"): ("-直接", "-检测清底", "-检测清底-范围"),
+        ("07_清底预览", ".json"): ("-检测清底",),
+        ("09_白底翻译图", ".txt"): ("-翻译说明",),
+    }
+    for tail in suffixes.get((section, ext), ()):
+        if stem.endswith(tail) and len(stem) > len(tail):
+            owners.add(stem[:-len(tail)])
+    return owners
+
+
+def _page_identity(project, source):
+    project, source = Path(project), Path(source)
+    if project.is_symlink() or source.is_symlink():
+        raise ValueError("不能重置链接指向的项目或原图。")
+    root = project.resolve()
+    if read_manifest(root) is None and not _legacy_layout(root):
+        raise ValueError("未识别为提取与回贴项目。")
+    src = source.resolve()
+    queue = read_queue(root, skip_missing=True)
+    if src not in queue:
+        raise ValueError("只能重置工作区队列里的原图。")
+    known = {stem_key(p) for p in (root / SECTIONS[0]).iterdir()
+             if p.suffix.casefold() in IMAGE_EXTENSIONS}
+    return root, src, known
+
+
+def _safe_page_artifacts(root, src, known):
+    key = stem_key(src)
+    wanted = []
+    for section in SECTIONS[1:]:
+        folder = root / section
+        if not folder.is_dir():
+            continue
+        for entry in folder.iterdir():
+            rel = Path(section) / entry.name
+            owners = _page_file_owners(rel)
+            if key not in owners:
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                raise ValueError(f"本页文件不是普通文件，未重置：{entry.name}")
+            if (owners & known) - {key}:
+                raise ValueError(f"文件名同时对应其他页，未重置：{entry.name}")
+            wanted.append(rel)
+    if not wanted:
+        return []
+    # Portable projects may explicitly reference one another's return copies.
+    # Do not remove any path referenced by another page's valid review record.
+    shared = set(wanted)
+    review_dir = root / "复核记录"
+    if review_dir.is_dir():
+        for review in review_dir.iterdir():
+            if (stem_key(review) == key or review.suffix.casefold() != ".json"
+                    or review.is_symlink() or not review.is_file() or review.stat().st_size > 8_000_000):
+                continue
+            try:
+                record = load_json(review)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            for field in ("return_rel", "output_rel", "return_path"):
+                value = record.get(field)
+                if not isinstance(value, str):
+                    continue
+                path = Path(value)
+                if path.is_absolute() and path.is_relative_to(root):
+                    path = path.relative_to(root)
+                if path in shared:
+                    raise ValueError(f"其他页还在引用 {path.name}，未重置。")
+    return sorted(wanted)
+
+
+def reset_page(project: Path, source: Path) -> Path | None:
+    """Move one page's generated files to a recovery slot, never its original."""
+    from .workspace_lifecycle import _backup_slot
+    from .roundtrip_service import sha
+    root, src, known = _page_identity(project, source)
+    files = _safe_page_artifacts(root, src, known)
+    if not files:
+        return None
+    slot = _backup_slot(root, "单页重置")
+    slot.mkdir()
+    moved = []
+    marker = slot / _PAGE_RESET_MARKER
+    try:
+        save_json(marker, dict(version=1, project=root.name, page=src.name,
+                               original_sha256=sha(src), files=[p.as_posix() for p in files]))
+        for rel in files:
+            dst = slot / rel
+            dst.parent.mkdir(exist_ok=True)
+            source_file = root / rel
+            if source_file.is_symlink() or not source_file.is_file():
+                raise ValueError(f"重置时文件已变化：{rel.name}")
+            source_file.rename(dst)
+            moved.append(rel)
+    except BaseException:
+        for rel in reversed(moved):
+            (slot / rel).rename(root / rel)
+        marker.unlink(missing_ok=True)
+        for folder in slot.iterdir():
+            folder.rmdir()
+        slot.rmdir()
+        raise
+    return slot
+
+
+def undo_page_reset(project: Path, source: Path, backup: Path) -> None:
+    """Recovery does not overwrite any later processing or follow links."""
+    from .roundtrip_service import sha
+    root, src, known = _page_identity(project, source)
+    recovery = root.parent / ".folirina-recovery"
+    slot = Path(backup)
+    if (recovery.is_symlink() or slot.is_symlink() or slot.resolve().parent != recovery
+            or not slot.name.startswith(root.name+"-单页重置-")):
+        raise ValueError("不是此项目的单页重置备份。")
+    marker = slot / _PAGE_RESET_MARKER
+    if marker.is_symlink() or not marker.is_file() or marker.stat().st_size > 2_000_000:
+        raise ValueError("找不到有效的重置备份记录。")
+    record = load_json(marker)
+    if (not isinstance(record, dict) or record.get("version") != 1
+            or record.get("project") != root.name or record.get("page") != src.name
+            or record.get("original_sha256") != sha(src) or not isinstance(record.get("files"), list)
+            or not record["files"] or not all(isinstance(p, str) for p in record["files"])):
+        raise ValueError("重置备份与当前页不匹配。")
+    if _safe_page_artifacts(root, src, known):
+        raise ValueError("此页已有新处理记录，撤销不会覆盖它。")
+    paths = [Path(p) for p in record["files"]]
+    if len(paths) != len(set(paths)):
+        raise ValueError("备份记录重复。")
+    key = stem_key(src)
+    for rel in paths:
+        owners = _page_file_owners(rel)
+        if (rel.is_absolute() or ".." in rel.parts or key not in owners or (owners & known)-{key}
+                or (slot / rel.parent).is_symlink() or (slot / rel).is_symlink()
+                or not (slot / rel).is_file() or (root / rel).exists()
+                or (root / rel).is_symlink()):
+            raise ValueError("存在不安全或冲突的备份文件，未撤销。")
+    restored = []
+    try:
+        for rel in paths:
+            (root / rel.parent).mkdir(exist_ok=True)
+            (slot / rel).rename(root / rel)
+            restored.append(rel)
+    except BaseException:
+        for rel in reversed(restored):
+            (root / rel).rename(slot / rel)
+        raise
+    # Keep the recovery record as a receipt; it cannot be reused once empty.

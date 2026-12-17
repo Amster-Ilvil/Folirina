@@ -50,6 +50,7 @@ from .gui_components import (
     PathRow, ZoomPreviewView, StableComboBox, StableSpinBox, StableDoubleSpinBox, StableSlider, WorkbenchPageRail,
 )
 from .studio_state import StudioState
+from .gui_no_hover_help import install_no_hover_help
 from .studio_project_controller import StudioProjectControllerMixin
 from .studio_workspace_page import WorkspacePage
 from .studio_navigation import ROUTES, route_index
@@ -217,6 +218,7 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         self._theme_name = _saved_theme_name()
         app = QApplication.instance()
         if app is not None:
+            install_no_hover_help(app)
             app.setStyleSheet(style_for_theme(self._theme_name))
 
         root = QWidget(); root.setObjectName("root"); self.setCentralWidget(root)
@@ -295,6 +297,7 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         self._lazy_pages = LazyStudioPageRegistry(self.stack)
         self._lazy_pages.register("models", self.page_index("models"), lambda: self._construct_lazy_page("models", ModelPage))
         self._lazy_pages.register("workbench", self.page_index("workbench"), lambda: self._construct_lazy_page("workbench", WorkbenchPage))
+        self._lazy_pages.register("roundtrip", self.page_index("roundtrip"), self._make_roundtrip_page)
         self._lazy_pages.register("export", self.page_index("export"), lambda: self._construct_lazy_page("export", ExportPage))
         self._lazy_pages.register("settings", self.page_index("settings"), lambda: self._construct_lazy_page("settings", SettingsPage))
         # The global flow breadcrumb/next-step strip was removed intentionally.
@@ -412,6 +415,11 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         dlg = RunLogDialog(page_root, self); dlg.exec()
 
     def closeEvent(self, event):
+        roundtrip = self.loaded_page("roundtrip")
+        if roundtrip is not None and not roundtrip.stop_for_close():
+            self.statusBar().showMessage("请先确认清底修复，或等待当前任务停止。", 5000)
+            event.ignore()
+            return
         save_window_geometry(self, self._workspace_settings())
         workbench=self.loaded_page("workbench")
         editor=getattr(workbench,"_region_editor",None)
@@ -480,7 +488,9 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         )
 
     def _busy_running(self) -> bool:
-        return self._processing_busy_state().busy
+        roundtrip = self.loaded_page("roundtrip") if hasattr(self, "_lazy_pages") else None
+        return (self._processing_busy_state().busy or getattr(roundtrip, "_task", None) is not None
+                or getattr(self, "_workspace_pack_task", None) is not None)
 
     def _refresh_global_stop_visibility(self, state=None) -> None:
         if not hasattr(self, "stop_button") or not hasattr(self, "stack"):
@@ -520,6 +530,10 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
 
     def page_index(self, key: str) -> int:
         return route_index(key)
+
+    def _make_roundtrip_page(self):
+        from .studio_roundtrip_page import RoundtripPage
+        return self._construct_lazy_page("roundtrip", RoundtripPage)
 
     def _construct_lazy_page(self, key: str, page_type):
         page = page_type(self)
@@ -564,10 +578,18 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         previous = self.stack.currentWidget()
         if previous is not None and hasattr(previous, "set_workspace_active"):
             previous.set_workspace_active(False)
+        roundtrip = self.loaded_page("roundtrip")
+        if roundtrip is not None and previous is roundtrip and index != self.page_index("roundtrip") and roundtrip.clean_repair_active():
+            for i, b in enumerate(self.pages):
+                b.setChecked(i == self.page_index("roundtrip"))
+            roundtrip.say("请先点「确认修复」，再切换工作区。")
+            return
         current = self._ensure_page_loaded(index)
         self.stack.setCurrentWidget(current)
         route_key = ROUTES[index].key
-        if route_key != "workspace" and self.project_workspace_manager.active_project is not None:
+        if route_key == "workspace" and previous is self.loaded_page("roundtrip"):
+            self.workspace.set_kind(1)
+        if route_key not in {"workspace", "roundtrip"} and self.project_workspace_manager.active_project is not None:
             try:
                 self.project_workspace_manager.touch(active_stage=route_key)
             except Exception:

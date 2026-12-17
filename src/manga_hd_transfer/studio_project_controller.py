@@ -9,8 +9,8 @@ preserving ProjectPage's public call surface.
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSettings
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QInputDialog
+from PySide6.QtCore import Qt, QSettings, QThreadPool
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QInputDialog, QProgressDialog
 
 from .gui_toast import notify
 from .io_utils import load_json, save_json
@@ -113,19 +113,9 @@ class StudioProjectControllerMixin:
             self.project._thumb_signature = None
 
     def workspace_restore_startup(self) -> None:
-        manager: ProjectWorkspaceManager = self.project_workspace_manager
-        settings = self._workspace_settings()
-        stored = str(settings.value(_WORKSPACE_ACTIVE_KEY, "") or "").strip()
-        if not stored:
-            return
-        try:
-            manager.open_project(stored)
-            self._apply_workspace_session(manager.load_session())
-            self.statusBar().showMessage(f"已恢复项目 · {manager.project_context().get('name', Path(stored).name)}", 3500)
-        except Exception:
-            # A moved/deleted project must not block application startup.
-            settings.remove(_WORKSPACE_ACTIVE_KEY)
-            manager.active_project = None
+        # Recent work remains one click away, but opening the program must
+        # never silently direct a new book into the last session's project.
+        self.statusBar().showMessage("首次导入自动新建工作区；继续旧项目请在工作区双击打开。", 6500)
 
     def workspace_choose_root(self) -> None:
         if self._busy_running():
@@ -136,7 +126,19 @@ class StudioProjectControllerMixin:
         if not path:
             return
         self._save_workspace_session()
+        if Path(path).resolve() == manager.workspace_root.resolve():
+            return
+        from .roundtrip_workspace import MARKER
+        from .project_workspace import PROJECT_FILE
+        candidate = Path(path).resolve()
+        if any((p / tag).exists() for p in (candidate, *candidate.parents) for tag in (MARKER, PROJECT_FILE)):
+            QMessageBox.warning(self, "不能嵌套项目", "请选择项目外的工作区父目录，不要选择某个已有项目。")
+            return
         manager.set_workspace_root(path, create=True)
+        manager.active_project = None
+        pane = self.loaded_page("roundtrip")
+        if pane is not None:
+            pane.reset_standalone()
         settings = self._workspace_settings()
         settings.setValue(_WORKSPACE_ROOT_KEY, str(manager.workspace_root))
         settings.remove(_WORKSPACE_ACTIVE_KEY)
@@ -149,11 +151,15 @@ class StudioProjectControllerMixin:
         if self._busy_running():
             notify(self, "请先停止或等待当前任务完成，再创建项目。", "warning")
             return
-        name, ok = QInputDialog.getText(self, "新建 Folirina 项目", "项目名称")
+        name, ok = QInputDialog.getText(self, "新建工作区 · 中日替换", "项目名称")
         if not ok or not str(name).strip():
             return
         self._save_workspace_session()
-        info = self.project_workspace_manager.create_project(str(name).strip())
+        try:
+            info = self.project_workspace_manager.create_project(str(name).strip())
+        except (ValueError, OSError) as exc:
+            QMessageBox.critical(self, "新建工作区失败", str(exc))
+            return
         self._workspace_settings().setValue(_WORKSPACE_ACTIVE_KEY, info.path)
         self._apply_workspace_session(self.project_workspace_manager.load_session())
         # A new project always owns its output tree immediately.
@@ -260,79 +266,303 @@ class StudioProjectControllerMixin:
             issues = "\n".join(f"• {item}" for item in report.get("issues", []))
             QMessageBox.warning(self, "项目检查发现问题", issues or "发现未知问题")
 
-    def workspace_delete_active(self) -> None:
+    def workspace_retain_registration(self) -> None:
+        manager = self.project_workspace_manager
+        if manager.active_project is None or self._busy_running():
+            notify(self, "请先选择项目并等待当前任务结束。", "warning")
+            return
+        if not confirm_action(self, "仅保留配准图片",
+                "将删除当前项目的替换结果、人工修改、检测缓存、导出和历史备份。保留中日输入图片、配对及配准信息，之后可以重新处理。",
+                confirm_text="清理项目", cancel_text="取消", destructive=True):
+            return
+        if self._busy_running():
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self._save_workspace_session()
+            result = manager.retain_registration_only()
+            self._apply_workspace_session(manager.load_session())
+            self._refresh_after_project_switch()
+            self.statusBar().showMessage(f"已保留配准图片，释放 {result['bytes_freed'] / 1024**3:.2f} GB", 8000)
+        except Exception as exc:
+            QMessageBox.warning(self, "清理失败", str(exc))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def workspace_reset_processing(self, path: str | Path | None = None) -> None:
+        manager = self.project_workspace_manager
+        project = Path(path) if path else manager.active_project
+        if project is None or self._busy_running():
+            return
+        if not confirm_action(
+            self, "恢复未处理", f"恢复“{project.name}”的初始处理状态？保留项目和已导入的中日原图副本，"
+            "配对、配准、处理结果、手工修改及导出将移到项目恢复目录。",
+            confirm_text="恢复未处理", cancel_text="取消", destructive=True,
+        ) or self._busy_running():
+            return
+        try:
+            backup = manager.reset_processing(project)
+            if manager.active_project == project.resolve():
+                self._apply_workspace_session(manager.load_session())
+            self._refresh_after_project_switch()
+            self.statusBar().showMessage(f"已恢复未处理。原数据可从 {backup} 找回。", 8000)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "恢复失败", str(exc))
+
+    def workspace_delete_active(self, path: str | Path | None = None) -> None:
         manager: ProjectWorkspaceManager = self.project_workspace_manager
-        project = manager.active_project
+        project = Path(path) if path else manager.active_project
         if project is None:
             return
         if self._busy_running():
             notify(self, "请先停止或等待当前任务完成，再删除项目。", "warning")
             return
-        name = manager.project_context().get("name") or project.name
+        name = project.name
         if not confirm_action(
             self, "删除项目",
-            f"确定删除“{name}”及其工作区内的输入副本、处理结果和缓存吗？\n\n{project}",
+            f"把“{name}”从项目列表移除，并移到同一工作区的项目恢复目录？外部原文件不会被移除。\n\n{project}",
             confirm_text="删除项目", cancel_text="取消", destructive=True,
-        ):
+        ) or self._busy_running():
             return
         try:
-            manager.delete_project(project)
-            self._workspace_settings().remove(_WORKSPACE_ACTIVE_KEY)
-            self._clear_project_runtime_state()
-            self.state.source_dir = ""; self.state.target_dir = ""; self.state.output_dir = ""
+            was_active = manager.active_project == project.resolve()
+            backup = manager.delete_project(project)
+            settings = self._workspace_settings()
+            recent = str(settings.value(_WORKSPACE_ACTIVE_KEY, "") or "")
+            if recent and Path(recent).resolve() == project.resolve():
+                settings.remove(_WORKSPACE_ACTIVE_KEY)
+            if was_active:
+                self._clear_project_runtime_state()
+                self.state.source_dir = ""; self.state.target_dir = ""; self.state.output_dir = ""
             self._refresh_after_project_switch()
-            self.statusBar().showMessage(f"已删除项目 · {name}", 3500)
-        except Exception as exc:
-            QMessageBox.critical(self, "删除项目失败", str(exc))
+            self.statusBar().showMessage(f"已删除项目 · {name}；可从 {backup} 找回。", 8000)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "删除项目失败", str(exc))
 
-    def workspace_import_input(self, kind: str) -> None:
-        manager: ProjectWorkspaceManager = self.project_workspace_manager
-        if manager.active_project is None:
-            notify(self, "请先在工作区创建或打开项目。", "warning")
-            return
+    def workspace_import_input(self, kind: str, *, single: bool = False) -> None:
+        from .io_utils import list_images
         if self._busy_running():
             notify(self, "请先停止或等待当前任务完成。", "warning")
             return
-        title = "选择旧中文版目录" if kind == "source" else "选择高清日文版目录"
-        start = getattr(self.state, f"{kind}_dir", "") or str(Path.home())
-        folder = QFileDialog.getExistingDirectory(self, title, start)
-        if not folder:
+        label = "旧中文版" if kind == "source" else "高清日文版"
+        settings = self._workspace_settings()
+        location_key = "workspace/last_input_" + kind
+        start = str(settings.value(location_key, str(Path.home())))
+        if single:
+            name, _ = QFileDialog.getOpenFileName(self, f"导入{label}图片", start,
+                                                  "图片 (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
+        else:
+            name = QFileDialog.getExistingDirectory(self, f"导入{label}文件夹", start)
+        if not name:
             return
+        source = Path(name).resolve()
+        settings.setValue(location_key, str(source.parent))
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            destination = manager.import_input_directory(kind, folder)
-            setattr(self.state, f"{kind}_dir", str(destination))
-            self.state.output_dir = str(manager.output_dir or "")
-            # New input invalidates pairings and page-local runtime references;
-            # it does not delete output automatically, so the old result remains
-            # available on disk until the user reruns or removes the project.
-            self.state.pairs = []
-            self.state.selected_index = 0
-            self.state.batch_status.clear()
-            self.state.page_marks.clear()
-            self.state.unmatched_source.clear(); self.state.unmatched_target.clear()
-            self.state.projects_by_page.clear(); self.state.restored_page_roots.clear(); self.state.restored_page_origin.clear()
-            self.state.book_pairing_ready = False; self.state.restored_processed_only = False
-            self._save_workspace_session(active_stage="pages")
-            self._refresh_after_project_switch()
-            label = "旧中文版" if kind == "source" else "高清日文版"
-            self.statusBar().showMessage(f"{label}已复制到项目：{destination}", 5000)
+            files = [p for p in ([source] if single else list_images(source))
+                     if p.is_file() and not p.is_symlink() and not p.name.startswith("._")]
+            if not files:
+                notify(self, "所选位置没有可导入的漫画图片。", "warning")
+                return
+            manager = self.project_workspace_manager
+            if manager.active_project is None:
+                manager.create_project(source.stem if single else source.name)
+                self._apply_workspace_session(manager.load_session())
+                self._save_workspace_session(active_stage="pages")
+            destination, count, conflicts = manager.append_input_files(kind, files)
+            if count:
+                setattr(self.state, f"{kind}_dir", str(destination))
+                self.state.output_dir = str(manager.output_dir or "")
+                self._clear_project_runtime_state()
+                self._save_workspace_session(active_stage="pages")
+                self._refresh_after_project_switch()
+            message = (f"中日替换 · {manager.active_project.name} · {label}新增 {count} 张"
+                       if count else "没有新图片；相同文件已跳过，原配对与结果不变。")
+            if conflicts:
+                message += f" · 跳过 {len(conflicts)} 个同名冲突，请改名后导入：" + "、".join(conflicts[:4])
+                notify(self, message, "warning")
+            self.statusBar().showMessage(message, 7500)
         except Exception as exc:
             QMessageBox.critical(self, "导入输入失败", str(exc))
         finally:
             QApplication.restoreOverrideCursor()
 
+    def workspace_analyze_storage(self) -> None:
+        manager = self.project_workspace_manager
+        if manager.active_project is None or self._busy_running():
+            notify(self, "请先打开项目并等待当前处理完成。", "warning")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            report = manager.storage_report()
+            preview = manager.cache_preview()
+        except Exception as exc:
+            QMessageBox.warning(self, "空间分析失败", str(exc))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        def unit(n):
+            return f"{int(n) / 1024**2:,.1f} MiB"
+        rows = ["项目总占用（逻辑大小）：" + unit(report['total_bytes']),
+                f"文件总数：{report['file_count']}，PNG：{report['png_files']} 个 / {unit(report['png_bytes'])}",
+                "", "主要目录："]
+        for key, row in report['categories'].items():
+            if row['files']:
+                rows.append(f"  {row['label']}：{unit(row['bytes'])}（{row['files']} 文件）")
+        rows.extend(["", f"可显式清理的项目缓存：{unit(preview['bytes'])}（{preview['files']} 文件）",
+                     "PNG 体积不是可节省量；须运行无损压缩后才能知道实际节省多少。",
+                     "原始图、MTU 清字图、手工蒙版、图层、复核记录及逐页缓存不自动删除。"])
+        if report.get('largest_files'):
+            rows.extend(['', '占用最大的文件（仅报告，不自动删除）：'])
+            for item in report['largest_files'][:5]:
+                rows.append(f"  {unit(item['bytes'])} · {item['path']}")
+        if report.get('possible_interrupted_staging'):
+            rows.extend(['', f"发现 {len(report['possible_interrupted_staging'])} 个可能的中断暂存文件；"
+                         '可能是恢复数据，须人工核实后处理。'])
+        QMessageBox.information(self, "Folirina 工作区空间分析", "\n".join(rows))
+
+    def workspace_compact_artifacts(self) -> None:
+        from .studio_workspace_pack_task import CompactArtifactsTask
+
+        project = self.project_workspace_manager.active_project
+        if project is None or self._busy_running() or getattr(self, '_workspace_pack_task', None) is not None:
+            notify(self, "请先选择项目，并等待其他任务结束。", "warning")
+            return
+        task = CompactArtifactsTask(project)
+        dialog = QProgressDialog('正在核对重复的页面产物…', '取消', 0, 0, self)
+        dialog.setMinimumDuration(0)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.canceled.connect(task.cancelled.set)
+        self._workspace_pack_task = task
+        self._set_busy(True)
+
+        def progress(done, total, name):
+            dialog.setMaximum(max(1, total))
+            dialog.setValue(done)
+            dialog.setLabelText(f'正在合并重复产物  {done}/{total}\n{name}')
+
+        def cleanup():
+            dialog.close()
+            dialog.deleteLater()
+            self._workspace_pack_task = None
+            self._set_busy(None)
+            self.workspace.refresh(include_size=True)
+
+        def finished(report):
+            cleanup()
+            title = '已停止合并' if report['cancelled'] else '重复产物检查完成'
+            if report['shared_files']:
+                size = report['shared_bytes'] / 1024**2
+                message = f"{report['shared_files']} 个文件已共享磁盘数据，涉及 {size:,.1f} MiB。文件逻辑大小不变。"
+            elif report['candidates']:
+                message = '找到了重复文件，但当前磁盘未能共享它们的数据块。'
+            else:
+                message = '没有发现可合并的新重复产物。'
+            QMessageBox.information(self, title, message)
+
+        def failed(message):
+            cleanup()
+            QMessageBox.warning(self, '未能完成合并', message)
+
+        task.signals.progress.connect(progress)
+        task.signals.completed.connect(finished)
+        task.signals.failed.connect(failed)
+        dialog.show()
+        QThreadPool.globalInstance().start(task)
+
+    def workspace_pack_lossless(self) -> None:
+        manager = self.project_workspace_manager
+        project = manager.active_project
+        if project is None or self._busy_running() or getattr(self, '_workspace_pack_task', None) is not None:
+            notify(self, "请先选择项目，并等待其他任务结束。", "warning")
+            return
+        default = str(project.with_name(project.name + '_无损瘦身副本'))
+        path, ok = QInputDialog.getText(self, '创建完整工作区无损瘦身副本',
+                                       '输入新项目的完整文件夹路径（必须不存在）：', text=default)
+        if not ok or not str(path).strip():
+            return
+        dest = Path(path).expanduser()
+        if dest.exists():
+            QMessageBox.warning(self, '路径已存在', '为保护原工程，只能选择不存在的新文件夹。')
+            return
+        if not confirm_action(
+            self, '确认创建无损副本',
+            '会把原项目的所有文件复制到新目录，只有可安全重压缩的 PNG 数据流会改变。\n'
+            '原项目不删除；最终结果、MTU 清字图、图层和人工编辑文件保留。\n'
+            '需要额外磁盘空间，处理期间不要修改原项目。是否继续？',
+            confirm_text='创建无损副本', cancel_text='取消'):
+            return
+        from .studio_workspace_pack_task import PackTask
+        task = PackTask(project.resolve(), dest.absolute(), False)
+        dialog = QProgressDialog('正在核验并创建完整项目副本…', '取消', 0, 100, self)
+        dialog.setMinimumDuration(0)
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setAutoClose(False)
+        dialog.setAutoReset(False)
+        dialog.canceled.connect(task.cancelled.set)
+        self._workspace_pack_task = task
+        self._workspace_pack_dialog = dialog
+        self._set_busy(True)
+        def progress(done, total, name):
+            dialog.setMaximum(max(1, total))
+            dialog.setValue(done)
+            dialog.setLabelText(f'无损复制/压缩：{done}/{total} 文件\n{name[-70:]}')
+        def cleanup():
+            dialog.close()
+            dialog.deleteLater()
+            self._workspace_pack_task = None
+            self._workspace_pack_dialog = None
+            self._set_busy(None)
+            if hasattr(self, 'workspace'):
+                self.workspace.refresh(include_size=True)
+        def finished(report):
+            cleanup()
+            QMessageBox.information(
+                self, '无损副本创建成功',
+                f"已验证 {report['files']} 个源文件，重新压缩 {report['pngs_reencoded']} 个 PNG。\n"
+                f"纯 PNG 数据流节省 {report['png_bytes_saved'] / 1024**2:,.1f} MiB。\n"
+                f"新项目：{report['destination']}\n原项目未修改。\n"
+                '请先在新项目内检查复核/编辑和整册导出，再决定是否处理原项目。')
+        def failed(message):
+            cleanup()
+            QMessageBox.warning(self, '无损瘦身未完成',
+                                '原项目保持不变，未发布不完整的新项目。\n' + message)
+        task.signals.progress.connect(progress)
+        task.signals.completed.connect(finished)
+        task.signals.failed.connect(failed)
+        dialog.show()
+        QThreadPool.globalInstance().start(task)
+
     def workspace_clear_cache(self) -> None:
         manager: ProjectWorkspaceManager = self.project_workspace_manager
-        if manager.active_project is None:
+        if manager.active_project is None or self._busy_running():
+            notify(self, '请先选择项目并等待其他任务完成。', 'warning')
+            return
+        try:
+            preview = manager.cache_preview()
+        except Exception as exc:
+            QMessageBox.warning(self, '缓存安全检查失败', str(exc))
+            return
+        if not preview['files']:
+            notify(self, '项目级缓存已为空。逐页复核缓存不会自动删除。')
+            return
+        if not confirm_action(
+            self, '仅清理项目级可再生缓存',
+            f"确认删除 project/cache 下的 {preview['files']} 个文件，"
+            f"预计释放 {preview['bytes'] / 1024**2:.1f} MiB 吗？\n"
+            '不会删除逐页 .cache、清字底图、手工补漏、蒙版、原图或最终成品。'
+            '该缓存清理不可撤销，必要时可以先备份项目。',
+            confirm_text='清理项目缓存', cancel_text='取消', destructive=True):
             return
         try:
             removed = manager.clear_project_cache()
-            self.statusBar().showMessage(f"已清理项目缓存 · {removed / (1024 * 1024):.1f} MB", 4000)
-            if hasattr(self, "workspace"):
-                self.workspace.refresh()
+            self.statusBar().showMessage(f'已清理项目缓存 · {removed / (1024 * 1024):.1f} MiB', 5000)
+            if hasattr(self, 'workspace'):
+                self.workspace.refresh(include_size=True)
         except Exception as exc:
-            QMessageBox.warning(self, "清理缓存失败", str(exc))
+            QMessageBox.warning(self, '清理缓存失败', str(exc))
 
     def _refresh_after_project_switch(self) -> None:
         if hasattr(self, "project"):
@@ -412,18 +642,15 @@ class StudioProjectControllerMixin:
 
     # ---------- Project selection / pairing ----------
     def choose_directory(self, kind: str):
-        # In a durable workspace, Page Manager's SOURCE/TARGET pickers become
-        # imports into the project instead of hidden external references.
-        if self.project_workspace_manager.active_project is not None:
-            if kind in {"source", "target"}:
-                self.workspace_import_input(kind)
-                return
-            if kind == "output":
-                self.state.output_dir = str(self.project_workspace_manager.output_dir or "")
-                self._save_workspace_session(active_stage="pages")
-                self.project.refresh()
-                self.statusBar().showMessage("工作区项目的处理结果固定保存在项目 output 目录。", 4000)
-                return
+        if kind in {"source", "target"}:
+            self.workspace_import_input(kind)
+            return
+        if kind == "output" and self.project_workspace_manager.active_project is not None:
+            self.state.output_dir = str(self.project_workspace_manager.output_dir or "")
+            self._save_workspace_session(active_stage="pages")
+            self.project.refresh()
+            self.statusBar().showMessage("工作区项目的处理结果固定保存在项目 output 目录。", 4000)
+            return
 
         if kind == "output" and self.project_workspace_manager.active_project is None and not self.state.restored_processed_only:
             suggested=(Path(self.state.target_dir or self.state.source_dir).name if (self.state.target_dir or self.state.source_dir) else "未命名项目")
@@ -442,25 +669,6 @@ class StudioProjectControllerMixin:
         start = getattr(self.state, f"{kind}_dir", "") or str(Path.home())
         path = QFileDialog.getExistingDirectory(self, title, start)
         if not path:
-            return
-        if kind in {"source", "target"} and self.project_workspace_manager.active_project is None:
-            suggested=Path(path).name or "未命名项目"
-            name, ok=QInputDialog.getText(self,"创建命名项目", "项目名称（所有输出均保存在该项目中）", text=suggested)
-            if not ok or not str(name).strip():
-                return
-            try:
-                manager=self.project_workspace_manager
-                info=manager.create_project(str(name).strip())
-                self._workspace_settings().setValue(_WORKSPACE_ACTIVE_KEY,info.path)
-                self._apply_workspace_session(manager.load_session())
-                destination=manager.import_input_directory(kind,path)
-                setattr(self.state,f"{kind}_dir",str(destination))
-                self.state.output_dir=str(manager.output_dir)
-                self._save_workspace_session(active_stage="pages")
-                self._refresh_after_project_switch()
-                self.statusBar().showMessage(f"已创建项目：{info.path} · 输入已导入",5000)
-            except Exception as exc:
-                QMessageBox.critical(self,"创建项目或导入失败",str(exc))
             return
         in_session_marks = dict(self.state.page_marks) if kind == "output" else {}
         setattr(self.state, f"{kind}_dir", path)

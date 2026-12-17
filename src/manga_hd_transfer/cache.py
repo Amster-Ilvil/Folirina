@@ -12,10 +12,13 @@ import json
 import os
 import tempfile
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import wraps
 from collections import OrderedDict
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -39,7 +42,7 @@ from .geometry import rasterize_polygon
 CACHE_SCHEMA = "mhd-cache-v2"
 RESUME_SCHEMA = "folirina-page-resume-v3"
 
-_FILE_SIGNATURE_CACHE: OrderedDict[tuple[str, int, int, int, int], str] = OrderedDict()
+_FILE_SIGNATURE_CACHE: OrderedDict[tuple[str, str, int, int, int, int], str] = OrderedDict()
 _FILE_SIGNATURE_LOCK = threading.RLock()
 _FILE_SIGNATURE_CACHE_MAX = 1024
 
@@ -64,7 +67,8 @@ def file_signature(path: str | Path, sample_bytes: int = 65536) -> str:
         resolved = str(p.resolve())
     except OSError:
         resolved = str(p.absolute())
-    key = (resolved, int(st.st_size), int(st.st_mtime_ns), int(getattr(st, 'st_ctime_ns', 0)), int(sample_bytes))
+    # A symlink can have a different basename: the digest includes p.name.
+    key = (resolved, p.name, int(st.st_size), int(st.st_mtime_ns), int(getattr(st, 'st_ctime_ns', 0)), int(sample_bytes))
     with _FILE_SIGNATURE_LOCK:
         cached = _FILE_SIGNATURE_CACHE.get(key)
         if cached is not None:
@@ -107,7 +111,7 @@ def file_content_signature(path: str | Path, chunk_bytes: int = 1024 * 1024) -> 
     except OSError:
         resolved = str(p.absolute())
     chunk = max(64 * 1024, int(chunk_bytes))
-    key = ("content-exact:" + resolved, int(st.st_size), int(st.st_mtime_ns), int(getattr(st, 'st_ctime_ns', 0)), chunk)
+    key = ("content-exact:" + resolved, "", int(st.st_size), int(st.st_mtime_ns), int(getattr(st, 'st_ctime_ns', 0)), chunk)
     with _FILE_SIGNATURE_LOCK:
         cached = _FILE_SIGNATURE_CACHE.get(key)
         if cached is not None:
@@ -212,6 +216,16 @@ def page_job_fingerprint(pair: PagePair, config: Any, *, scoped_config_payload: 
         "target": file_signature(pair.target_path),
         "config": cfg,
     }
+    if (cfg.get('transfer') or {}).get('mode') == 'direct_patch':
+        exclusion_dir = str((cfg.get('direct_patch') or {}).get('approved_source_exclusion_dir') or '').strip()
+        if exclusion_dir:
+            from .approved_source_exclusion import approval_identity
+            payload['approved_source_exclusion'] = approval_identity(exclusion_dir, pair.source_path, pair.target_path)
+        elif isinstance(cfg.get('direct_patch'), dict) and 'approved_source_exclusion_dir' in cfg['direct_patch']:
+            # An inactive new control must not invalidate previous Direct results.
+            cfg = dict(cfg); cfg['direct_patch'] = dict(cfg['direct_patch'])
+            cfg['direct_patch'].pop('approved_source_exclusion_dir', None)
+            payload['config'] = cfg
     # External OCR is an input artifact, not merely a configuration string.
     # If the user replaces/corrects the JSON/MD in place, completed Reletter /
     # Mask/Hybrid pages must become stale instead of silently reusing old text.
@@ -290,6 +304,42 @@ def _write_json(path: Path, value: Any) -> None:
                 pass
 
 
+_REPLACEMENT_EVIDENCE_ROOT = ContextVar("replacement_evidence_root", default=None)
+
+
+@contextmanager
+def reuse_page_evidence(page_root):
+    token = _REPLACEMENT_EVIDENCE_ROOT.set(Path(page_root).resolve())
+    try:
+        yield
+    finally:
+        _REPLACEMENT_EVIDENCE_ROOT.reset(token)
+
+
+def _saved_evidence(filename):
+    def decorate(load):
+        @wraps(load)
+        def wrapped(self, *args, **kwargs):
+            replay_root = _REPLACEMENT_EVIDENCE_ROOT.get()
+            if replay_root is None or replay_root != self.page_root.resolve():
+                return load(self, *args, **kwargs)
+            role = args[0] if args else kwargs.get('role', '')
+            name = filename.format(role if '{}' in filename else '')
+            saved = _load_json(self._path(name))
+            if not saved or not saved.get('signature'):
+                raise RuntimeError(f"仅重新替换：缺少已保存的配准/检测数据 {name}，请先完成检测。")
+            if 'signature' in kwargs:
+                kwargs['signature'] = saved['signature']
+            else:
+                args = (*args[:-1], saved['signature'])
+            result = load(self, *args, **kwargs)
+            if result is None:
+                raise RuntimeError(f"仅重新替换：已保存的配准/检测数据 {name} 不完整。")
+            return result
+        return wrapped
+    return decorate
+
+
 class PageStageCache:
     def __init__(self, page_root: str | Path, enabled: bool = True):
         self.page_root = Path(page_root)
@@ -299,6 +349,7 @@ class PageStageCache:
     def _path(self, name: str) -> Path:
         return self.root / name
 
+    @_saved_evidence("registration.json")
     def load_registration(self, signature: str) -> RegistrationResult | None:
         if not self.enabled:
             return None
@@ -328,6 +379,7 @@ class PageStageCache:
             return
         _write_json(self._path("registration.json"), {"schema": CACHE_SCHEMA, "signature": signature, "payload": result.to_dict()})
 
+    @_saved_evidence("ocr_{}.json")
     def load_blocks(self, role: str, signature: str) -> list[TextBlock] | None:
         if not self.enabled:
             return None
@@ -344,6 +396,7 @@ class PageStageCache:
             return
         _write_json(self._path(f"ocr_{role}.json"), {"schema": CACHE_SCHEMA, "signature": signature, "payload": [x.to_dict() for x in blocks]})
 
+    @_saved_evidence("bubbles_{}.json")
     def load_bubbles(self, role: str, signature: str) -> list[BubbleInstance] | None:
         if not self.enabled:
             return None
@@ -393,6 +446,7 @@ class PageStageCache:
         _atomic_savez_compressed(self._path(f"bubbles_{role}.npz"), arrays)
         _write_json(self._path(f"bubbles_{role}.json"), {"schema": CACHE_SCHEMA, "signature": signature, "payload": [b.to_dict() for b in bubbles]})
 
+    @_saved_evidence("layout_{}.json")
     def load_layout_evidence(self, role: str, signature: str):
         if not self.enabled:
             return None
@@ -734,7 +788,7 @@ def _continue_identity_allows_completed(obj: dict[str, Any], project_path: Path,
     )
 
 
-def load_completed_page(page_dir: str | Path, pair: PagePair, config: Any, final_path: str | Path, *, scoped_config_payload: dict[str, Any] | None = None, allow_compatible_identity: bool = False) -> PageProject | None:
+def load_completed_page(page_dir: str | Path, pair: PagePair, config: Any, final_path: str | Path, *, scoped_config_payload: dict[str, Any] | None = None, allow_compatible_identity: bool = False, read_only: bool = False, accept_page: Callable[[PageProject], bool] | None = None) -> PageProject | None:
     """Load a completed page only when its *mode-scoped* execution identity matches.
 
     v2.3.19 deliberately fails closed. Older code treated "same SOURCE/TARGET files"
@@ -757,6 +811,10 @@ def load_completed_page(page_dir: str | Path, pair: PagePair, config: Any, final
 
     expected = page_job_fingerprint(pair, config, scoped_config_payload=scoped_config_payload)
     meta0 = as_dict(obj.get("meta"))
+    if (str(meta0.get("run_status") or "").lower() in {"failed", "cancelled", "integrity_failed"}
+            or meta0.get("cancelled") is True
+            or as_dict(meta0.get("workspace_integrity")).get("pass") is False):
+        return None
     requested_mode = str(getattr(getattr(config, "transfer", None), "mode", "") or "").strip().lower()
     saved_mode = str(meta0.get("transfer_mode") or "").strip().lower()
 
@@ -765,9 +823,18 @@ def load_completed_page(page_dir: str | Path, pair: PagePair, config: Any, final
     # the v3 resume contract.
     if saved_mode and requested_mode and saved_mode != requested_mode:
         return None
+    if requested_mode == "mask_replace" and as_dict(meta0.get("page_pairing_check")).get("same_page") is False:
+        # Older releases could publish paired-diff edits after a failed Mask
+        # page verdict. Neither a fingerprint match nor "continue" validates
+        # those pixels. Re-run the inexpensive refusal, rather than selecting
+        # a stale final_auto/final_reviewed/book mirror on this unsafe pair.
+        return None
     fingerprint_match = str(meta0.get("job_fingerprint") or "") == expected
     compatible_continue = False
     if not fingerprint_match:
+        if (requested_mode == 'direct_patch' and
+            (getattr(config.direct_patch, 'approved_source_exclusion_dir', '') or meta0.get('approved_source_exclusion'))):
+            return None
         if not allow_compatible_identity:
             return None
         compatible_continue = _continue_identity_allows_completed(obj, project_path, pair, requested_mode)
@@ -791,15 +858,21 @@ def load_completed_page(page_dir: str | Path, pair: PagePair, config: Any, final
         return None
     from .publication import delivery_enabled
     delivery_cfg = getattr(getattr(config, "export", None), "delivery", None)
-    if delivery_enabled(delivery_cfg) or meta0.get("delivery_export"):
-        # Resume prefetch is parallel and must remain read-only for delivery.
-        # The book's main loop serializes optional GPU/encoder work with cancel.
+    try:
         page = page_project_from_dict(obj, pair_override=pair, resume_hit=True)
+    except Exception:
+        return None
+    if accept_page is not None and not accept_page(page):
+        return None
+    if compatible_continue:
+        page.meta.update(batch_resume_compatible_hit=True, batch_resume_policy="continue",
+                         batch_resume_identity_reason="same_inputs_same_mode_existing_success")
+    if delivery_enabled(delivery_cfg) or meta0.get("delivery_export"):
         page.meta["_delivery_refresh_pending"] = True
-        if compatible_continue:
-            page.meta["batch_resume_compatible_hit"] = True
-            page.meta["batch_resume_policy"] = "continue"
-            page.meta["batch_resume_identity_reason"] = "same_inputs_same_mode_existing_success"
+    if read_only:
+        page.meta["_resume_probe"] = True
+        return page
+    if page.meta.get("_delivery_refresh_pending"):
         return page
     need_sync = not final_path.exists()
     if not need_sync and chosen != final_path:
@@ -832,13 +905,6 @@ def load_completed_page(page_dir: str | Path, pair: PagePair, config: Any, final
         except Exception:
             pass
 
-    try:
-        page = page_project_from_dict(obj, pair_override=pair, resume_hit=True)
-        if compatible_continue:
-            page.meta["batch_resume_compatible_hit"] = True
-            page.meta["batch_resume_policy"] = "continue"
-            page.meta["batch_resume_identity_reason"] = "same_inputs_same_mode_existing_success"
-        return page
-    except Exception:
-        return None
+    page.artifacts["book_final"] = str(final_path)
+    return page
 

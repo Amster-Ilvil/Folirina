@@ -34,6 +34,8 @@ MODE_DERIVED_ARTIFACTS: dict[str, tuple[str, ...]] = {
 
 # Derived artifacts are safe to delete before a fresh automatic pass. Manual
 # *input* files are intentionally absent from this list. Ownership comes from mode specs.
+AUTO_KOHARU_CLEANUP_FILES = ("koharu_text_clear_mask.png", "koharu_text_cleanup.json")
+
 COMMON_DERIVED_ARTIFACTS = (
     "run_receipt.json", "transfer_audit.json", "qa.json",
     "clear_mask.png", "target_clear_mask.png",

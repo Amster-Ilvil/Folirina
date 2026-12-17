@@ -15,6 +15,7 @@ so no mode renderer needs to know about the storage implementation.
 
 import hashlib
 import json
+from functools import lru_cache
 import os
 import platform
 import re
@@ -40,6 +41,37 @@ _MANIFEST_SCHEMA = "folirina.font_library.v1"
 # invalidates it immediately.
 _DISCOVERY_CACHE_KEY: tuple[str, str, str] | None = None
 _DISCOVERY_CACHE_ROWS: list[dict[str, Any]] | None = None
+
+
+def font_supports_chinese(path: str | Path) -> bool:
+    """Return whether a font contains usable common Chinese glyphs.
+
+    Pillow's FreeType mask for missing characters is the same .notdef glyph.
+    Comparing several common Han glyph masks gives a small, dependency-light
+    check that also works for TTC collections when fontTools is unavailable.
+    """
+    candidate = Path(path).expanduser()
+    try:
+        candidate = candidate.resolve()
+        stat = candidate.stat()
+    except OSError:
+        return False
+    if not candidate.is_file():
+        return False
+    return _font_supports_chinese_cached(str(candidate), stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=512)
+def _font_supports_chinese_cached(path: str, size: int, mtime_ns: int) -> bool:
+    del size, mtime_ns  # included in the cache key so replaced files are rechecked
+    try:
+        from PIL import ImageFont
+        font = ImageFont.truetype(path, 36)
+        glyphs = "中文汉字国测试漫画你好"
+        signatures = {(font.getmask(char).size, bytes(font.getmask(char))) for char in glyphs}
+        return len(signatures) >= 6
+    except Exception:
+        return False
 
 
 def _discovery_cache_key() -> tuple[str, str, str]:
@@ -127,6 +159,48 @@ def _name_from_table(font: Any, ids: tuple[int, ...]) -> str:
         score += max(0, 3 - ids.index(int(rec.nameID)))
         candidates.append((score, value))
     return max(candidates, default=(0, ""), key=lambda x: (x[0], len(x[1])))[1]
+
+
+def font_display_name(path: str | Path) -> str:
+    """Get the localized display name for the first face of a font file."""
+    candidate = Path(path).expanduser()
+    try:
+        stat = candidate.stat()
+    except OSError:
+        return ""
+    return _font_display_name_cached(str(candidate), stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=512)
+def _font_display_name_cached(path: str, size: int, mtime_ns: int) -> str:
+    del size, mtime_ns  # Invalidate when the font file changes.
+    full_name = postscript_name = ""
+    if TTFont is not None:
+        try:
+            # MTU opens the file path with the default face (index 0).
+            with TTFont(path, fontNumber=0, lazy=True) as face:
+                full_name = _name_from_table(face, (4, 16, 1))
+                postscript_name = face["name"].getDebugName(6) or ""
+        except Exception:
+            pass
+
+    if platform.system() == "Darwin":
+        try:
+            import CoreText as ct
+            from Foundation import NSURL
+
+            url = NSURL.fileURLWithPath_(path)
+            descriptors = ct.CTFontManagerCreateFontDescriptorsFromURL(url) or ()
+            for descriptor in descriptors:
+                face = ct.CTFontCreateWithFontDescriptor(descriptor, 0, None)
+                if not postscript_name or ct.CTFontCopyPostScriptName(face) == postscript_name:
+                    display_name = ct.CTFontCopyDisplayName(face)
+                    if display_name:
+                        return str(display_name)
+        except Exception:
+            pass
+
+    return full_name
 
 
 def inspect_font_file(path: str | Path) -> dict[str, Any]:

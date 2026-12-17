@@ -36,6 +36,9 @@ def add_data_args() -> list[str]:
         path = ROOT / directory
         if path.is_dir():
             result += ["--add-data", f"{path}{sep}{directory}"]
+    runner = ROOT / "scripts" / "lama_manga_runner.py"
+    if runner.is_file():
+        result += ["--add-data", f"{runner}{sep}runners"]
     # Runtime QApplication/QMainWindow icons are loaded through
     # importlib.resources, so package assets must be collected into the same
     # package-relative location inside PyInstaller bundles.

@@ -5,15 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 import time
 
-from PySide6.QtCore import Qt, QTimer, QObject, Signal, QRunnable, QThreadPool
+from PySide6.QtCore import Qt, QTimer, QObject, Signal, QRunnable, QThreadPool, QSettings
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (
-    QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
+    QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout, QButtonGroup, QStackedWidget,
     QListWidget, QListWidgetItem, QLineEdit, QFileDialog, QMessageBox,
 )
 
 from .gui_components import Card
+from .gui_dialogs import confirm_action
+from . import roundtrip_workspace as ws
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 
@@ -91,23 +93,39 @@ class WorkspacePage(QWidget):
         root.setContentsMargins(18, 18, 18, 18)
         root.setSpacing(12)
 
-        hero = Card("工作区", "项目化保存 SOURCE / TARGET、页面状态、处理结果和导出文件。整个项目目录可移动、备份并重新导入。")
+        hero = Card("工作区", "两类项目独立保存。首次导入自动新建，之后的图片追加到当前项目。继续旧项目请双击列表。")
         root_row = QHBoxLayout(); root_row.setSpacing(8)
         self.root_edit = QLineEdit(); self.root_edit.setReadOnly(True)
         self.root_edit.setPlaceholderText("Folirina Workspace")
         self.root_pick = QPushButton("选择位置…"); self.root_pick.setObjectName("softPrimary")
-        self.root_open = QPushButton("打开工作区")
+        self.root_open = QPushButton("打开存放位置")
         root_row.addWidget(QLabel("存放位置")); root_row.addWidget(self.root_edit, 1); root_row.addWidget(self.root_pick); root_row.addWidget(self.root_open)
         hero.layout.addLayout(root_row)
         self.root_pick.clicked.connect(self.window.workspace_choose_root)
         self.root_open.clicked.connect(self._open_workspace_root)
+        kind_row = QHBoxLayout()
+        self.kind_group = QButtonGroup(self)
+        for index, caption in enumerate(("中日替换", "提取与回贴")):
+            button = QPushButton(caption)
+            button.setCheckable(True)
+            self.kind_group.addButton(button, index)
+            kind_row.addWidget(button)
+        kind_row.addStretch(1)
+        hero.layout.addLayout(kind_row)
         root.addWidget(hero)
+        self.project_stack = QStackedWidget()
+        root.addWidget(self.project_stack, 1)
+        replace_tab = QWidget()
+        self.project_stack.addWidget(replace_tab)
+        root = QVBoxLayout(replace_tab)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(12)
 
         upper = QHBoxLayout(); upper.setSpacing(12)
 
-        projects = Card("项目", "创建新项目，或导入另一个 Folirina 项目目录。双击最近项目即可切换并恢复。")
+        projects = Card("中日替换项目", "首次导入中文或日文图片时自动新建。双击项目继续之前的配对和替换工作。")
         action = QHBoxLayout(); action.setSpacing(8)
-        self.create_btn = QPushButton("新建项目"); self.create_btn.setObjectName("primary")
+        self.create_btn = QPushButton("新建工作区"); self.create_btn.setObjectName("primary")
         self.import_btn = QPushButton("导入项目文件夹…")
         self.import_backup_btn = QPushButton("导入备份 ZIP…")
         self.refresh_btn = QPushButton("刷新")
@@ -134,19 +152,38 @@ class WorkspacePage(QWidget):
         self.open_project_btn = QPushButton("项目目录")
         self.backup_btn = QPushButton("备份项目…")
         self.audit_btn = QPushButton("检查项目")
+        self.storage_btn = QPushButton("空间占用分析")
+        self.compact_btn = QPushButton("就地合并重复产物")
+        self.compact_btn.setToolTip("让内容完全相同的逐页成品、镜像和历史备份共享磁盘空间，原路径和内容照常可用。")
+        self.lossless_pack_btn = QPushButton("创建无损瘦身副本…")
+        self.lossless_pack_btn.setToolTip("原项目不变；全目录 PNG 无损重压缩、复核校验后创建独立项目。需额外磁盘空间。")
         self.clear_cache_btn = QPushButton("清理项目缓存")
+        self.registration_only_btn = QPushButton("仅保留配准图片")
+        self.registration_only_btn.setToolTip("保留中日输入图片、配对和配准信息；删除处理结果、人工修改、检测缓存、导出和历史备份。")
+        self.reset_btn = QPushButton("恢复未处理")
         self.delete_btn = QPushButton("删除项目")
         self.delete_btn.setObjectName("danger")
         tool_grid.addWidget(self.open_project_btn, 0, 0); tool_grid.addWidget(self.backup_btn, 0, 1)
-        tool_grid.addWidget(self.audit_btn, 1, 0); tool_grid.addWidget(self.clear_cache_btn, 1, 1)
-        tool_grid.addWidget(self.delete_btn, 2, 0, 1, 2)
+        tool_grid.addWidget(self.audit_btn, 1, 0); tool_grid.addWidget(self.storage_btn, 1, 1)
+        tool_grid.addWidget(self.lossless_pack_btn, 2, 0, 1, 2)
+        tool_grid.addWidget(self.compact_btn, 3, 0)
+        tool_grid.addWidget(self.clear_cache_btn, 3, 1)
+        tool_grid.addWidget(self.registration_only_btn, 4, 0, 1, 2)
+        tool_grid.addWidget(self.reset_btn, 5, 0)
+        tool_grid.addWidget(self.delete_btn, 5, 1)
         current.layout.addLayout(tool_grid)
         self.resume_btn.clicked.connect(self._resume_active_stage)
         self.open_project_btn.clicked.connect(self._open_active_project)
         self.backup_btn.clicked.connect(self.window.workspace_export_backup)
         self.audit_btn.clicked.connect(self.window.workspace_audit_active)
+        self.storage_btn.clicked.connect(self.window.workspace_analyze_storage)
+        self.compact_btn.clicked.connect(self.window.workspace_compact_artifacts)
+        self.lossless_pack_btn.clicked.connect(self.window.workspace_pack_lossless)
         self.clear_cache_btn.clicked.connect(self.window.workspace_clear_cache)
-        self.delete_btn.clicked.connect(self.window.workspace_delete_active)
+        self.registration_only_btn.clicked.connect(self.window.workspace_retain_registration)
+        self.delete_btn.clicked.connect(lambda: self.window.workspace_delete_active(self._lifecycle_path(False)))
+        self.reset_btn.clicked.connect(lambda: self.window.workspace_reset_processing(self._lifecycle_path(False)))
+        self.project_list.currentItemChanged.connect(lambda *_: self._set_lifecycle_buttons())
         upper.addWidget(current, 2)
         root.addLayout(upper, 1)
 
@@ -155,8 +192,8 @@ class WorkspacePage(QWidget):
         self.source_status = QLabel("旧中文版：未导入"); self.source_status.setObjectName("quiet")
         self.target_status = QLabel("高清日文版：未导入"); self.target_status.setObjectName("quiet")
         self.output_status = QLabel("处理结果：0 页"); self.output_status.setObjectName("quiet")
-        self.import_source_btn = QPushButton("导入旧中文版…")
-        self.import_target_btn = QPushButton("导入高清日文版…")
+        self.import_source_btn = QPushButton("中文文件夹…")
+        self.import_target_btn = QPushButton("日文文件夹…")
         self.pages_btn = QPushButton("进入页面管理 →"); self.pages_btn.setObjectName("softPrimary")
         self.workbench_btn = QPushButton("进入替换工作台 →")
         self.export_btn = QPushButton("进入出版输出 →")
@@ -164,6 +201,12 @@ class WorkspacePage(QWidget):
         flow_grid.addWidget(self.target_status, 1, 0); flow_grid.addWidget(self.import_target_btn, 1, 1)
         flow_grid.addWidget(self.output_status, 2, 0); flow_grid.addWidget(self.pages_btn, 2, 1)
         flow_grid.addWidget(self.workbench_btn, 3, 0); flow_grid.addWidget(self.export_btn, 3, 1)
+        self.source_file_btn = QPushButton("中文单张…")
+        self.target_file_btn = QPushButton("日文单张…")
+        self.source_file_btn.clicked.connect(lambda: self.window.workspace_import_input("source", single=True))
+        self.target_file_btn.clicked.connect(lambda: self.window.workspace_import_input("target", single=True))
+        flow_grid.addWidget(self.source_file_btn, 0, 2)
+        flow_grid.addWidget(self.target_file_btn, 1, 2)
         flow_grid.setColumnStretch(0, 1); flow_grid.setColumnStretch(1, 1)
         flow.layout.addLayout(flow_grid)
         self.import_source_btn.clicked.connect(lambda: self.window.workspace_import_input("source"))
@@ -173,7 +216,219 @@ class WorkspacePage(QWidget):
         self.export_btn.clicked.connect(lambda: self.window.show_page_key("export"))
         root.addWidget(flow)
         root.addStretch(0)
+        self._build_extract_tab()
+        self.kind_group.idClicked.connect(self.set_kind)
+        self.set_kind(0)
+
+    def set_kind(self, index):
+        self.kind_group.button(index).setChecked(True)
+        self.project_stack.setCurrentIndex(index)
+        for i, button in enumerate(self.kind_group.buttons()):
+            button.setObjectName("primary" if index == i else "softPrimary")
+            button.style().unpolish(button)
+            button.style().polish(button)
         self.refresh()
+
+    def _build_extract_tab(self):
+        page = QWidget()
+        self.project_stack.addWidget(page)
+        layout = QHBoxLayout(page)
+        layout.setContentsMargins(0, 0, 0, 0)
+        projects = Card("提取与回贴项目", "双击打开，或选择已搬移的工作区。原图、导出、回传、配准预览和成品在同一个项目内。")
+        actions = QHBoxLayout()
+        self.rt_new_btn = QPushButton("新建工作区")
+        self.rt_new_btn.setObjectName("primary")
+        self.rt_open_btn = QPushButton("打开工作区…")
+        self.rt_refresh_btn = QPushButton("刷新")
+        actions.addWidget(self.rt_new_btn)
+        actions.addWidget(self.rt_open_btn)
+        actions.addWidget(self.rt_refresh_btn)
+        actions.addStretch(1)
+        projects.layout.addLayout(actions)
+        self.rt_list = QListWidget()
+        projects.layout.addWidget(self.rt_list, 1)
+        layout.addWidget(projects, 3)
+        current = Card("提取与回贴 · 当前项目")
+        self.rt_name = QLabel()
+        self.rt_name.setObjectName("sectionTitle")
+        self.rt_name.setWordWrap(True)
+        current.layout.addWidget(self.rt_name)
+        self.rt_path = QLabel()
+        self.rt_path.setObjectName("quiet")
+        self.rt_path.setWordWrap(True)
+        self.rt_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        current.layout.addWidget(self.rt_path)
+        self.rt_stats = QLabel()
+        self.rt_stats.setWordWrap(True)
+        current.layout.addWidget(self.rt_stats)
+        self.rt_enter_btn = QPushButton("进入提取与回贴 →")
+        self.rt_enter_btn.setObjectName("primary")
+        current.layout.addWidget(self.rt_enter_btn)
+        row = QHBoxLayout()
+        self.rt_single_btn = QPushButton("导入单张图片")
+        self.rt_folder_btn = QPushButton("批量添加文件夹")
+        row.addWidget(self.rt_single_btn)
+        row.addWidget(self.rt_folder_btn)
+        current.layout.addLayout(row)
+        self.rt_dir_btn = QPushButton("打开项目目录")
+        current.layout.addWidget(self.rt_dir_btn)
+        manage = QHBoxLayout()
+        self.rt_reset_btn = QPushButton("恢复未处理")
+        self.rt_delete_btn = QPushButton("删除项目")
+        self.rt_delete_btn.setObjectName("danger")
+        manage.addWidget(self.rt_reset_btn); manage.addWidget(self.rt_delete_btn)
+        current.layout.addLayout(manage)
+        self.rt_reset_btn.clicked.connect(lambda: self._manage_extract(False))
+        self.rt_delete_btn.clicked.connect(lambda: self._manage_extract(True))
+        self.rt_list.currentItemChanged.connect(self._extract_selection_changed)
+        current.layout.addStretch(1)
+        layout.addWidget(current, 2)
+        self.rt_enter_btn.clicked.connect(
+            lambda: self._extract_action("open_portable_workspace", self._lifecycle_path(True)))
+        self.rt_new_btn.clicked.connect(lambda: self._extract_action("new_workspace"))
+        self.rt_open_btn.clicked.connect(lambda: self._extract_action("pick_portable_workspace"))
+        self.rt_single_btn.clicked.connect(lambda: self._extract_action("pick_originals"))
+        self.rt_folder_btn.clicked.connect(lambda: self._extract_action("pick_folder"))
+        self.rt_dir_btn.clicked.connect(self._open_extract_folder)
+        self.rt_refresh_btn.clicked.connect(lambda: self.refresh())
+        self.rt_list.itemDoubleClicked.connect(
+            lambda item: self._extract_action("open_portable_workspace", item.data(Qt.ItemDataRole.UserRole)))
+
+    def _lifecycle_path(self, extract):
+        widget = self.rt_list if extract else self.project_list
+        item = widget.currentItem()
+        if item and item.data(Qt.ItemDataRole.UserRole):
+            return Path(item.data(Qt.ItemDataRole.UserRole))
+        return getattr(self, "_extract_path", None) if extract else self.window.project_workspace_manager.active_project
+
+    def _set_lifecycle_buttons(self):
+        if not hasattr(self, "rt_reset_btn"):
+            return
+        for extract, buttons in ((True, (self.rt_reset_btn, self.rt_delete_btn)),
+                                 (False, (self.reset_btn, self.delete_btn))):
+            path = self._lifecycle_path(extract)
+            for button in buttons:
+                button.setEnabled(bool(path))
+
+    def _manage_extract(self, delete, *, path=None, parent=None):
+        path = Path(path) if path is not None else self._lifecycle_path(True)
+        if not path:
+            return
+        parent = parent or self
+        pane = self.window.loaded_page("roundtrip")
+        def ready():
+            if pane is not None and pane.clean_repair_active():
+                self.window.statusBar().showMessage("请先点「确认修复」，再管理工作区。", 5000)
+                return False
+            if self.window._busy_running():
+                self.window.statusBar().showMessage("请先等待当前任务完成。", 4000)
+                return False
+            return True
+        if not ready():
+            return
+        label = "删除项目" if delete else "恢复未处理"
+        action = ("从项目列表移除，项目内容移到项目恢复目录；外部原文件不变。"
+                  if delete else "保留现有原图，检测框、清底、回传、复核和成品移到项目恢复目录。")
+        if not confirm_action(parent, label, f"{path.name}：{action}\n{path}", confirm_text=label,
+                              cancel_text="取消", destructive=True) or not ready():
+            return
+        try:
+            target = path.resolve()
+            direct = pane is not None and pane._project_context is None and pane.dest == target
+            parked = pane is not None and pane._project_context is not None and bool(
+                pane._standalone and pane._standalone[0] == target)
+            if delete:
+                backup = ws.delete_project(self.window.project_workspace_manager.workspace_root, path)
+                settings = QSettings("Folirina", "TextRoundtrip")
+                recent = str(settings.value("destination", "") or "")
+                if recent and Path(recent).resolve() == target:
+                    settings.remove("destination")
+                    settings.sync()
+                if direct:
+                    pane.reset_standalone()
+                if parked:
+                    pane._standalone = None
+            else:
+                backup = ws.reset_processing(path)
+                if direct:
+                    pane.open_portable_workspace(path)
+                if parked:
+                    pane._standalone = (target, {
+                        p.stem.casefold(): {"source": p, "edits": [], "message": "待检测"}
+                        for p in ws.read_queue(path)
+                    }, 0)
+            self.refresh()
+            message = f"已{label} · 原数据可从 {backup} 找回。"
+            self.window.statusBar().showMessage(message, 8000)
+            if parent is pane:
+                pane.say(message)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(parent, label + "失败", str(exc))
+
+    def _extract_action(self, action="", path=None):
+        if self.window._busy_running():
+            self.window.statusBar().showMessage("请先等待当前任务完成。", 4000)
+            return
+        self.window.show_page_key("roundtrip")
+        if self.window.stack.currentIndex() != self.window.page_index("roundtrip"):
+            return
+        pane = self.window.loaded_page("roundtrip")
+        try:
+            if action == "open_portable_workspace":
+                if path and pane.dest != Path(path).resolve():
+                    pane.open_portable_workspace(Path(path), confirm=True)
+            elif action:
+                getattr(pane, action)()
+        except (ValueError, OSError) as exc:
+            pane.say(str(exc))
+
+    def _open_extract_folder(self):
+        path = self._lifecycle_path(True)
+        if path and path.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def _extract_selection_changed(self, *_):
+        self._set_lifecycle_buttons()
+        path = self._lifecycle_path(True)
+        self.rt_dir_btn.setEnabled(bool(path))
+        active, pages = getattr(self, "_extract_active_pages", (None, {}))
+        self.rt_name.setText(path.name if path else "尚未选择工作区")
+        self.rt_path.setText(str(path) if path else "首次导入自动创建。上次工作的项目不会被自动改写。")
+        if path and path == active:
+            exported = sum(bool(row.get("export")) for row in pages.values())
+            aligned = sum(bool(row.get("registered")) for row in pages.values())
+            finished = sum(bool(row.get("output")) for row in pages.values())
+            self.rt_stats.setText(f"原图 {len(pages)} 页 · 已导出 {exported} · 已配准 {aligned} · 已合成 {finished}")
+        else:
+            self.rt_stats.setText("选中项目 · 尚未打开" if path else "")
+
+    def _refresh_extract(self, manager):
+        pane = self.window.loaded_page("roundtrip")
+        active, pages = None, {}
+        if pane is not None:
+            if pane._project_context is None:
+                active, pages = pane.dest, pane.pages
+            elif pane._standalone:
+                active, pages, _ = pane._standalone
+        self._extract_path = active
+        self._extract_active_pages = (active, pages)
+        last = QSettings("Folirina", "TextRoundtrip").value("destination", "")
+        selected = self._lifecycle_path(True)
+        self.rt_list.clear()
+        for path in ws.list_projects(manager.workspace_root, extra=(active, last)):
+            marker = "● " if path == active else ""
+            item = QListWidgetItem(f"{marker}{path.name}\n{path.parent}")
+            item.setData(Qt.ItemDataRole.UserRole, str(path))
+            item.setData(Qt.ItemDataRole.AccessibleDescriptionRole, str(path))
+            self.rt_list.addItem(item)
+            if selected == path:
+                self.rt_list.setCurrentItem(item)
+        self._set_lifecycle_buttons()
+        if self.rt_list.count() == 0:
+            item = QListWidgetItem("暂无提取与回贴项目")
+            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+            self.rt_list.addItem(item)
+        self._extract_selection_changed()
 
     def set_workspace_active(self, active: bool) -> None:
         if active:
@@ -200,9 +455,13 @@ class WorkspacePage(QWidget):
         self._refresh_include_size = False
         manager = self.window.project_workspace_manager
         self.root_edit.setText(str(manager.workspace_root))
+        if self.project_stack.currentIndex() == 1:
+            self._refresh_extract(manager)
+            return
         active = manager.active_project
         active_text = str(active.resolve()) if active is not None else ""
 
+        selected = self._lifecycle_path(False)
         self.project_list.clear()
         for info in manager.list_projects():
             marker = "● " if active_text and str(Path(info.path).resolve()) == active_text else ""
@@ -211,6 +470,9 @@ class WorkspacePage(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, info.path)
             item.setToolTip(info.path)
             self.project_list.addItem(item)
+            if selected == Path(info.path):
+                self.project_list.setCurrentItem(item)
+        self._set_lifecycle_buttons()
         if self.project_list.count() == 0:
             item = QListWidgetItem("暂无项目")
             item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
@@ -218,15 +480,16 @@ class WorkspacePage(QWidget):
 
         enabled = active is not None
         for button in (
-            self.resume_btn, self.open_project_btn, self.backup_btn, self.audit_btn, self.clear_cache_btn, self.delete_btn,
-            self.import_source_btn, self.import_target_btn, self.pages_btn,
+            self.resume_btn, self.open_project_btn, self.backup_btn, self.audit_btn, self.clear_cache_btn, self.registration_only_btn, self.storage_btn, self.lossless_pack_btn, self.compact_btn,
+            self.pages_btn,
             self.workbench_btn, self.export_btn,
         ):
             button.setEnabled(enabled)
 
         if not enabled:
+            self.resume_btn.setText("双击左侧项目即可继续")
             self.project_name.setText("未选择项目")
-            self.project_path.setText("创建或打开项目后，输入和输出会固定在项目目录中。")
+            self.project_path.setText("下方导入单张或文件夹会自动新建项目；已有项目请双击左侧列表。")
             self.project_stats.setText("")
             self.source_status.setText("旧中文版：未导入")
             self.target_status.setText("高清日文版：未导入")
