@@ -127,67 +127,6 @@ def _synthetic_target_text_mask(
     kept = cv2.dilate(kept, k, iterations=2)
     return cv2.bitwise_and(kept, protected)
 
-def _complete_reletter_region_mask(
-    image: np.ndarray, bubble: BubbleInstance | None, region_clip: np.ndarray,
-    baseline: np.ndarray, cfg: MaskingConfig,
-) -> np.ndarray:
-    """Complete Japanese text clearing inside one target-driven Region.
-
-    The detector polygon is already the identity boundary for the Japanese text
-    island.  Component thresholding can miss thin kana, dakuten and antialiasing,
-    especially after resampling.  On a uniform white speech/narration Region we
-    therefore clear the whole trusted Region interior.  On non-uniform Regions we
-    only add compact dark components and continue to protect long borders/rules.
-    """
-    if image is None or region_clip is None or cv2.countNonZero(region_clip) == 0:
-        return baseline
-    clip = (region_clip > 0).astype(np.uint8) * 255
-    protected = _protected_bubble_mask(bubble, cfg) if bubble is not None else None
-    if protected is not None and protected.shape == clip.shape and cv2.countNonZero(protected) > 0:
-        clip = cv2.bitwise_and(clip, protected)
-    if cv2.countNonZero(clip) == 0:
-        return baseline
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image.copy()
-    vals = gray[clip > 0]
-    if vals.size == 0:
-        return baseline
-    white_ratio = float(np.count_nonzero(vals >= 220) / max(1, vals.size))
-    spread = float(np.percentile(vals, 90) - np.percentile(vals, 20))
-    if (bool(getattr(cfg, "reletter_region_full_clear_enabled", True))
-            and white_ratio >= float(getattr(cfg, "reletter_region_full_clear_min_white_ratio", 0.68))
-            and spread <= float(getattr(cfg, "reletter_region_full_clear_max_spread", 48.0))):
-        # Keep one-pixel safety around the Region edge; the parent bubble border
-        # has already been excluded by ``protected``.
-        inner = cv2.erode(clip, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=1)
-        if cv2.countNonZero(inner) > 0:
-            return cv2.bitwise_or(baseline, inner)
-
-    paper = float(np.percentile(vals, 82))
-    threshold = int(np.clip(paper - 44.0, 118, 208))
-    raw = ((gray < threshold) & (clip > 0)).astype(np.uint8) * 255
-    count, labels, stats, centroids = cv2.connectedComponentsWithStats(raw, 8)
-    added = np.zeros_like(raw)
-    area_limit = max(18, int(round(cv2.countNonZero(clip) * 0.16)))
-    ys, xs = np.where(clip > 0)
-    rw = max(1, int(xs.max() - xs.min() + 1)) if xs.size else 1
-    rh = max(1, int(ys.max() - ys.min() + 1)) if ys.size else 1
-    for idx in range(1, count):
-        x, y, w, h, area = [int(v) for v in stats[idx]]
-        if area < 2 or area > area_limit:
-            continue
-        # Reject long/thin panel or balloon rules. Small punctuation remains.
-        if (w >= int(rw * 0.72) and h <= 3) or (h >= int(rh * 0.72) and w <= 3):
-            continue
-        cx, cy = centroids[idx]
-        if not (0 <= int(round(cy)) < clip.shape[0] and 0 <= int(round(cx)) < clip.shape[1] and clip[int(round(cy)), int(round(cx))] > 0):
-            continue
-        added[labels == idx] = 255
-    if cv2.countNonZero(added) > 0:
-        added = cv2.dilate(added, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)), iterations=2)
-        added = cv2.bitwise_and(added, clip)
-    return cv2.bitwise_or(baseline, added)
-
-
 def build_clear_mask(
     image_shape: tuple[int, int],
     target_blocks: list[TextBlock],
@@ -219,50 +158,55 @@ def build_clear_mask(
         if unit is None:
             continue
         mask = np.zeros((h, w), dtype=np.uint8)
+        retained_pixel_seed = np.zeros((h, w), dtype=np.uint8)
         for block_id in unit.block_ids:
             block = block_by_id.get(block_id)
             if block is None:
                 continue
             block_mask = None
+            pixel_mask_loaded = False
             mask_path = block.meta.get("mask_path") if block.meta else None
-            if mask_path and Path(mask_path).exists():
-                pixel_mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
-                if pixel_mask is not None:
-                    if pixel_mask.shape != (h, w):
-                        pixel_mask = cv2.resize(pixel_mask, (w, h), interpolation=cv2.INTER_NEAREST)
-                    block_mask = (pixel_mask > 0).astype(np.uint8) * 255
+            if mask_path:
+                # A saved pixel mask has *pixel* coordinates, not polygon
+                # coordinates.  If a project was regenerated at a different
+                # resolution (or the file disappeared), silently scaling it or
+                # falling back to the whole polygon can erase background art.
+                # Refuse this block instead; the reviewer can explicitly
+                # recreate a mask against the current TARGET size.
+                pixel_mask = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE) if Path(mask_path).is_file() else None
+                if pixel_mask is None or pixel_mask.shape != (h, w):
+                    continue
+                block_mask = (pixel_mask > 0).astype(np.uint8) * 255
+                pixel_mask_loaded = True
             if block_mask is None and bool(block.meta.get("synthetic_geometry_only")) and target_image is not None:
                 block_mask = _synthetic_target_text_mask(
                     target_image, bubble_by_id.get(unit.bubble_id) if unit.bubble_id else None, cfg,
                     current_image=current_image,
                 )
-                if block_mask is not None and bool(block.meta.get("synthetic_region_only")):
-                    # Target-driven reletter regions represent one text island
-                    # inside a possibly compound balloon. Restrict synthetic ink
-                    # recovery to this Region and then complete thin/missed target
-                    # glyphs from the authoritative Japanese image.
-                    region_clip = rasterize_polygon(block.polygon, (h, w))
-                    if cv2.countNonZero(region_clip) > 0:
-                        short_side = min(max(1.0, block.bbox[2]-block.bbox[0]), max(1.0, block.bbox[3]-block.bbox[1]))
-                        pad = max(2, int(round(short_side * float(getattr(cfg, "reletter_region_completion_pad_ratio", 0.10)))))
-                        pad = min(pad, int(getattr(cfg, "reletter_region_completion_max_pad_px", 14)))
-                        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2*pad+1, 2*pad+1))
-                        region_clip = cv2.dilate(region_clip, k, iterations=1)
-                        bubble = bubble_by_id.get(unit.bubble_id) if unit.bubble_id else None
-                        protected = _protected_bubble_mask(bubble, cfg) if bubble is not None else None
-                        if protected is not None and cv2.countNonZero(protected) > 0:
-                            region_clip = cv2.bitwise_and(region_clip, protected)
-                        block_mask = cv2.bitwise_and(block_mask, region_clip)
-                        block_mask = _complete_reletter_region_mask(target_image, bubble, region_clip, block_mask, cfg)
             if block_mask is None:
                 block_mask = rasterize_polygon(block.polygon, (h, w))
-            has_pixel_mask = bool(mask_path and Path(mask_path).exists())
+            has_pixel_mask = pixel_mask_loaded
+            text_seed = block_mask.copy() if has_pixel_mask else None
             d = _dilation_pixels(block, cfg, has_pixel_mask=has_pixel_mask)
             if d > 0:
                 k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * d + 1, 2 * d + 1))
                 block_mask = cv2.dilate(block_mask, k, iterations=1)
             if unit.bubble_id and unit.bubble_id in bubble_by_id:
-                block_mask = _border_guard(block_mask, bubble_by_id.get(unit.bubble_id), target_image, cfg)
+                bubble = bubble_by_id[unit.bubble_id]
+                if (cfg.bubble_dilation_constraint_enabled and cfg.border_guard_enabled
+                        and cfg.clip_to_bubble and text_seed is not None
+                        and bubble.mask is not None and bubble.confidence >= .70
+                        and block.confidence >= .70
+                        and 0 < cv2.countNonZero(text_seed) <= h*w*.03):
+                    from ...bubble_mask_boundary import constrain_text_dilation
+                    block_mask = constrain_text_dilation(text_seed, block_mask, bubble.mask,
+                                                         inset=cfg.bubble_border_protection_px)
+                    # Do not undo the seed-preservation contract during the
+                    # final unit-level clip below. Only explicit pixel evidence
+                    # is allowed here, never a fallback rectangle.
+                    retained_pixel_seed = cv2.bitwise_or(retained_pixel_seed, text_seed)
+                else:
+                    block_mask = _border_guard(block_mask, bubble, target_image, cfg)
             mask = cv2.bitwise_or(mask, block_mask)
 
         before = cv2.countNonZero(mask)
@@ -271,6 +215,7 @@ def build_clear_mask(
             protected = _protected_bubble_mask(bubble_by_id[unit.bubble_id], cfg)
             if protected is not None:
                 clipped = cv2.bitwise_and(mask, protected)
+                clipped = cv2.bitwise_or(clipped, retained_pixel_seed)
                 clipped_pixels += max(0, before - cv2.countNonZero(clipped))
                 mask = clipped
         if cv2.countNonZero(mask) > 0:

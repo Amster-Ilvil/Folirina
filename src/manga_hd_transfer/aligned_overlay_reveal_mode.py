@@ -17,6 +17,7 @@ from .models import BubbleInstance, RegistrationResult
 from .modes.aligned_overlay_reveal.container_detector import detect_text_barrier_containers
 from .pipeline_bubble_service import primary_bubbles_cached
 from .run_status import classify_page_run_status
+from .storage_clone import publish_independent_file, write_workspace_png
 
 
 @dataclass
@@ -74,12 +75,7 @@ def _imread(path: Path, flags=cv2.IMREAD_COLOR) -> np.ndarray:
 
 
 def _imwrite(path: Path, image: np.ndarray) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ext = path.suffix.lower() or ".png"
-    ok, encoded = cv2.imencode(ext, image)
-    if not ok:
-        raise RuntimeError(f"Unable to encode image for: {path}")
-    encoded.tofile(str(path))
+    write_workspace_png(path, image, level=9 if image.ndim == 2 else 4)
 
 
 def _polygon_to_mask(shape: Tuple[int, int], polygon: Sequence[Sequence[float]]) -> np.ndarray:
@@ -647,8 +643,12 @@ def run_aligned_overlay_reveal(
     _imwrite(page_dir / "aligned_overlay_reveal_layer.png", lower_rgba)
     _imwrite(page_dir / "aligned_overlay_reveal_jp_layer_rgba.png", upper_rgba)
     _imwrite(page_dir / "aligned_overlay_reveal_cn_layer_rgb.png", warped_source)
-    _imwrite(page_dir / output_final_name, flat)
-    _imwrite(page_dir / "review_preview.png", flat)
+    final_path = page_dir / output_final_name
+    _imwrite(final_path, flat)
+    if final_path.suffix.lower() == ".png":
+        publish_independent_file(final_path, page_dir / "review_preview.png")
+    else:
+        _imwrite(page_dir / "review_preview.png", flat)
 
     run_state_path = page_dir / "last_run_state.json"
     try:

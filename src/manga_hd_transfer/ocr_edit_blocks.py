@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""Mode-scoped manual OCR blocks for Mask+OCR and OCR Reletter.
+"""Manual region OCR blocks for active transfer-mode review tools.
 
 This module is intentionally isolated from Direct / pure Mask / Reveal.  The
 legacy runtime keys ``hybrid`` and ``reletter`` are retained for saved-project
@@ -27,12 +27,10 @@ OCR_EDIT_MODE_SCOPE = {
     # Direct / pure Mask keep their historical mask_ocr scope. Reveal modes use
     # a dedicated review_ocr scope so their mode-owned automatic artifacts stay
     # completely isolated while reviewers can still draw a local OCR/text box.
-    "hybrid": "mask_ocr",
     "mask_replace": "mask_ocr",
     "direct_patch": "mask_ocr",
     "aligned_overlay_reveal": "review_ocr",
     "transparent_bubble_reveal": "review_ocr",
-    "reletter": "ocr_reletter",
 }
 
 

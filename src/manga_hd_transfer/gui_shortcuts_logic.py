@@ -23,7 +23,7 @@ class ShortcutSpec:
     scope: str = "global"
 
 
-VIEW_LABELS = ("日文原图", "旧中文版", "最终结果", "复核标注", "迁移蒙版", "清除蒙版", "中文迁移层", "只清日文", "TARGET 擦除预览", "TARGET 恢复预览")
+VIEW_LABELS = ("日文原图", "旧中文版", "最终结果", "Koharu 检测区域", "迁移蒙版", "清除蒙版", "中文迁移层", "只清日文", "TARGET 擦除预览", "TARGET 恢复预览")
 _VIEW_KEYS = ("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
 
 SHORTCUTS: tuple[ShortcutSpec, ...] = (

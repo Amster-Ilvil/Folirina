@@ -9,10 +9,6 @@ from .cache import PageStageCache
 from .models import BookProject, BubbleInstance, PagePair, PageProject, QAItem, RegistrationResult, TextBlock, TextUnit, UnitMatch
 from .ocr import OCRBackend
 from .page_management import PageMark
-from .modes.reletter.executor import ReletterExecutor as ReletterModeExecutor
-from .modes.reletter.regions import detect_target_text_regions as detect_reletter_target_text_regions
-from .modes.hybrid.executor import ReletterExecutor as HybridReletterExecutor
-from .modes.hybrid.regions import detect_target_text_regions as detect_hybrid_target_text_regions
 from .runtime import configure_runtime
 from .pipeline_passthrough import emit_passthrough_page
 from .pipeline_run_lifecycle import run_page_lifecycle
@@ -58,10 +54,13 @@ class TransferPipeline:
         if self.config.bubbles.device == "auto":
             self.config.bubbles.device = self.config.runtime.device
         mode = str(self.config.transfer.mode or "direct_patch").strip().lower()
+        from .modes.registry import SUPPORTED_MODES
+        if mode not in SUPPORTED_MODES:
+            raise ValueError(f"Unsupported transfer.mode: {mode}")
         # Resolve accelerator aliases only for the selected route.  v2.x always
         # mutated Mask configuration even while Direct/Reveal was active, which
         # was harmless at render time but violated strict mode-state isolation.
-        if mode in {"mask_replace", "hybrid", "auto"} and self.config.mask_replace.sr_device == "auto":
+        if mode in {"mask_replace", "auto"} and self.config.mask_replace.sr_device == "auto":
             self.config.mask_replace.sr_device = self.config.runtime.device
         if mode in {"direct_patch", "auto"} and self.config.direct_patch.sr_device == "auto":
             self.config.direct_patch.sr_device = self.config.runtime.device
@@ -153,48 +152,6 @@ class TransferPipeline:
             cache_enabled=bool(self.config.cache.ocr), stats=stats,
         )
 
-    def _reletter_executor(self, cancel_cb=None):
-        mode = str(getattr(self.config.transfer, "mode", "reletter") or "reletter").strip().lower()
-        if mode == "hybrid":
-            executor_cls = HybridReletterExecutor
-            detect_regions_fn = detect_hybrid_target_text_regions
-            flow_cells = bool(getattr(self.config.hybrid.lettering, "koharu_flow_cells_enabled", False))
-        else:
-            executor_cls = ReletterModeExecutor
-            detect_regions_fn = detect_reletter_target_text_regions
-            flow_cells = bool(getattr(self.config.reletter.lettering, "koharu_flow_cells_enabled", False))
-        detector = (
-            (lambda image, bubble: detect_regions_fn(image, bubble, koharu_flow_cells=True))
-            if flow_cells else detect_regions_fn
-        )
-        return executor_cls(
-            self.config,
-            trace=getattr(self, "_run_trace", None),
-            cancel_check=lambda stage: _check_cancel(cancel_cb, stage),
-            detect_regions=detector,
-        )
-
-    def _recognize_target_driven_reletter_regions(
-        self, backend: OCRBackend, source: np.ndarray, target: np.ndarray,
-        source_path: str | Path,
-        source_bubbles: list[BubbleInstance], target_bubbles: list[BubbleInstance],
-        stats: dict, cancel_cb=None,
-    ) -> tuple[list[TextBlock], list[TextBlock], list[BubbleInstance], list[BubbleInstance], dict]:
-        """Compatibility delegate to the isolated Reletter OCR executor."""
-        return self._reletter_executor(cancel_cb).recognize_target_driven_regions(
-            backend, source, target, source_path, source_bubbles, target_bubbles, stats
-        )
-
-    def _recognize_paired_regions_text_only(
-        self, backend: OCRBackend, source: np.ndarray, source_path: str | Path,
-        source_bubbles: list[BubbleInstance], target_bubbles: list[BubbleInstance],
-        cache: PageStageCache, stats: dict, cancel_cb=None,
-    ) -> tuple[list[TextBlock], list[TextBlock], list[BubbleInstance], list[BubbleInstance]]:
-        """Compatibility delegate for transcript-only paired-region OCR."""
-        return self._reletter_executor(cancel_cb).recognize_paired_regions_text_only(
-            backend, source, source_path, source_bubbles, target_bubbles, cache, stats
-        )
-
     def _bubbles_cached(self, role: str, image: np.ndarray, blocks, image_path: str | Path, cache: PageStageCache, stats: dict) -> list[BubbleInstance]:
         """Compatibility delegate to the isolated bubble cache service."""
         return bubbles_cached(
@@ -257,7 +214,6 @@ class TransferPipeline:
             check_cancel=_check_cancel, passthrough_page=self._passthrough_page,
             get_source_backend=lambda: self.source_ocr,
             get_target_backend=lambda: self.target_ocr,
-            get_reletter_executor=lambda: self._reletter_executor(cancel_cb),
         )
 
     def run_book(

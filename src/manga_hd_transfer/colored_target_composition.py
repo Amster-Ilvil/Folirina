@@ -17,8 +17,9 @@ class TargetFirstComposition:
     source_layer: np.ndarray
     diagnostics: dict
     deferred_white_regions: list = field(default_factory=list, repr=False)
+    deferred_white_source_proofs: list = field(default_factory=list, repr=False)
 
-    def resolve_verified_white_cleanup(self, white_clear_mask: np.ndarray) -> None:
+    def resolve_verified_white_cleanup(self, white_clear_mask: np.ndarray, *, final_image=None, white_diagnostics=None) -> None:
         """Settle optional-layout warnings only after proven white blank-first.
 
         A missing Koharu SOURCE mask is not proof that the final white bubble
@@ -38,6 +39,33 @@ class TargetFirstComposition:
                     status="resolved_verified_white_blank_first",
                     verified_white_cleared_pixels=int(np.count_nonzero(active)),
                 )
+
+        # A global page-warp SOURCE paper test can fail for a bubble that
+        # Direct fitted locally.  Resolve that *intermediate* finding only
+        # after the same verified TARGET interior was blanked and the locally
+        # audited SOURCE ink survived the final ordered composition.  Do not
+        # grant a write or accept another bubble's mask.
+        if final_image is None or final_image.shape != self.image.shape or not white_diagnostics:
+            return
+        final_gray = cv2.cvtColor(final_image, cv2.COLOR_BGR2GRAY)
+        by_id = {str(row.get("target_bubble_id")): row for row in white_diagnostics.get("rows", [])}
+        for index, box, required, expected_dark in self.deferred_white_source_proofs:
+            x0, y0, x1, y1 = box
+            row = rows[index]
+            proof = by_id.get(str(row.get("id")), {})
+            area = int(np.count_nonzero(required))
+            ink = int(np.count_nonzero(expected_dark))
+            if (area <= 0 or ink < 18 or not proof.get("trusted_direct_geometry")
+                    or proof.get("target_pixels_reused_in_interior") is not False
+                    or int(proof.get("cleared_interior_pixels", 0)) != area
+                    or int(proof.get("translated_ink_pixels", 0)) < 18
+                    or not np.all(white_clear_mask[y0:y1, x0:x1][required > 0] > 0)
+                    or not np.all(final_gray[y0:y1, x0:x1][expected_dark > 0] <= 220)):
+                continue
+            row.update(status="resolved_local_direct_verified_white_blank_first",
+                       original_status="deferred_source_is_not_monochrome_paper",
+                       verified_white_cleared_pixels=area,
+                       verified_mode_dark_pixels=ink)
 
     def review_findings(self) -> tuple[list, list]:
         rows = self.diagnostics.get("rows", [])
@@ -71,6 +99,7 @@ def _paper_is_spatially_flat(target, sample_mask):
 
 def compose_coloured_containers(
     target, proposed, aligned_source, source_ink, records, callback, *, target_bubbles=None,
+    preserve_neutral_dark_ink=False,
 ):
     if proposed.shape != target.shape or aligned_source.shape != target.shape or source_ink.shape != target.shape[:2]:
         raise ValueError("TARGET-first composition dimensions differ")
@@ -82,7 +111,7 @@ def compose_coloured_containers(
     white_clear = np.zeros(shape, np.uint8)
     source_gray = cv2.cvtColor(aligned_source, cv2.COLOR_BGR2GRAY)
     source_sat = cv2.cvtColor(aligned_source, cv2.COLOR_BGR2HSV)[..., 1]
-    rows, plans, deferred_white_regions = [], [], []
+    rows, plans, deferred_white_regions, deferred_white_source_proofs = [], [], [], []
     semantic_bubbles = {}
     for bubble in target_bubbles or ():
         bubble_id = str(getattr(bubble, "id", "") or (bubble.get("id", "") if isinstance(bubble, dict) else ""))
@@ -110,7 +139,7 @@ def compose_coloured_containers(
             continue
         white_plan = plan.diagnostics.get("reason") == "target_white_container_holes"
         if white_plan:
-            from .white_bubble_composite import white_bubble_interior
+            from .white_bubble_composite import replacement_white_bubble_interior
             # Use the matched TARGET bubble geometry as the erase authority.
             # Deriving a new polygon from the flood itself is circular: a flood
             # that has escaped a burst balloon can look like a large, closed
@@ -134,23 +163,7 @@ def compose_coloured_containers(
                 contours, _ = cv2.findContours(plan.domain, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
                 polygon = max(contours, key=cv2.contourArea).reshape(-1, 2).tolist() if contours else []
                 bubble = {"polygon": polygon, "kind": "speech", "confidence": 1.0}
-            bubble_meta = getattr(bubble, "meta", None)
-            if bubble_meta is None and isinstance(bubble, dict):
-                bubble_meta = bubble.get("meta")
-            bubble_meta = bubble_meta if isinstance(bubble_meta, dict) else {}
-            bubble_confidence = float(
-                getattr(bubble, "confidence", None)
-                if getattr(bubble, "confidence", None) is not None
-                else (bubble.get("confidence", 0.0) if isinstance(bubble, dict) else 0.0)
-            )
-            trusted_direct_geometry = (
-                str(bubble_meta.get("backend") or "") == "source_direct_container"
-                and bubble_confidence >= 0.80
-            )
-            inner, guard_diag = white_bubble_interior(
-                target, bubble, require_enclosed=not trusted_direct_geometry,
-            )
-            guard_diag["trusted_direct_geometry"] = trusted_direct_geometry
+            inner, guard_diag = replacement_white_bubble_interior(target, bubble)
             if inner is None:
                 rows.append({
                     "id": bubble_id,
@@ -175,11 +188,59 @@ def compose_coloured_containers(
         paper = (source_gray[domain] >= 215) & (source_sat[domain] <= 35)
         if float(np.mean(paper)) < 0.65:
             rows.append({**row, "status": "deferred_source_is_not_monochrome_paper"})
+            # Only the Direct local raster route can provide independent
+            # completeness proof when the global warp is not white paper.
+            if (preserve_neutral_dark_ink and white_plan
+                    and bool(getattr(record, "content_complete", False))
+                    and getattr(record, "geometry_mode", "") == "source_direct_container"
+                    and plan.diagnostics.get("white_geometry_guard", {}).get("trusted_direct_geometry")):
+                clarity = (getattr(record, "meta", {}) or {}).get("text_only_transfer", {}).get("white_source_clarity", {})
+                if clarity.get("applied") and clarity.get("source_raster_fidelity_lock"):
+                    rx, ry, rw, rh = cv2.boundingRect(plan.domain)
+                    required = plan.domain[ry:ry+rh, rx:rx+rw].copy()
+                    pg = cv2.cvtColor(proposed[ry:ry+rh, rx:rx+rw], cv2.COLOR_BGR2GRAY)
+                    expected_dark = ((required > 0) & (pg <= 220)).astype(np.uint8)
+                    deferred_white_source_proofs.append((len(rows)-1, (rx,ry,rx+rw,ry+rh), required, expected_dark))
             continue
         # The target mask has already been built without reading SOURCE. SOURCE
         # is consulted only now to admit and render translated lettering.
         interior = cv2.erode(plan.domain, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
         ink = (source_ink > 0) & interior & (source_gray < 235)
+        # Detector support can contain isolated holes inside solid SOURCE
+        # strokes. Recover only enclosed, tiny gaps whose original raster is
+        # dark; actual white counters in characters remain untouched.
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (~ink).astype(np.uint8), connectivity=8
+        )
+        for component in range(1, count):
+            x, y, w, h, area = stats[component]
+            if area > 16 or x == 0 or y == 0 or x+w == shape[1] or y+h == shape[0]:
+                continue
+            gap = labels[y:y+h, x:x+w] == component
+            eligible = interior[y:y+h, x:x+w] & (source_gray[y:y+h, x:x+w] < 180)
+            if np.all(eligible[gap]):
+                ink[y:y+h, x:x+w][gap] = True
+        if white_plan and np.count_nonzero(ink) >= 16:
+            # The independently proven white balloon interior owns the erase
+            # scope. SOURCE ink masks are detector hints, not glyph stencils:
+            # intersecting them here erased real CJK strokes already published
+            # by Direct's source-raster renderer (JP006). Keep every neutral
+            # source stroke and its antialiasing inside that proven interior.
+            # Coloured/gradient containers retain their conservative ink gate.
+            ink = domain & (source_gray < 248) & (source_sat <= 35)
+            if preserve_neutral_dark_ink:
+                # HSV saturation is unstable near black: [5, 4, 5] is nearly
+                # neutral but has saturation 51. Recover only real, dark SOURCE
+                # pixels inside both the verified balloon and its ink evidence.
+                near_black = domain & (source_ink > 0) & (source_gray <= 90) & ~ink
+                repair = near_black.copy()
+                repair[near_black] = np.ptp(aligned_source[near_black], axis=1) <= 6
+                ink |= repair
+                row["near_neutral_source_core_pixels"] = int(np.count_nonzero(repair))
+            row["source_lettering_policy"] = "complete_raster_in_verified_white_interior"
+            row["source_strokes_recovered_pixels"] = int(np.count_nonzero(
+                ink & ~((source_ink > 0) & interior & (source_gray < 235))
+            ))
         if np.count_nonzero(ink) < 16:
             rows.append({**row, "status": "deferred_missing_source_lettering"})
             if white_plan:
@@ -236,12 +297,31 @@ def compose_coloured_containers(
     if not plans:
         return TargetFirstComposition(proposed, target.copy(), clear, restore,
                                       np.zeros((*shape, 4), np.uint8),
-                                      {"applied": 0, "rows": rows}, deferred_white_regions)
+                                      {"applied": 0, "rows": rows}, deferred_white_regions, deferred_white_source_proofs)
     model_mask = clear.copy(); model_mask[white_clear > 0] = 0
     for flat_mask, _ in flat_fills:
         model_mask[flat_mask > 0] = 0
+    def defer_model_failure(exc, stage):
+        # This optional colour-composition stage is atomic: never publish its
+        # partially cleaned base or grant write authority after a runner error.
+        # Keep the preceding Direct candidate available for manual review and
+        # let review_findings() produce the existing blocking QA item.
+        detail = f"{type(exc).__name__}: {exc}"
+        for _plan, row in plans:
+            row.update(status="deferred_inpainting_failed", inpainting_stage=stage,
+                       inpainting_error=detail)
+        empty = np.zeros(shape, np.uint8)
+        return TargetFirstComposition(proposed.copy(), target.copy(), empty.copy(),
+                                      empty.copy(), np.zeros((*shape, 4), np.uint8),
+                                      {"applied": 0, "rows": rows, "model": {
+                                          "status": "deferred", "stage": stage,
+                                          "error": detail, "rolled_back": True}},
+                                      deferred_white_regions, deferred_white_source_proofs)
     if np.any(model_mask):
-        clean, model_diagnostics = inpaint_target(target, model_mask, callback)
+        try:
+            clean, model_diagnostics = inpaint_target(target.copy(), model_mask.copy(), callback)
+        except (RuntimeError, OSError) as exc:
+            return defer_model_failure(exc, "initial")
     else:
         clean, model_diagnostics = target.copy(), {"clear_pixels": 0, "model_invoked": False}
     clean[white_clear > 0] = 255
@@ -266,7 +346,10 @@ def compose_coloured_containers(
             expanded[~interior] = 0
             retry = np.maximum(retry, expanded)
     if np.any(retry):
-        clean, retry_diagnostics = inpaint_target(clean, retry, callback)
+        try:
+            clean, retry_diagnostics = inpaint_target(clean.copy(), retry.copy(), callback)
+        except (RuntimeError, OSError) as exc:
+            return defer_model_failure(exc, "residual_retry")
         clear = np.maximum(clear, retry)
         model_diagnostics["residual_retry"] = retry_diagnostics
     # Koharu-style deterministic cleanup is safe for an actually uniform white
@@ -299,4 +382,4 @@ def compose_coloured_containers(
         "schema": "folirina.target_first_colour.v1", "applied": len(plans),
         "policy": "target_only_mask_then_lama_then_source_alpha",
         "source_background_composited": False, "model": model_diagnostics, "rows": rows,
-    }, deferred_white_regions)
+    }, deferred_white_regions, deferred_white_source_proofs)

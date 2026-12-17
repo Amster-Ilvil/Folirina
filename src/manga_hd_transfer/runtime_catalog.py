@@ -217,8 +217,14 @@ def probe_components(config: PipelineConfig | None = None, *, deep: bool = False
         )
     check_cancel()
     hayai_ready = bool(hayai_runtime_ready and hayai_marker)
+    from .novel_ocr_runtime import shared_hayai_ready, use_shared_hayai
+    if use_shared_hayai(getattr(cfg.ocr, "hayai_ocr_backend", "auto")):
+        hayai_ready = hayai_runtime_ready = shared_hayai_ready()
+        hayai_marker = False
+        hayai_marker_detail = "复用 Novel Formatter · Hayai v2.7 ONNX INT8"
+        hayai_detail = "CPU" if hayai_ready else "本地环境缺失"
     rows["hayai_ocr"] = ComponentStatus(
-        "hayai_ocr", "Hayai OCR 2.3 · v2.5-nova", hayai_ready, hayai_runtime_ready,
+        "hayai_ocr", "Hayai OCR", hayai_ready, hayai_runtime_ready,
         ((f"模型缓存：{hayai_cache}" if hayai_marker else hayai_marker_detail) + " " + hayai_detail),
     )
 
@@ -233,7 +239,7 @@ def probe_components(config: PipelineConfig | None = None, *, deep: bool = False
     ndl_cache = local_models.get("ndlocr_lite")
     ndl_marker = bool(ndl_cache and (ndl_cache / "folirina.ndl.ready.json").is_file())
     rows["ndlocr_lite"] = ComponentStatus(
-        "ndlocr_lite", "NDLOCR-Lite 1.2.3", ndl_ready, ndl_ready,
+        "ndlocr_lite", "NDLOCR-Lite", ndl_ready, ndl_ready,
         ((f"状态标记：{ndl_cache / 'folirina.ndl.ready.json'}" if ndl_marker else "独立运行时已就绪；模型随官方运行时管理。") + " " + ndl_detail),
     )
     auto_ready = bool(ndl_ready or hayai_ready or mit48_native_runtime or mit48_runner)

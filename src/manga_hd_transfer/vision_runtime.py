@@ -11,6 +11,7 @@ being imported into the GUI process.
 """
 
 from dataclasses import dataclass
+from contextlib import contextmanager
 import functools
 import atexit
 import json
@@ -360,7 +361,9 @@ class _PersistentWorker:
             try:
                 proc.terminate(); proc.wait(timeout=3)
             except Exception:
-                try: proc.kill()
+                try:
+                    proc.kill()
+                    proc.wait(timeout=5)
                 except Exception: pass
 
 
@@ -462,35 +465,94 @@ def run_ysg_obb(
     })
 
 
+def _small_linux_memory_limit() -> bool:
+    """Use the cgroup limit, not host-wide RAM reported to containers."""
+    if platform.system() != "Linux":
+        return False
+    for name in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            value = int(Path(name).read_text().strip())
+            if 0 < value <= 6 * 1024**3:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+_KOHARU_LEASE_THREAD_LOCK = threading.RLock()
+
+
+@contextmanager
+def _koharu_memory_lease(device: str):
+    """Serialize low-memory CPU inference across independent app processes.
+
+    Release the worker before unlocking: serializing only forward() would leave
+    each process's model resident. A new request may use the immutable input
+    again, but no concurrent Koharu model is admitted in this runtime root.
+    """
+    limited = _small_linux_memory_limit() and str(device).lower() in {"cpu", "auto"}
+    if not limited:
+        yield False
+        return
+    import fcntl
+    root = deep_runtime_root(); root.mkdir(parents=True, exist_ok=True)
+    with _KOHARU_LEASE_THREAD_LOCK, (root / "koharu_cpu_memory.lock").open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield True
+        finally:
+            try:
+                recycle_runtime_worker()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def run_koharu_layout(
     image: np.ndarray, *, model_dir: str, device: str,
-    text_threshold: float = .25, sfx_threshold: float = .20,
-    bubble_threshold: float = .50, panel_threshold: float = .50,
+    text_threshold: float = .25, sfx_threshold: float | None = None,
+    bubble_threshold: float = .50, panel_threshold: float | None = None,
     shape: int = 1152, postprocess_max_side: int = 1152,
     postprocess_downscale_trigger_side: int = 2048,
-    optimize_weights_fp16: bool = False,
+    optimize_weights_fp16: bool = False, variant: str | None = None,
 ) -> dict[str, Any]:
-    status = runtime_status("koharu_layout")
-    if not status.ready:
-        raise RuntimeError("Koharu Layout 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    global _KOHARU_CPU_REQUESTS
-    koharu_timeout = max(30.0, float(os.environ.get("MHD_KOHARU_REQUEST_TIMEOUT", "180") or 180))
-    result = _run_image_request("koharu_layout", image, {
-        "model_dir": str(model_dir), "device": str(device), "shape": int(shape),
-        "postprocess_max_side": int(postprocess_max_side),
-        "postprocess_downscale_trigger_side": int(postprocess_downscale_trigger_side),
-        "text_threshold": float(text_threshold), "sfx_threshold": float(sfx_threshold),
-        "bubble_threshold": float(bubble_threshold), "panel_threshold": float(panel_threshold),
-        "optimize_weights_fp16": bool(optimize_weights_fp16),
-    }, timeout=koharu_timeout, retry_timeout_once=True)
-    if str(result.get("device", "")).strip().lower() == "cpu":
-        _KOHARU_CPU_REQUESTS += 1
-        if _KOHARU_CPU_REQUESTS >= int(_KOHARU_CPU_RESTART_EVERY):
-            _WORKER.stop()
+    if variant is None:
+        try:
+            cfg = json.loads((Path(model_dir) / "inference_config.json").read_text())
+            variant = "highres" if int(cfg.get("resolution",1152)) == 1920 else "1152"
+        except (OSError, ValueError, TypeError):
+            variant = "1152"
+    if variant not in {"1152", "highres"}:
+        raise ValueError(f"Unknown Koharu variant: {variant}")
+    if variant == "highres":
+        # HighRes checkpoints have a fixed 1920x1920 network contract.  Ignore
+        # the 1152/cloud compatibility shape passed by older callers.
+        shape = 1920
+    sfx_threshold = (.30 if variant == "highres" else .20) if sfx_threshold is None else sfx_threshold
+    panel_threshold = (.40 if variant == "highres" else .50) if panel_threshold is None else panel_threshold
+    with _koharu_memory_lease(device) as leased:
+        status = runtime_status("koharu_layout")
+        if not status.ready:
+            raise RuntimeError("Koharu Layout 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
+        global _KOHARU_CPU_REQUESTS
+        koharu_timeout = max(30.0, float(os.environ.get("MHD_KOHARU_REQUEST_TIMEOUT", "180") or 180))
+        result = _run_image_request("koharu_layout", image, {
+            "model_dir": str(model_dir), "device": str(device), "shape": int(shape), "variant": variant,
+            "postprocess_max_side": int(postprocess_max_side),
+            "postprocess_downscale_trigger_side": int(postprocess_downscale_trigger_side),
+            "text_threshold": float(text_threshold), "sfx_threshold": float(sfx_threshold),
+            "bubble_threshold": float(bubble_threshold), "panel_threshold": float(panel_threshold),
+            "optimize_weights_fp16": bool(optimize_weights_fp16),
+        }, timeout=koharu_timeout, retry_timeout_once=True)
+        if leased:
+            result["memory_lease"] = "serialized_cpu_recycle"
+        elif str(result.get("device", "")).strip().lower() == "cpu":
+            _KOHARU_CPU_REQUESTS += 1
+            if _KOHARU_CPU_REQUESTS >= int(_KOHARU_CPU_RESTART_EVERY):
+                _WORKER.stop()
+                _KOHARU_CPU_REQUESTS = 0
+        else:
             _KOHARU_CPU_REQUESTS = 0
-    else:
-        _KOHARU_CPU_REQUESTS = 0
-    return result
+        return result
 
 
 def run_manga_ocr(image: np.ndarray, *, model_dir: str, device: str, max_new_tokens: int = 128) -> dict[str, Any]:
@@ -584,6 +646,9 @@ def run_hayai_ocr(
     quantize: str = "none", use_v2: bool = False, backend: str = "auto",
     max_num_patches: int = 384, allow_download: bool = False,
 ) -> dict[str, Any]:
+    from .novel_ocr_runtime import recognize_hayai_batch, use_shared_hayai
+    if use_shared_hayai(backend):
+        return recognize_hayai_batch([image], max_num_patches)["results"][0]
     status = runtime_status("hayai_ocr")
     if not status.ready:
         raise RuntimeError("Hayai OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
@@ -598,6 +663,9 @@ def run_hayai_ocr_batch(
     quantize: str = "none", use_v2: bool = False, backend: str = "auto",
     max_num_patches: int = 384, allow_download: bool = False,
 ) -> dict[str, Any]:
+    from .novel_ocr_runtime import recognize_hayai_batch, use_shared_hayai
+    if use_shared_hayai(backend):
+        return recognize_hayai_batch(images, max_num_patches)
     status = runtime_status("hayai_ocr")
     if not status.ready:
         raise RuntimeError("Hayai OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)

@@ -3,10 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-import os
 import shutil
 import tempfile
 import filecmp
+import hashlib
 
 import cv2
 import numpy as np
@@ -14,6 +14,7 @@ import numpy as np
 from .config import PipelineConfig
 from .io_utils import load_json, save_json, write_image
 from .result_state import ensure_manual_baseline, commit_reviewed_result
+from .storage_clone import publish_independent_file, write_workspace_png
 from .review_apply import apply_review_page
 from .review_history import undo_review_state, redo_review_state, record_review_state
 from .schema_compat import as_dict, as_dict_rows, as_list, normalize_overrides, normalize_review_applied
@@ -109,19 +110,13 @@ class _ManualCommitSnapshot:
                 self.existed.add(name)
                 dst = self.backup / name
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+                publish_independent_file(src, dst)
+                shutil.copystat(src, dst)
 
     @staticmethod
     def _restore_file(src: Path, dst: Path) -> None:
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".rollback", dir=str(dst.parent))
-        os.close(fd)
-        tmp = Path(tmp_name)
-        try:
-            shutil.copy2(src, tmp)
-            os.replace(tmp, dst)
-        finally:
-            tmp.unlink(missing_ok=True)
+        publish_independent_file(src, dst)
+        shutil.copystat(src, dst)
 
     def rollback(self) -> None:
         for name in self.names:
@@ -278,7 +273,7 @@ def _try_incremental_brush_review(page_dir, row, previous_rows, overrides, confi
         row.get("owner_transfer_mode"), overrides.get("owner_transfer_mode"),
     )):
         return None
-    if mode == "reletter" or _has_active_manual_ocr(page_dir, mode):
+    if _has_active_manual_ocr(page_dir, mode):
         return None
     local = page_dir / "final.png"
     if not local.is_file() or not filecmp.cmp(local, page_dir / "final_reviewed.png", shallow=False):
@@ -298,7 +293,7 @@ def _try_incremental_brush_review(page_dir, row, previous_rows, overrides, confi
     layer[y0:y1, x0:x1] = _alpha_over_bgra(layer[y0:y1, x0:x1], added[y0:y1, x0:x1])
     write_image(layer_path, layer)
     final = page_dir / "final_reviewed.png"
-    write_image(final, rendered)
+    write_workspace_png(final, rendered)
     rec["diagnostics"]["incremental_commit"] = True
     audit["manual_effect_applied"] = records + [rec]
     audit["status"] = overrides.get("status", "reviewed_with_manual_effect")
@@ -307,6 +302,7 @@ def _try_incremental_brush_review(page_dir, row, previous_rows, overrides, confi
     return commit_reviewed_result(page_dir, final)
 
 
+@guarded_page_write("manual_effect_commit")
 def commit_manual_effect(
     page_dir: str | Path,
     row: dict[str, Any],
@@ -337,6 +333,12 @@ def commit_manual_effect(
         reveal_names.append(f"{rid}_reveal_patch.png")
     snapshot = _ManualCommitSnapshot(page_dir, tuple(reveal_names))
     try:
+        if row.get("studio_preview_before_sha256"):
+            current_path=page_dir/"final_reviewed.png"
+            if not current_path.exists(): current_path=page_dir/"final.png"
+            current=cv2.imread(str(current_path),cv2.IMREAD_COLOR)
+            if current is None or hashlib.sha256(current.tobytes()).hexdigest()!=row["studio_preview_before_sha256"]:
+                raise ValueError("当前成品已变化，请重新生成复核预览")
         override_path = page_dir / "review_overrides.json"
         overrides = normalize_overrides(load_json(override_path) if override_path.exists() else {})
         preset = as_dict(preset_candidate)
@@ -432,6 +434,15 @@ def commit_manual_effect(
             raise RuntimeError(f"人工补漏执行记录为失败，提交已自动回滚：{reason}")
 
         preview_exact = bool(rec.get("preview_patch_exact", False))
+        if row.get("studio_preview_after_sha256"):
+            if hashlib.sha256(reviewed.tobytes()).hexdigest()!=row["studio_preview_after_sha256"]:
+                raise RuntimeError("复核结果与预览不一致（可能有后续图层覆盖），已回滚。")
+            preview_exact=True
+            records=as_dict_rows(audit.get("manual_effect_applied"))
+            for record in records:
+                if str(record.get("id"))==rid: record["preview_patch_exact"]=True
+            audit["manual_effect_applied"]=records
+            save_json(audit_path,audit)
         if mode == "reveal_text":
             if not preview_exact:
                 raise RuntimeError("Reveal 预览补丁与最终结果不一致。")

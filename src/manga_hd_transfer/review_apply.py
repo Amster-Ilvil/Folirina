@@ -14,6 +14,7 @@ from .export import export_openraster, export_psd_imagemagick, make_text_layer_r
 from .inpainting import inpaint_image
 from .geometry import rasterize_polygon
 from .io_utils import load_json, read_image, save_json, write_image
+from .storage_clone import publish_independent_file, write_workspace_png
 from .lettering import composite_text, fit_text, polygon_safe_mask, textbox_safe_mask
 from .masking import build_clear_mask
 from .manual_effect import build_manual_effect_masks, apply_reveal_window, estimate_source_background, composite_source_text_delta, strip_border_ring_components, clean_manual_target_text, white_container_safe_mask
@@ -282,8 +283,6 @@ def _apply_manual_reletters(rendered: np.ndarray, target: np.ndarray, page_dir: 
     project_mode = str(meta.get("transfer_mode", "") or "").strip().lower()
     if bool(direct_meta.get("used")):
         active_meta = direct_meta
-    elif project_mode == "hybrid":
-        active_meta = _route_meta(meta, "hybrid")
     else:
         active_meta = _route_meta(meta, "mask_replace")
     manual_queue = _dict_rows(active_meta.get("manual_reletter_required"))
@@ -539,7 +538,7 @@ def _apply_mask_replace_review(page_dir: Path, project: dict, cfg: PipelineConfi
     final_path = page_dir / "final_reviewed.png"
     transfer_reviewed = page_dir / ("direct_patch_layer_reviewed.png" if direct_used else "mask_transfer_layer_reviewed.png")
     reviewed_base_path = page_dir / "review_base.png"
-    write_image(reviewed_base_path, base)
+    write_workspace_png(reviewed_base_path, base)
 
     reviewed_bgra = bgra.copy(); reviewed_bgra[:, :, 3] = alpha
     write_image(transfer_reviewed, reviewed_bgra)
@@ -558,7 +557,7 @@ def _apply_mask_replace_review(page_dir: Path, project: dict, cfg: PipelineConfi
     rendered, target_restore_diag = _apply_target_layer_restore_to_rendered(
         page_dir, rendered, target, refresh_base=True
     )
-    write_image(final_path, rendered)
+    write_workspace_png(final_path, rendered)
 
     # Keep editable exports faithful to the reviewed result: target-only Japanese
     # strokes removed by a manual open-text region also disappear from the base,
@@ -568,7 +567,7 @@ def _apply_mask_replace_review(page_dir: Path, project: dict, cfg: PipelineConfi
         from .white_bubble_composite import fill_verified_white_under_mask
         effect_clean = fill_verified_white_under_mask(target, effect_clean, effect_clear_mask, project.get("target_bubbles", []))
         base[effect_clear_mask > 0] = effect_clean[effect_clear_mask > 0]
-        write_image(reviewed_base_path, base)
+        write_workspace_png(reviewed_base_path, base)
     merged_bgra = _alpha_over_bgra(reviewed_bgra, effect_layer) if np.any(effect_layer[:, :, 3] > 0) else reviewed_bgra
     if force_layer is not None and np.any(force_layer[:, :, 3] > 0):
         merged_bgra = _alpha_over_bgra(merged_bgra, force_layer)
@@ -632,225 +631,7 @@ def _apply_mask_replace_review(page_dir: Path, project: dict, cfg: PipelineConfi
     return final_path
 
 
-def _apply_reletter_review(page_dir: Path, project: dict, overrides: dict, cfg: PipelineConfig) -> Path:
-    """Apply manual edits to stable TARGET-driven reletter regions only.
 
-    The automatic reletter result remains the pixel authority everywhere outside
-    the edited region envelopes.  Each edited region is locally rebuilt from the
-    pristine TARGET page, its Japanese text is cleared again, and only then is the
-    user-supplied Chinese text rendered with per-region typography overrides.
-    Detector/OCR/matching are never rerun here.
-    """
-    target = read_image(page_dir / "target_original.png")
-    # Freeze the pre-review automatic result once. commit_reviewed_result mirrors
-    # reviewed pixels to final.png for compatibility, so using final.png directly
-    # on a second edit/reset would stack edits and make “恢复自动重排” impossible.
-    automatic_path = ensure_manual_baseline(page_dir, preferred_source=page_dir / "final.png")
-    if not automatic_path.exists():
-        raise FileNotFoundError("automatic reletter baseline is missing")
-    automatic = read_image(automatic_path)
-    if automatic.shape != target.shape:
-        raise ValueError("automatic final size mismatch")
-
-    meta = _dict_or_empty(project.get("meta"))
-    rmeta = _dict_or_empty(meta.get("reletter"))
-    editable = _dict_rows(rmeta.get("editable_regions"))
-    by_region = {str(x.get("target_region_id") or x.get("target_unit_id") or ""): x for x in editable}
-    by_unit_region = {str(x.get("target_unit_id") or ""): x for x in editable if x.get("target_unit_id")}
-
-    rows = [x for x in _dict_rows(overrides.get("manual_reletter")) if str(x.get("text", "")).strip()]
-    target_units = [_text_unit(x) for x in project.get("target_units", [])]
-    target_blocks = [_text_block(x) for x in project.get("target_blocks", [])]
-    target_bubbles = _load_target_bubbles(page_dir, project.get("target_bubbles", []))
-    target_by_id = {u.id: u for u in target_units}
-    bubbles_by_id = {b.id: b for b in target_bubbles}
-
-    out = automatic.copy()
-    manual_masks: list[np.ndarray] = []
-    applied: list[dict] = []
-    failed: list[dict] = []
-    changed_mask = np.zeros(target.shape[:2], np.uint8)
-
-    for index, row in enumerate(rows):
-        region_key = str(row.get("target_region_id") or row.get("target_unit_id") or row.get("target_bubble_id") or "")
-        region = by_region.get(region_key) or by_unit_region.get(str(row.get("target_unit_id") or ""))
-        if not region:
-            failed.append({"target_region_id": region_key, "reason": "unknown_reletter_region"})
-            continue
-        unit_id = str(region.get("target_unit_id") or row.get("target_unit_id") or "")
-        dst = target_by_id.get(unit_id)
-        if dst is None:
-            failed.append({"target_region_id": region_key, "reason": "missing_target_unit"})
-            continue
-
-        bubble = bubbles_by_id.get(str(dst.bubble_id or ""))
-        bubble_safe = None
-        if bubble is not None:
-            bubble_safe = bubble.safe_mask if bubble.safe_mask is not None and cv2.countNonZero(bubble.safe_mask) > 0 else bubble.mask
-        region_limit = rasterize_polygon(dst.polygon, target.shape[:2])
-        rb = dst.bbox
-        pad = max(3, int(round(min(max(1.0, rb[2]-rb[0]), max(1.0, rb[3]-rb[1])) * 0.18)))
-        if cv2.countNonZero(region_limit) > 0 and pad > 0:
-            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
-            region_limit = cv2.dilate(region_limit, k, iterations=1)
-        if bubble_safe is not None and cv2.countNonZero(bubble_safe) > 0:
-            base_safe = cv2.bitwise_and((bubble_safe > 0).astype(np.uint8) * 255, region_limit)
-        else:
-            base_safe = region_limit
-        if cv2.countNonZero(base_safe) == 0:
-            base_safe = polygon_safe_mask(dst, target.shape[:2], margin=2)
-        if cv2.countNonZero(base_safe) == 0:
-            failed.append({"target_region_id": region_key, "reason": "empty_region_safe_mask"})
-            continue
-
-        clear_result = build_clear_mask(
-            target.shape[:2], target_blocks, target_units, target_bubbles,
-            [UnitMatch("manual-source", dst.id, 1.0, 0.0, "one_to_one", ["manual_reletter_region"])],
-            cfg.masking, min_match_confidence=0.0, allow_relations={"one_to_one"}, target_image=target,
-        )
-        clear = clear_result.per_unit.get(dst.id)
-        if clear is None or cv2.countNonZero(clear) == 0:
-            clear = rasterize_polygon(dst.polygon, target.shape[:2])
-            clear = cv2.bitwise_and(clear, base_safe)
-
-        orientation = str(row.get("orientation") or region.get("auto_orientation") or "auto")
-        safe = textbox_safe_mask(base_safe, clear, orientation=orientation)
-        if safe is None or cv2.countNonZero(safe) == 0:
-            safe = base_safe
-
-        text_value = str(row.get("text", "")).strip()
-        lcfg = cfg.lettering.model_copy(deep=True) if hasattr(cfg.lettering, "model_copy") else cfg.lettering.copy(deep=True)
-        lcfg.orientation = orientation
-        font_path = str(row.get("font_path") or "").strip()
-        if font_path:
-            lcfg.font_path = font_path
-        font_size = int(row.get("font_size") or 0)
-        if font_size > 0:
-            # A positive manual size is an explicit user choice, not a hint.
-            lcfg.min_font_size = font_size
-            lcfg.max_font_size = font_size
-            lcfg.preferred_font_size = font_size
-        else:
-            # “自动” in the Region editor means re-fit around the automatic
-            # typography, not restart from the global maximum size.
-            auto_size = int(region.get("auto_font_size") or 0)
-            if auto_size > 0:
-                lcfg.preferred_font_size = auto_size
-                lcfg.preferred_font_tolerance_ratio = max(0.12, min(0.30, float(getattr(lcfg, "preferred_font_tolerance_ratio", 0.22))))
-        columns = int(row.get("columns") or 0)
-        if columns > 0:
-            lcfg.preferred_columns = columns
-        elif int(region.get("columns") or 0) > 0:
-            lcfg.preferred_columns = int(region.get("columns") or 0)
-        line_break_mode = str(row.get("line_break_mode") or "").strip().lower()
-        if line_break_mode in {"smart", "balanced", "source"}:
-            lcfg.line_break_mode = line_break_mode
-        layout_mode = str(row.get("layout_mode") or "").strip().lower()
-        if layout_mode in {"strict", "smart_scaling", "balloon_fill"}:
-            lcfg.layout_mode = layout_mode
-        manual_spacing = row.get("line_spacing_ratio")
-        if manual_spacing is not None:
-            try: lcfg.line_spacing_ratio = float(np.clip(float(manual_spacing), 0.0, 0.6))
-            except Exception: pass
-        # Keep manual edits anchored to the original automatic TARGET text island.
-        sb = cv2.boundingRect((safe > 0).astype(np.uint8))
-        sx, sy, sw, sh = sb
-        if sw > 0 and sh > 0:
-            dx0, dy0, dx1, dy1 = dst.bbox
-            lcfg.anchor_x_ratio = float(np.clip((((dx0+dx1)*0.5)-sx)/sw, 0.05, 0.95))
-            lcfg.anchor_y_ratio = float(np.clip((((dy0+dy1)*0.5)-sy)/sh, 0.05, 0.95))
-            lcfg.preferred_bbox_width_ratio = float(np.clip((dx1-dx0)/max(1.0,sw), 0.08, 1.0))
-            lcfg.preferred_bbox_height_ratio = float(np.clip((dy1-dy0)/max(1.0,sh), 0.08, 1.0))
-
-        edit_unit = TextUnit(
-            id=dst.id,
-            polygon=list(dst.polygon),
-            block_ids=list(dst.block_ids),
-            text=text_value,
-            confidence=1.0,
-            kind=dst.kind,
-            reading_order=dst.reading_order,
-            bubble_id=dst.bubble_id,
-            meta={**dict(dst.meta or {}), "review_manual_reletter": True},
-        )
-        lr = fit_text(target.shape[:2], safe, edit_unit, text_value, lcfg)
-        if not lr.success or lr.text_mask is None:
-            # Keep the automatic region intact if a requested manual typography
-            # setting cannot fit. Never replace a good automatic result with blank.
-            failed.append({
-                "target_region_id": str(region.get("target_region_id") or region_key),
-                "target_unit_id": dst.id,
-                "text": text_value,
-                "reason": str(lr.reason or "manual_layout_failed"),
-            })
-            continue
-
-        # Rebuild just this region from TARGET so old automatic Chinese glyphs do
-        # not ghost underneath the edited text. Outside base_safe remains bit-exact.
-        local_clean = inpaint_image(target, clear, cfg.inpainting).image
-        use = base_safe > 0
-        out[use] = target[use]
-        cuse = clear > 0
-        out[cuse] = local_clean[cuse]
-        out = composite_text(out, lr, lcfg)
-        changed_mask[use] = 255
-        manual_masks.append(lr.text_mask)
-        applied.append({
-            "target_region_id": str(region.get("target_region_id") or region_key),
-            "target_unit_id": dst.id,
-            "target_bubble_id": str(dst.bubble_id or ""),
-            "text": text_value,
-            "orientation": lr.orientation,
-            "font_path": lr.font_path,
-            "font_size": int(lr.font_size),
-            "columns": int(columns),
-            "line_break_mode": str(getattr(lcfg, "line_break_mode", "smart")),
-            "layout_mode": str(getattr(lcfg, "layout_mode", "smart_scaling")),
-            "line_spacing_ratio": float(getattr(lcfg, "line_spacing_ratio", 0.16)),
-            "lines": list(lr.lines),
-            "bbox": list(lr.bbox),
-            "coverage_inside_safe": float(lr.coverage_inside_safe),
-        })
-
-    # Preserve the rest of the review toolchain without involving another transfer
-    # mode. These are additive/local review operations only.
-    out, effect_layer, effect_clear_mask, effect_applied = _apply_manual_effect_regions(out, target, page_dir, project, overrides, cfg)
-    out, force_layer, force_clear_mask, force_diag = _apply_manual_force_transfer_mask(page_dir, out, target, project, cfg)
-    protect = list(manual_masks)
-    if effect_layer is not None and effect_layer.ndim == 3 and effect_layer.shape[2] >= 4:
-        protect.append(effect_layer[:, :, 3])
-    if force_layer is not None and force_layer.ndim == 3 and force_layer.shape[2] >= 4:
-        protect.append(force_layer[:, :, 3])
-    out, target_erase_diag = _apply_target_layer_erase_to_rendered(page_dir, out, target, cfg, refresh_base=True, extra_protect_masks=protect)
-    out, target_restore_diag = _apply_target_layer_restore_to_rendered(page_dir, out, target, refresh_base=True)
-
-    final_path = page_dir / "final_reviewed.png"
-    write_image(final_path, out)
-    if manual_masks:
-        text_rgba = make_text_layer_rgba(target.shape[:2], manual_masks, color=cfg.lettering.fill)
-        write_rgba(page_dir / "text_layer_reviewed.png", text_rgba)
-
-    save_json(page_dir / "review_applied.json", {
-        "mode": "reletter_region_review",
-        "status": overrides.get("status", "reviewed_with_manual_reletter"),
-        "manual_reletter_applied": applied,
-        "manual_reletter_failed": failed,
-        "edited_region_count": len(applied),
-        "edited_region_ids": [x["target_region_id"] for x in applied],
-        "changed_region_pixels": int(cv2.countNonZero(changed_mask)),
-        "automatic_final_preserved_outside_review": True,
-        "manual_effect_applied": effect_applied,
-        "manual_effect_clear_pixels": int(cv2.countNonZero(effect_clear_mask)),
-        "manual_force_transfer": force_diag,
-        "manual_force_clear_pixels": int(cv2.countNonZero(force_clear_mask)),
-        "target_layer_erase": target_erase_diag,
-        "target_layer_restore": target_restore_diag,
-        "final": str(final_path),
-    })
-    return final_path
-
-
-@guarded_page_write("force_rerun")
 def rerun_page_with_force(page_dir: str | Path, mode: str, config: PipelineConfig | None = None) -> Path:
     """Re-run one page through an explicitly selected Direct/Mask route."""
     page_dir = Path(page_dir)
@@ -860,20 +641,9 @@ def rerun_page_with_force(page_dir: str | Path, mode: str, config: PipelineConfi
     pair = PagePair(**project["pair"])
     cfg = (config or PipelineConfig()).model_copy(deep=True)
     cfg.transfer.mode = mode
-    # Remove stale route-specific products before regenerating. This prevents a
-    # failed Direct force from leaving an old Mask layer that Review could mistake
-    # for the new result.
-    for name in (
-        "direct_patch_layer.png", "direct_patch_regions.png", "direct_patch.json",
-        "mask_transfer_layer.png", "mask_transfer_mask.png", "mask_transfer.json",
-        "hybrid_transfer_layer.png", "hybrid_transfer_mask.png", "hybrid_transfer.json", "hybrid_text_layer.png",
-        "reletter_text_layer.png", "reletter.json",
-        "direct_patch_layer_reviewed.png", "mask_transfer_layer_reviewed.png", "hybrid_transfer_layer_reviewed.png", "hybrid_text_layer_reviewed.png", "reletter_text_layer_reviewed.png",
-        "final_reviewed.png",
-    ):
-        path = page_dir / name
-        if path.exists():
-            path.unlink()
+    # The pipeline takes its rollback snapshot before clearing old products
+    # and archiving review state. Eager deletion here loses the old approved
+    # result if rerunning later fails, e.g. when the SOURCE is no longer mounted.
     final_path = None
     book_final = str(as_dict(project.get("artifacts")).get("book_final", "") or "").strip()
     if book_final:
@@ -932,16 +702,7 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
     # already visible.  OCR owns its own exact pre-OCR base.
     if (manual_effect_rows or manual_force_present) and not ocr_active_for_page:
         _ensure_manual_effect_stable_base(page_dir)
-    # Reletter has its own stable Region editor. It must never be hijacked by a
-    # leftover standalone manual-force mask before the reletter dispatcher runs.
-    if project_mode == "reletter":
-        unit_actions_probe = {str(k): str(v) for k, v in dict(overrides.get("unit_actions", {}) or {}).items()}
-        reletter_unit_override = bool(dict(overrides.get("text_overrides", {}) or {})) or bool(dict(overrides.get("match_overrides", {}) or {})) or bool(list(overrides.get("accepted_source_units", []) or [])) or any(
-            action in {"force_match", "skip_unit"} for action in unit_actions_probe.values()
-        )
-        if not reletter_unit_override:
-            return _commit_reviewed_result(page_dir, _apply_reletter_review(page_dir, project, overrides, cfg))
-    if manual_force_present and project_mode in {"auto", "direct_patch", "mask_replace", "hybrid"} and not ((page_dir / "direct_patch_layer.png").exists() or (page_dir / "mask_transfer_layer.png").exists() or (page_dir / "hybrid_transfer_layer.png").exists()):
+    if manual_force_present and project_mode in {"auto", "direct_patch", "mask_replace"} and not ((page_dir / "direct_patch_layer.png").exists() or (page_dir / "mask_transfer_layer.png").exists()  ):
         return apply_manual_force_transfer_review(page_dir, cfg)
     # Manual omission repair is an additive overlay.  When it is the only
     # visual review operation, never rebuild the whole page from a single
@@ -949,7 +710,7 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
     if manual_effect_rows and not ocr_active_for_page and (
         _manual_effect_can_overlay_final(page_dir, overrides)
         or bool(meta.get("passthrough"))
-        or not ((page_dir / "direct_patch_layer.png").exists() or (page_dir / "mask_transfer_layer.png").exists() or (page_dir / "hybrid_transfer_layer.png").exists())
+        or not ((page_dir / "direct_patch_layer.png").exists() or (page_dir / "mask_transfer_layer.png").exists()  )
     ):
         return _commit_reviewed_result(page_dir, _apply_manual_effect_only_review(page_dir, project, overrides, cfg))
     # Raster-review is the fast/default route for Auto/Mask/Direct pages, but an
@@ -957,10 +718,27 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
     # regenerated lettering. normalize_overrides() always inserts empty keys, so
     # route on *non-empty values* rather than key presence.
     unit_actions_probe = {str(k): str(v) for k, v in dict(overrides.get("unit_actions", {}) or {}).items()}
-    unit_level_override = bool(dict(overrides.get("text_overrides", {}) or {})) or bool(dict(overrides.get("match_overrides", {}) or {})) or bool(list(overrides.get("accepted_source_units", []) or [])) or any(
+    unit_level_override = bool(dict(overrides.get("text_overrides", {}) or {})) or bool(dict(overrides.get("match_overrides", {}) or {})) or bool(list(overrides.get("accepted_source_units", []) or [])) or ("accepted_source_units" in overrides and overrides.get("web_acceptance_edited") is True) or any(
         action in {"force_match", "skip_unit"} for action in unit_actions_probe.values()
     )
-    if project_mode in {"hybrid", "aligned_overlay_reveal", "transparent_bubble_reveal"} and ocr_active_for_page and not unit_level_override:
+    if (
+        (project_mode == "aligned_overlay_reveal" or (
+            project_mode in {"direct_patch", "mask_replace", "auto", "transparent_bubble_reveal"}
+            and (page_dir / "review_applied.json").is_file()
+            and _dict_or_empty(load_json(page_dir / "review_applied.json")).get("mode") == "manual_effect_only"
+        ))
+        and not manual_effect_rows_all and not manual_force_present
+        and not ocr_active_for_page and not unit_level_override
+        and (page_dir / "final_auto.png").is_file()
+        and not overrides.get("accept_candidate_targets")
+        and not (page_dir / "manual_japanese_clear_mask.png").exists()
+        and not (page_dir / "manual_force_auto_target_override.png").exists()
+        and _manual_effect_can_overlay_final(page_dir, overrides, allow_empty=True)
+    ):
+        # Undoing the final additive manual region must restore the frozen
+        # raster baseline, not reconstruct it from incomplete automatic layers.
+        return _commit_reviewed_result(page_dir, _apply_manual_effect_only_review(page_dir, project, overrides, cfg))
+    if project_mode in {"aligned_overlay_reveal", "transparent_bubble_reveal"} and ocr_active_for_page and not unit_level_override:
         # These modes do not use the generic unit-reletter compositor as their
         # automatic pixel authority.  With OCR active, preserve the exact pre-OCR
         # mode result and apply only additive review tools before replaying OCR.
@@ -1063,7 +841,7 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
     final_path = page_dir / "final_reviewed.png"
     inpainted_path = page_dir / "inpainted_reviewed.png"
     text_path = page_dir / "text_layer_reviewed.png"
-    write_image(final_path, rendered)
+    write_workspace_png(final_path, rendered)
     write_image(inpainted_path, inpainted)
     text_rgba = make_text_layer_rgba(target.shape[:2], masks, color=cfg.lettering.fill)
     write_rgba(text_path, text_rgba)
@@ -1100,14 +878,6 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
 
 def _ocr_replay_modules(mode: str):
     key = str(mode or "").strip().lower()
-    if key == "hybrid":
-        from .modes.hybrid import ocr_edit_blocks as blocks
-        from .modes.hybrid import ocr_edit_render as renderer
-        return blocks, renderer
-    if key == "reletter":
-        from .modes.reletter import ocr_edit_blocks as blocks
-        from .modes.reletter import ocr_edit_render as renderer
-        return blocks, renderer
     from . import ocr_edit_blocks as shared_blocks
     if shared_blocks.is_ocr_edit_mode(key):
         from . import ocr_edit_render as shared_renderer
@@ -1244,9 +1014,6 @@ def clear_ocr_review_blocks(page_dir: str | Path, config: PipelineConfig | None 
     return final
 
 
-@guarded_page_write("review_apply")
-
-
 def _has_active_manual_ocr(page_dir: Path, mode: str) -> bool:
     try:
         blocks_mod, renderer_mod = _ocr_replay_modules(mode)
@@ -1290,8 +1057,8 @@ def _apply_ocr_base_preserving_review(page_dir: Path, project: dict, overrides: 
         page_dir, rendered, target, refresh_base=True
     )
     final_path = page_dir / "final_reviewed.png"
-    write_image(final_path, rendered)
-    write_image(page_dir / "review_base.png", read_image(base_path))
+    write_workspace_png(final_path, rendered)
+    publish_independent_file(base_path, page_dir / "review_base.png")
     save_json(page_dir / "review_applied.json", {
         "mode": "ocr_base_preserving_review",
         "status": overrides.get("status", "reviewed"),
@@ -1307,44 +1074,8 @@ def _apply_ocr_base_preserving_review(page_dir: Path, project: dict, overrides: 
     })
     return final_path
 
-def _hybrid_pre_ocr_base_from_mode_artifacts(page_dir: Path) -> tuple[np.ndarray | None, dict[str, object]]:
-    """Recover the automatic Hybrid composite without consuming a reviewed mirror.
 
-    v2.3.82 could inject a generic review result into ``ocr_edit/mask_ocr/base.png``.
-    On Hybrid pages that generic review result may contain only TARGET pixels, so an
-    existing broken base must not be reused.  Hybrid's own transfer/text capsules are
-    sufficient to reconstruct the pre-OCR automatic raster without calling another
-    mode renderer.
-    """
-    target_path = page_dir / "target_original.png"
-    transfer_path = page_dir / "hybrid_transfer_layer.png"
-    if not target_path.exists() or not transfer_path.exists():
-        return None, {"recovered": False, "reason": "hybrid_artifacts_missing"}
-    target = read_image(target_path)
-    bgra = cv2.imread(str(transfer_path), cv2.IMREAD_UNCHANGED)
-    if bgra is None or bgra.ndim != 3 or bgra.shape[2] != 4 or bgra.shape[:2] != target.shape[:2]:
-        return None, {"recovered": False, "reason": "hybrid_transfer_layer_invalid"}
-    out = target.copy()
-    a = (bgra[:, :, 3].astype(np.float32) / 255.0)[..., None]
-    out = np.clip(bgra[:, :, :3].astype(np.float32) * a + out.astype(np.float32) * (1.0 - a), 0, 255).astype(np.uint8)
-    text_path = page_dir / "hybrid_text_layer.png"
-    text_used = False
-    if text_path.exists():
-        text = cv2.imread(str(text_path), cv2.IMREAD_UNCHANGED)
-        if text is not None and text.ndim == 3 and text.shape[2] == 4 and text.shape[:2] == target.shape[:2]:
-            ta = (text[:, :, 3].astype(np.float32) / 255.0)[..., None]
-            out = np.clip(text[:, :, :3].astype(np.float32) * ta + out.astype(np.float32) * (1.0 - ta), 0, 255).astype(np.uint8)
-            text_used = bool(np.any(text[:, :, 3] > 0))
-    return out, {
-        "recovered": True,
-        "reason": "hybrid_mode_artifacts_recovery",
-        "transfer_layer": str(transfer_path),
-        "text_layer": str(text_path) if text_path.exists() else "",
-        "text_layer_used": text_used,
-    }
-
-
-def _reveal_pre_ocr_base_from_mode_artifacts(page_dir: Path) -> tuple[np.ndarray | None, dict[str, object]]:
+def _reveal_pre_ocr_base_from_mode_artifacts(page_dir: Path, mode: str) -> tuple[np.ndarray | None, dict[str, object]]:
     """Recover the flattened automatic Reveal result from its durable layers.
 
     Both Reveal modes persist the Japanese upper RGBA layer and the aligned
@@ -1359,8 +1090,14 @@ def _reveal_pre_ocr_base_from_mode_artifacts(page_dir: Path) -> tuple[np.ndarray
     bottom = read_image(cn_path)
     if top is None or top.ndim != 3 or top.shape[2] != 4 or top.shape[:2] != bottom.shape[:2]:
         return None, {"recovered": False, "reason": "reveal_layer_invalid"}
-    alpha = (top[:, :, 3].astype(np.float32) / 255.0)[..., None]
-    out = np.clip(top[:, :, :3].astype(np.float32) * alpha + bottom.astype(np.float32) * (1.0 - alpha), 0, 255).astype(np.uint8)
+    if mode == "transparent_bubble_reveal":
+        # Use the renderer's exact rounding; truncation darkens soft glyph edges.
+        # alpha_over mixes channels independently, so passing BGRA preserves BGR.
+        from .transparent_bubble_reveal import alpha_over
+        out = alpha_over(top, cv2.cvtColor(bottom, cv2.COLOR_BGR2BGRA))[:, :, :3].copy()
+    else:
+        alpha = (top[:, :, 3].astype(np.float32) / 255.0)[..., None]
+        out = np.clip(top[:, :, :3].astype(np.float32) * alpha + bottom.astype(np.float32) * (1.0 - alpha), 0, 255).astype(np.uint8)
     return out, {
         "recovered": True,
         "reason": "reveal_mode_artifacts_recovery",
@@ -1401,13 +1138,9 @@ def _ensure_manual_ocr_local_base(page_dir: Path, mode: str, blocks_mod) -> tupl
     # contain their mode-owned automatic result.  Recover only from each mode's
     # own durable artifacts; never call another renderer during migration.
     legacy_injected = base_path.exists() and str(state.get("reason") or "") == "review_replay_base_injection"
-    if legacy_injected and mode in {"hybrid", "aligned_overlay_reveal", "transparent_bubble_reveal"}:
-        if mode == "hybrid":
-            recovered, diag = _hybrid_pre_ocr_base_from_mode_artifacts(page_dir)
-            migration_reason = "v2382_hybrid_base_migration"
-        else:
-            recovered, diag = _reveal_pre_ocr_base_from_mode_artifacts(page_dir)
-            migration_reason = "v2382_reveal_base_migration"
+    if legacy_injected and mode in {"aligned_overlay_reveal", "transparent_bubble_reveal"}:
+        recovered, diag = _reveal_pre_ocr_base_from_mode_artifacts(page_dir, mode)
+        migration_reason = "v2382_reveal_base_migration"
         if recovered is not None:
             write_image(base_path, recovered)
             state = {
@@ -1538,8 +1271,8 @@ def apply_manual_ocr_review(page_dir: str | Path, config: PipelineConfig | None 
     if outside_changed:
         raise RuntimeError(f"Manual OCR locality violation: {outside_changed} pixels outside OCR region")
     final_reviewed = page_dir / "final_reviewed.png"
-    write_image(final_reviewed, fenced)
-    write_image(scope_dir / "final.png", fenced)
+    write_workspace_png(final_reviewed, fenced)
+    publish_independent_file(final_reviewed, scope_dir / "final.png")
     render_state.update({
         "locality_contract": "ocr_region_only_v1",
         "allowed_pixels": int(cv2.countNonZero(allowed)),
@@ -1559,11 +1292,10 @@ def apply_manual_ocr_review(page_dir: str | Path, config: PipelineConfig | None 
         "ocr_apply_policy": "strict_local_pre_ocr_base", "outside_changed_pixels": 0,
         "target_erase_replayed": False, "target_restore_replayed": False,
     }
-    write_image(final_reviewed, fenced)
-    write_image(scope_dir / "final.png", fenced)
     save_json(page_dir / "review_replay.json", replay_diag)
     return commit_reviewed_result(page_dir, final_reviewed)
 
+@guarded_page_write("review_apply_and_replay")
 def apply_review_page(page_dir: str | Path, config: PipelineConfig | None = None) -> Path:
     """Apply page review and deterministically replay durable downstream layers.
 
@@ -1641,8 +1373,8 @@ def apply_review_page(page_dir: str | Path, config: PipelineConfig | None = None
         if outside_changed:
             raise RuntimeError(f"Manual OCR replay locality violation: {outside_changed} pixels outside OCR region")
         current = page_dir / "final_reviewed.png"
-        write_image(current, fenced)
-        write_image(scope_dir / "final.png", fenced)
+        write_workspace_png(current, fenced)
+        publish_independent_file(current, scope_dir / "final.png")
         render_state.update({
             "locality_contract": "ocr_region_only_v1",
             "allowed_pixels": int(cv2.countNonZero(allowed)),

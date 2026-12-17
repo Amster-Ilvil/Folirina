@@ -338,6 +338,46 @@ def _copytree_replace(source: Path, destination: Path) -> Path:
     return destination
 
 
+def koharu_variant_for_model_dir(path: str | Path | None) -> str | None:
+    """Read the declared Koharu network resolution without guessing by name."""
+    if not path:
+        return None
+    model_dir = Path(path).expanduser()
+    try:
+        resolution = int(json.loads((model_dir / "inference_config.json").read_text(encoding="utf-8")).get("resolution", 1152))
+    except (OSError, ValueError, TypeError):
+        return None
+    if resolution == 1152:
+        return "1152"
+    if resolution == 1920:
+        return "highres"
+    return None
+
+
+def koharu_model_dir_for_variant(variant: str, configured: str | Path | None = None) -> Path:
+    """Return a variant-specific directory, preserving existing separate installs."""
+    key = str(variant or "").strip().lower()
+    if key not in {"1152", "highres"}:
+        raise ValueError(f"Unknown Koharu variant: {variant}")
+    root = model_home() / "koharu_layout"
+    candidates = (
+        [root / "koharu-layout-rfdetr-seg-2xl-1152"]
+        if key == "1152"
+        else [root / "koharu-layout-highres", root / "koharu-layout-rfdetr-seg-2xl-1920"]
+    )
+    if configured and koharu_variant_for_model_dir(configured) == key:
+        candidate = Path(configured).expanduser().resolve()
+        if all((candidate / name).is_file() for name in ("inference_config.json", "load_model.py", "model.safetensors")):
+            return candidate
+    for candidate in candidates:
+        if (
+            koharu_variant_for_model_dir(candidate) == key
+            and all((candidate / name).is_file() for name in ("inference_config.json", "load_model.py", "model.safetensors"))
+        ):
+            return candidate.resolve()
+    return candidates[0]
+
+
 def import_builtin_model(key: str, source: str | Path, config: PipelineConfig | None = None) -> ModelDownloadResult:
     """Import a model obtained on another machine into the app's local cache."""
     key = str(key)
@@ -377,11 +417,28 @@ def import_builtin_model(key: str, source: str | Path, config: PipelineConfig | 
         if not src.is_dir() or not all((src / n).is_file() for n in directory_models[key]):
             required = "、".join(directory_models[key])
             raise ValueError(f"{MODEL_LABELS[key]} 离线目录缺少必要文件：{required}")
+        if key == "koharu_layout":
+            variant = koharu_variant_for_model_dir(src)
+            if variant is None:
+                raise ValueError("Koharu 模型仅支持 inference_config.json 声明分辨率为 1152 或 1920 的目录。")
+            dst = koharu_model_dir_for_variant(variant)
+            if src.resolve() != dst.resolve():
+                dst = _copytree_replace(src, dst)
+            resolution = 1920 if variant == "highres" else 1152
+            updates = {
+                "bubbles.koharu_layout_model_path": str(dst),
+                "bubbles.koharu_layout_shape": resolution,
+                "bubbles.koharu_layout_postprocess_max_side": resolution,
+                "ocr.koharu_layout_model_path": str(dst),
+                "ocr.koharu_layout_shape": resolution,
+            }
+            return ModelDownloadResult(
+                key, MODEL_LABELS[key], str(dst),
+                f"Koharu {variant} 已导入到独立目录；另一版本权重保持不变。", updates,
+            )
         dst = _copytree_replace(src, paths[key])
         updates: dict[str, Any] = {}
-        if key == "koharu_layout":
-            updates["bubbles.koharu_layout_model_path"] = str(dst)
-        elif key in {"manga_ocr", "baberu_ocr", "ocr48px"}:
+        if key in {"manga_ocr", "baberu_ocr", "ocr48px"}:
             updates[f"ocr.{key}_model_path"] = str(dst)
         elif key == "aot_inpainting":
             updates["inpainting.aot_model_path"] = str(dst)
@@ -693,6 +750,13 @@ def download_builtin_model(key: str, config: PipelineConfig, progress: ProgressF
         )
 
     if key == "hayai_ocr":
+        from .novel_ocr_runtime import HAYAI_ROOT, shared_hayai_ready, use_shared_hayai
+        if use_shared_hayai(getattr(config.ocr, "hayai_ocr_backend", "auto")):
+            if not shared_hayai_ready():
+                raise RuntimeError("Novel Formatter 的 Hayai ONNX 运行环境缺失。")
+            return ModelDownloadResult(key, label, str(HAYAI_ROOT),
+                                       "复用 Novel Formatter 的 Hayai v2.7 ONNX INT8。",
+                                       {"ocr.hayai_ocr_backend": "onnx_int8"})
         from .hayai_support import hayai_marker_path, hayai_marker_payload, normalize_hayai_patch_budget
         from .vision_runtime import ensure_runtime as ensure_vision_runtime, run_hayai_ocr
         root = paths[key]; root.mkdir(parents=True, exist_ok=True)
@@ -720,6 +784,10 @@ def download_builtin_model(key: str, config: PipelineConfig, progress: ProgressF
         )
 
     if key == "ndlocr_lite":
+        from .novel_ocr_runtime import NDL_SOURCE, shared_ndl_ready
+        if shared_ndl_ready():
+            return ModelDownloadResult(key, label, str(NDL_SOURCE),
+                                       "复用 Novel Formatter 的 NDLkotenOCR-Lite 2.0.0 整页 OCR。", {})
         from .ndlocr_lite_runtime import ensure_runtime
         status = ensure_runtime(progress=lambda msg: progress(0, None, msg) if progress else None)
         root = paths[key]; root.mkdir(parents=True, exist_ok=True)
@@ -762,7 +830,13 @@ def download_builtin_model(key: str, config: PipelineConfig, progress: ProgressF
             )
         updates: dict[str, Any] = {}
         if key == "koharu_layout":
-            updates["bubbles.koharu_layout_model_path"] = str(root)
+            updates.update({
+                "bubbles.koharu_layout_model_path": str(root),
+                "bubbles.koharu_layout_shape": 1152,
+                "bubbles.koharu_layout_postprocess_max_side": 1152,
+                "ocr.koharu_layout_model_path": str(root),
+                "ocr.koharu_layout_shape": 1152,
+            })
         elif key in {"manga_ocr", "baberu_ocr", "ocr48px"}:
             updates[f"ocr.{key}_model_path"] = str(root)
         elif key == "aot_inpainting":
@@ -899,6 +973,10 @@ def discovered_model_path(key: str, configured: str | Path | None = None) -> Pat
                 return p
         elif p.is_file():
             return p
+    if key == "koharu_layout" and not configured:
+        active = koharu_model_dir_for_variant("highres")
+        if all((active / name).is_file() for name in directory_requirements[key]):
+            return active
     local = model_local_paths().get(str(key))
     if local is None:
         return None

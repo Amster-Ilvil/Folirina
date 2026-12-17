@@ -19,6 +19,7 @@ from ...pipeline_bubble_service import primary_bubbles_cached
 from ...layout_evidence import collect_koharu_layout_evidence_cached, koharu_semantic_text_ink_mask
 from .source_text_render import source_text_render
 from ...run_status import classify_page_run_status
+from ...storage_clone import publish_independent_file, write_workspace_png
 from .container_detector import detect_text_barrier_containers
 
 
@@ -77,12 +78,7 @@ def _imread(path: Path, flags=cv2.IMREAD_COLOR) -> np.ndarray:
 
 
 def _imwrite(path: Path, image: np.ndarray) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ext = path.suffix.lower() or ".png"
-    ok, encoded = cv2.imencode(ext, image)
-    if not ok:
-        raise RuntimeError(f"Unable to encode image for: {path}")
-    encoded.tofile(str(path))
+    write_workspace_png(path, image, level=9 if image.ndim == 2 else 4)
 
 
 def _polygon_to_mask(shape: Tuple[int, int], polygon: Sequence[Sequence[float]]) -> np.ndarray:
@@ -169,6 +165,304 @@ def _collect_target_container_candidates(
     return out
 
 
+def _cut_annotation_boxes(
+    source_gray: np.ndarray,
+    target_gray: np.ndarray,
+    target_letters: np.ndarray,
+    box: tuple[int, int, int, int],
+) -> list[tuple[int, int, int, int]]:
+    """Find compact Japanese annotations or rims cut by the raster hole."""
+    h, w = target_gray.shape
+    x0, y0, x1, y1 = box
+    margin = 12
+    xa, ya = max(0, x0 - margin), max(0, y0 - margin)
+    xb, yb = min(w, x1 + margin), min(h, y1 + margin)
+    source = source_gray[ya:yb, xa:xb]
+    target = target_gray[ya:yb, xa:xb]
+    seed = target_letters[ya:yb, xa:xb]
+    if not np.any(seed):
+        return []
+    inside = np.zeros(target.shape, bool)
+    inside[y0-ya:y1-ya, x0-xa:x1-xa] = True
+    near = cv2.dilate(seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))) > 0
+    count, labels, regions, _ = cv2.connectedComponentsWithStats((target < 150).astype(np.uint8), 8)
+    boxes = []
+    for i in range(1, count):
+        x, y, width, height, area = map(int, regions[i])
+        if area < 4 or max(width, height) > 16 or min(x, y, xb-xa-x-width, yb-ya-y-height) < 4:
+            continue
+        if x >= x0-xa and y >= y0-ya and x+width <= x1-xa and y+height <= y1-ya:
+            continue
+        component = labels[y:y+height, x:x+width] == i
+        inner = inside[y:y+height, x:x+width][component]
+        if not np.any(inner) or np.all(inner) or not np.any(near[y:y+height, x:x+width][component]):
+            continue
+        source_ink = source[y:y+height, x:x+width][component].astype(np.int16)
+        target_ink = target[y:y+height, x:x+width][component].astype(np.int16)
+        if np.median(source_ink) < 175 or np.median(source_ink-target_ink) < 55:
+            continue
+        local = (labels[y-4:y+height+4, x-4:x+width+4] == i).astype(np.uint8)
+        surround = (cv2.dilate(local, np.ones((9, 9), np.uint8)) > 0) & (local == 0)
+        rim = target[y-4:y+height+4, x-4:x+width+4][surround]
+        if np.mean(rim >= 215) < 0.75:
+            continue
+        boxes.append((xa+x-3, ya+y-3, xa+x+width+3, ya+y+height+3))
+
+    # Sometimes only the outer white rim crosses the hole. Require the
+    # bright component to enclose dark print and be absent from SOURCE.
+    bright = (target >= 235) & (target.astype(np.int16) - source > 70)
+    count, labels, regions, _ = cv2.connectedComponentsWithStats(bright.astype(np.uint8), 8)
+    for i in range(1, count):
+        x, y, width, height, area = map(int, regions[i])
+        if area < 20 or max(width, height) > 36 or min(x, y, xb - xa - x - width, yb - ya - y - height) < 4:
+            continue
+        component_roi = np.s_[y:y + height, x:x + width]
+        component = labels[component_roi] == i
+        covered = inside[component_roi][component]
+        if not np.any(covered) or np.all(covered) or not np.any(near[component_roi][component]):
+            continue
+        enclosed = cv2.copyMakeBorder((~component).astype(np.uint8), 1, 1, 1, 1,
+                                      cv2.BORDER_CONSTANT, value=1)
+        cv2.floodFill(enclosed, None, (0, 0), 0)
+        dark_print = (enclosed[1:-1, 1:-1] > 0) & (target[component_roi] < 150)
+        if np.count_nonzero(dark_print) < 4:
+            continue
+        boxes.append((xa + x - 3, ya + y - 3, xa + x + width + 3, ya + y + height + 3))
+    return boxes
+
+
+def _open_text_candidates(source_evidence, target_evidence, aligned, target, registration, existing, cfg, bubble_cfg):
+    """Open registered raster holes for semantic captions outside containers.
+
+    Both fonts (including outlines) and the background come from SOURCE. This
+    route requires accurate registration, novel ink in both languages and a
+    matching background around the hole; it never invokes background repair.
+    """
+    if not cfg.text_corridor_enabled or source_evidence is None or not source_evidence.available:
+        return []
+    if registration.confidence < 0.90 or registration.reprojection_error > 1.25 or registration.inlier_ratio < 0.90:
+        return []
+    h, w = target.shape[:2]
+    threshold = max(0.30, float(getattr(bubble_cfg, "koharu_layout_text_threshold", 0.25)))
+    target_rows = target_evidence.by_label("text") if target_evidence is not None and target_evidence.available else []
+    sg = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+    tg = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    # Compare background structure at a common optical scale. A low-resolution
+    # SOURCE enlarged to TARGET has different screentone/antialias pixels even
+    # when its geometry is correct. Raw differences remain in the ink gate.
+    scale = float(np.sqrt(abs(np.linalg.det(np.asarray(registration.matrix)[:2, :2]))))
+    sigma = min(1.5, max(0.8, scale * 0.5))
+    diff = cv2.absdiff(
+        cv2.GaussianBlur(aligned, (0, 0), sigma),
+        cv2.GaussianBlur(target, (0, 0), sigma),
+    ).max(axis=2)
+    saturation = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)[..., 1]
+    background_sigma = max(1.5, min(3.0, scale))
+    source_background = cv2.GaussianBlur(sg, (0, 0), background_sigma)
+    target_background = cv2.GaussianBlur(tg, (0, 0), background_sigma)
+    opened_pixels = 0
+    result = []
+    for row in source_evidence.by_label("text"):
+        if row.confidence < threshold:
+            continue
+        x0, y0, x1, y1 = (row.meta or {}).get("raw_box", row.box)
+        corners = np.array([[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]], np.float32)
+        points = cv2.perspectiveTransform(corners, np.asarray(registration.matrix, np.float64))[0]
+        x0, y0 = points.min(axis=0); x1, y1 = points.max(axis=0)
+        paired = False
+        paired_confidence = 0.0
+        target_masks = []
+        for other in target_rows:
+            if other.confidence < threshold:
+                continue
+            a, b, c, d = (other.meta or {}).get("raw_box", other.box)
+            overlap = max(0, min(x1, c) - max(x0, a)) * max(0, min(y1, d) - max(y0, b))
+            if overlap / max(1, min((x1-x0)*(y1-y0), (c-a)*(d-b))) >= 0.5:
+                x0, y0, x1, y1 = min(x0,a), min(y0,b), max(x1,c), max(y1,d)
+                paired = True
+                paired_confidence = max(paired_confidence, float(other.confidence))
+                if other.mask is not None and other.mask.shape == (h, w):
+                    target_masks.append(other.mask)
+        # A less precise registration needs independent, high-confidence text
+        # detections in both images. SOURCE-only recovery retains the strict
+        # registration gate used for missed closing captions.
+        if registration.confidence < 0.95 or registration.reprojection_error > 0.5:
+            if (not paired or row.confidence < 0.70 or paired_confidence < 0.55
+                    or row.confidence * paired_confidence < 0.45):
+                continue
+        text_bounds = (x0, y0, x1, y1)
+        x0, y0 = max(0, int(np.floor(x0))-16), max(0, int(np.floor(y0))-16)
+        x1, y1 = min(w, int(np.ceil(x1))+16), min(h, int(np.ceil(y1))+16)
+        if x1-x0 < 24 or y1-y0 < 24:
+            continue
+        mask = np.zeros((h,w), np.uint8); mask[y0:y1,x0:x1] = 255
+        if cv2.countNonZero(mask)/(h*w) > float(cfg.max_single_region_area_ratio):
+            continue
+        if (opened_pixels + cv2.countNonZero(mask))/(h*w) > float(cfg.max_erase_area_ratio_per_page):
+            continue
+        if cfg.forbid_full_raster_on_color_target and float(saturation[y0:y1,x0:x1].mean()) > 12:
+            continue
+        # Existing containers keep their original rendering policy.
+        if any(_mask_overlap_fraction(mask, _bubble_mask_from_instance(old, (h,w))) > 0.5 for old in existing if not str((old.meta or {}).get("aligned_hole_candidate_source", "")).startswith("supplemental_")):
+            continue
+        ring = mask.copy(); ring[y0+8:y1-8,x0+8:x1-8] = 0
+        boundary = diff[ring > 0]
+        if boundary.size < 64:
+            continue
+        # Scan contrast is not geometric misalignment. Fit its background tone
+        # on the surrounding ring, never on the translated glyphs themselves.
+        bg_s = source_background[ring > 0].astype(np.float64)
+        bg_t = target_background[ring > 0].astype(np.float64)
+        tone_scale, tone_offset = 1.0, 0.0
+        correlation = 0.0
+        if np.std(bg_s) > 3 and np.std(bg_t) > 3:
+            tone_scale, tone_offset = np.linalg.lstsq(
+                np.column_stack((bg_s, np.ones(bg_s.size))), bg_t, rcond=None,
+            )[0]
+            correlation = float(np.corrcoef(bg_s, bg_t)[0, 1])
+        normalized_error = float(np.mean(np.abs(bg_s*tone_scale + tone_offset-bg_t)))
+        tone_verified = bool(paired and 0.5 <= tone_scale <= 1.5 and abs(tone_offset) <= 80
+                             and correlation >= 0.95 and normalized_error <= 12)
+        raw_boundary_ok = float(boundary.mean()) <= 16 and float(np.mean(boundary > 40)) <= 0.08
+        if not raw_boundary_ok and not tone_verified:
+            continue
+        s = ((sg[y0:y1,x0:x1] < 160)*255).astype(np.uint8)
+        t = ((tg[y0:y1,x0:x1] < 160)*255).astype(np.uint8)
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(5,5))
+        sn = int(np.count_nonzero((s>0)&(cv2.dilate(t,kernel)==0)))
+        target_novel_ink = (t > 0) & (cv2.dilate(s, kernel) == 0)
+        tn = int(np.count_nonzero(target_novel_ink))
+        if sn < max(25, cv2.countNonZero(s)*0.03) or tn < max(25, cv2.countNonZero(t)*0.03):
+            continue
+        if not paired:
+            # Artwork can also yield novel dark pixels in both scans. When
+            # detection missed the Japanese text, look for actual outlined
+            # glyphs near the registered caption before opening a raster hole.
+            from ...outlined_text_mask import outlined_target_text_mask
+
+            target_crop = target[y0:y1, x0:x1]
+            scope = np.zeros(target_crop.shape[:2], np.uint8)
+            ax, ay, bx, by = text_bounds
+            scope[max(0, int(np.floor(ay)) - y0 - 3):int(np.ceil(by)) - y0 + 3,
+                  max(0, int(np.floor(ax)) - x0 - 3):int(np.ceil(bx)) - x0 + 3] = 255
+            outlined = outlined_target_text_mask(target_crop, scope=scope)
+            if np.count_nonzero((outlined > 0) & target_novel_ink) < 25:
+                continue
+        if any(_mask_iou(mask, old.mask) > 0.6 for old in result):
+            continue
+        # Keep the larger corridor above only for background validation.
+        # The actual hole is a tight rectangle containing both languages and
+        # their white outlines, never a glyph-shaped transparency mask.
+        proof_x0, proof_y0, proof_x1, proof_y1 = x0, y0, x1, y1
+        pad = max(3, int(np.ceil(3 * scale)))
+        tx0, ty0, tx1, ty1 = text_bounds
+        x0, y0 = max(0, int(np.floor(tx0))-pad), max(0, int(np.floor(ty0))-pad)
+        x1, y1 = min(w, int(np.ceil(tx1))+pad), min(h, int(np.ceil(ty1))+pad)
+        annotations = []
+        if tone_verified:
+            for target_mask in target_masks:
+                annotations.extend(_cut_annotation_boxes(sg, tg, target_mask, (x0, y0, x1, y1)))
+        annotations = [box for box in dict.fromkeys(annotations)
+                       if proof_x0 <= box[0] and proof_y0 <= box[1]
+                       and box[2] <= proof_x1 and box[3] <= proof_y1]
+        if annotations:
+            # Keep the wider edge inside the corridor already checked for
+            # registered background agreement. Keep the hole rectangular.
+            x0 = min(x0, max(proof_x0, min(box[0] for box in annotations) - 3))
+            y0 = min(y0, max(proof_y0, min(box[1] for box in annotations) - 3))
+            x1 = max(x1, min(proof_x1, max(box[2] for box in annotations) + 3))
+            y1 = max(y1, min(proof_y1, max(box[3] for box in annotations) + 3))
+        raster_hole = np.zeros((h, w), np.uint8)
+        raster_hole[y0:y1, x0:x1] = 255
+        glyph_guard = np.zeros((h, w), np.uint8)
+        if tone_verified and isinstance(row.mask, np.ndarray):
+            glyph_guard = cv2.warpPerspective(
+                row.mask, np.asarray(registration.matrix, np.float64), (w, h),
+                flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+            )
+            radius = max(3, int(np.ceil(3*scale)))
+            glyph_guard = cv2.dilate(glyph_guard, cv2.getStructuringElement(
+                cv2.MORPH_ELLIPSE, (radius*2+1, radius*2+1)))
+        result.append(BubbleInstance(
+            id=f"aligned-open-text-{len(result)}", polygon=[(x0,y0),(x1,y0),(x1,y1),(x0,y1)],
+            confidence=float(row.confidence), kind="text", mask=raster_hole, safe_mask=glyph_guard,
+            meta={"backend":"koharu_layout", "aligned_hole_candidate_source":"semantic_open_text",
+                  "cut_annotation_boxes": annotations,
+                  "background_tone": {"verified":tone_verified, "scale":float(tone_scale),
+                                      "offset":float(tone_offset), "correlation":correlation,
+                                      "mean_error":normalized_error},
+                  "translation_evidence":{"passed":True,"reason":"registered_semantic_open_text",
+                    "paired_target_text":paired,"source_novel_ink":sn,"target_novel_ink":tn,
+                    "boundary_mean_difference":float(boundary.mean()),
+                    "boundary_comparison_sigma":sigma,
+                    "hole_geometry":"tight_text_rectangle", "outline_padding_px":pad}},
+        ))
+        opened_pixels += cv2.countNonZero(mask)
+    return result
+
+
+def _matched_text_background_weight(
+    source: np.ndarray,
+    target: np.ndarray,
+    hole: np.ndarray,
+    source_letters: np.ndarray,
+    target_letters: np.ndarray,
+    scale: float,
+    offset: float,
+    *,
+    edge_padding: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Recover matching Japanese artwork away from both editions' lettering."""
+    from ...outlined_text_mask import outlined_target_text_mask
+
+    source_ink = cv2.bitwise_and(source_letters, hole)
+    target_ink = cv2.bitwise_and(target_letters, hole)
+    if cv2.countNonZero(source_ink) < 32 or cv2.countNonZero(target_ink) < 32:
+        return np.zeros(hole.shape, np.float32), np.zeros(hole.shape, bool)
+    source_outline = outlined_target_text_mask(source, scope=hole, text_seed=source_ink, fringe_px=4)
+    target_outline = outlined_target_text_mask(target, scope=hole, text_seed=target_ink, fringe_px=4)
+    target_ink = cv2.dilate(target_ink, np.ones((11, 11), np.uint8))
+    background = (hole > 0) & ((source_ink | target_ink | source_outline | target_outline) == 0)
+
+    normalized = np.clip(source.astype(np.float32) * scale + offset, 0, 255)
+    residual = normalized - target
+    # Compare at two optical scales so differently screened scans can still
+    # agree on the same drawing. Keep high-contrast discrepancies away from
+    # the interior merge, where a missed punctuation mark could otherwise win.
+    smoothed = cv2.GaussianBlur(residual, (0, 0), 1.4)
+    fine = cv2.GaussianBlur(residual, (3, 3), 0.65)
+    coarse_error = np.max(np.abs(smoothed), axis=2)
+    fine_error = np.max(np.abs(fine), axis=2)
+    raw_error = np.max(np.abs(residual), axis=2)
+    stable = background & (coarse_error < 14) & (fine_error < 25) & (raw_error < 78)
+    distance = cv2.distanceTransform(stable.astype(np.uint8), cv2.DIST_L2, 5)
+    weight = np.minimum(distance / 3, 1)
+    if edge_padding > 1:
+        # Use nearby agreement to recover more of the original screentone
+        # inside the hole. Taper the additional recovery near the text guards
+        # and keep the raw contrast limit for fine strokes and artwork.
+        support = cv2.GaussianBlur(stable.astype(np.float32), (0, 0), 1.5)
+        guard_distance = cv2.distanceTransform(background.astype(np.uint8), cv2.DIST_L2, 5)
+        agreement = np.minimum(
+            np.clip((18 - coarse_error) / 4, 0, 1),
+            np.clip((34 - fine_error) / 9, 0, 1),
+        )
+        recovery = (
+            np.clip((support - 0.45) / 0.40, 0, 1)
+            * np.clip((guard_distance - 1) / 2, 0, 1)
+            * agreement
+            * (raw_error < 78)
+        )
+        weight = np.maximum(weight, recovery)
+        # Only the outside margin of the jointly detected runs gets this fade.
+        # The first in-bounds pixel starts at the original TARGET colour.
+        edge_distance = cv2.distanceTransform(hole, cv2.DIST_L2, 5)
+        fade = np.clip((edge_distance - 1) / (edge_padding - 1), 0, 1)
+        edge_weight = (1 - fade * fade * (3 - 2 * fade)) * background
+        weight = np.maximum(weight, edge_weight)
+    return weight, background
+
+
 def _load_registration(page_dir: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
     reg = _load_json(page_dir / ".cache" / "registration.json")["payload"]
     matrix = np.array(reg["matrix"], dtype=np.float32)
@@ -206,6 +500,52 @@ def _bubble_appearance(target: np.ndarray, mask: np.ndarray) -> Tuple[float, flo
     hsv = cv2.cvtColor(target, cv2.COLOR_BGR2HSV)
     idx = mask > 0
     return float(np.mean(gray[idx] >= 215)), float(np.mean(hsv[..., 1][idx]))
+
+
+def _unsupported_paper_guard(
+    aligned: np.ndarray,
+    target: np.ndarray,
+    mask: np.ndarray,
+    source_semantic_ink: np.ndarray,
+    target_semantic_ink: np.ndarray,
+    translation_diag: dict,
+) -> dict:
+    """Veto only large, faint, non-white supplemental geometry without text.
+
+    Resampling a printed prop can create bidirectional threshold differences
+    that are not translation. Do not open its low-resolution raster merely
+    because a white-contour detector classified it as a container. Restrict
+    this veto to independently loaded SOURCE/TARGET semantic masks; genuine
+    text, ordinary white bubbles and small supplements are unaffected.
+    """
+    use = mask > 0
+    area = int(np.count_nonzero(use))
+    if area < 0.02 * mask.size:
+        return {"rejected": False, "reason": "small_region"}
+    if source_semantic_ink.shape != mask.shape or target_semantic_ink.shape != mask.shape:
+        return {"rejected": False, "reason": "semantic_shape_unavailable"}
+    source_support = int(np.count_nonzero(use & (source_semantic_ink > 0)))
+    target_support = int(np.count_nonzero(use & (target_semantic_ink > 0)))
+    if source_support or target_support:
+        return {"rejected": False, "reason": "semantic_text_present"}
+    sd = float(translation_diag.get("source_ink_density", 1.0))
+    td = float(translation_diag.get("target_ink_density", 1.0))
+    if max(sd, td) > 0.03:
+        return {"rejected": False, "reason": "substantial_dark_ink"}
+    sg = cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY)
+    tg = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    background = use & (tg >= 190) & (sg >= 190)
+    values = tg[background]
+    if len(values) < 0.8 * area:
+        return {"rejected": False, "reason": "insufficient_light_background"}
+    median = float(np.median(values))
+    nonwhite = float(np.mean(values < 245))
+    rejected = bool(median <= 240 and nonwhite >= 0.75)
+    return {"rejected": rejected,
+            "reason": "unsupported_textured_paper" if rejected else "flat_white_background",
+            "area": area, "source_support": source_support, "target_support": target_support,
+            "source_ink_density": sd, "target_ink_density": td,
+            "light_background_median": median, "light_background_nonwhite_fraction": nonwhite}
 
 
 def _registered_translation_evidence(
@@ -663,8 +1003,12 @@ def run_aligned_overlay_reveal(
     _imwrite(page_dir / "aligned_overlay_reveal_layer.png", lower_rgba)
     _imwrite(page_dir / "aligned_overlay_reveal_jp_layer_rgba.png", upper_rgba)
     _imwrite(page_dir / "aligned_overlay_reveal_cn_layer_rgb.png", warped_source)
-    _imwrite(page_dir / output_final_name, flat)
-    _imwrite(page_dir / "review_preview.png", flat)
+    final_path = page_dir / output_final_name
+    _imwrite(final_path, flat)
+    if final_path.suffix.lower() == ".png":
+        publish_independent_file(final_path, page_dir / "review_preview.png")
+    else:
+        _imwrite(page_dir / "review_preview.png", flat)
 
     run_state_path = page_dir / "last_run_state.json"
     try:
@@ -865,6 +1209,9 @@ def build_production_aligned_hole_result(
         borderMode=cv2.BORDER_CONSTANT,
         borderValue=(255, 255, 255),
     )
+    from ...region_alignment import warp_source_coverage
+
+    valid_source = warp_source_coverage(source.shape[:2], np.asarray(registration.matrix, np.float64), (w, h))
     if target_bubbles is None:
         if target_path is None:
             target_path = "<aligned-hole-target>"
@@ -879,8 +1226,6 @@ def build_production_aligned_hole_result(
         )
 
     candidates = _collect_target_container_candidates(target, bubble_cfg, cfg, list(target_bubbles or []))
-    if not candidates:
-        return _empty_production_result(source, target, registration, "no_target_container_candidates")
 
     # Reuse the already-warmed Koharu TARGET layout as a semantic glyph mask.
     # Bubble geometry answers WHERE changes are allowed; Koharu text segmentation
@@ -890,6 +1235,7 @@ def build_production_aligned_hole_result(
     koharu_target_text_mask = np.zeros(shape, np.uint8)
     koharu_source_text_mask = np.zeros(source.shape[:2], np.uint8)
     koharu_source_text_warped = np.zeros(shape, np.uint8)
+    evidence = source_evidence = None
     try:
         evidence = collect_koharu_layout_evidence_cached(
             target, bubble_cfg, role="aligned_overlay_target_text", image_path=target_path,
@@ -916,6 +1262,68 @@ def build_production_aligned_hole_result(
         koharu_source_text_mask = np.zeros(source.shape[:2], np.uint8)
         koharu_source_text_warped = np.zeros(shape, np.uint8)
 
+    open_candidates = _open_text_candidates(
+        source_evidence, evidence, aligned, target, registration, candidates, cfg, bubble_cfg,
+    )
+    from .flat_text_hole import flat_text_hole_candidates
+    open_candidates.extend(flat_text_hole_candidates(
+        source_evidence, evidence, aligned, target, registration,
+        [*candidates, *open_candidates], valid_source, cfg,
+    ))
+    from .reverse_ink_hole import reverse_ink_hole_candidates
+    # Protect primary regions that independently passed the ordinary ink gate.
+    # A dark false bubble whose black-ink gate failed must not veto a proven
+    # bilateral light-letter caption. Existing white geometry stays protected.
+    reverse_protected = list(open_candidates)
+    for candidate in candidates:
+        if str((candidate.meta or {}).get("aligned_hole_candidate_source", "primary")).startswith("supplemental_"):
+            continue
+        cm = _bubble_mask_from_instance(candidate, shape)
+        if _bubble_appearance(target, cm)[0] >= .62 or _registered_translation_evidence(aligned, target, cm, cfg).get("passed"):
+            reverse_protected.append(candidate)
+    open_candidates.extend(reverse_ink_hole_candidates(
+        source_evidence, evidence, aligned, target, registration, reverse_protected, valid_source, cfg,
+    ))
+    from .verified_reverse_hole import verified_reverse_hole_candidates
+    open_candidates.extend(verified_reverse_hole_candidates(
+        source_evidence, evidence, aligned, target, registration,
+        [*reverse_protected, *open_candidates], valid_source, cfg,
+    ))
+    from .cross_scale_reverse import cross_scale_reverse_hole_candidates
+    open_candidates.extend(cross_scale_reverse_hole_candidates(
+        source_evidence, evidence, aligned, target, registration,
+        [*reverse_protected, *open_candidates], valid_source, cfg,
+    ))
+    from .flat_dark_bubble_proof import flat_dark_bubble_candidates
+    open_candidates.extend(flat_dark_bubble_candidates(
+        source_evidence, evidence, aligned, target, registration,
+        [*reverse_protected, *open_candidates], valid_source, cfg,
+    ))
+    paired_target_letters = np.zeros(shape, np.uint8)
+    weaker_target_letters = None
+    if evidence is not None and evidence.available and any(
+        (candidate.meta.get("background_tone") or {}).get("verified") for candidate in open_candidates
+    ):
+        threshold = max(0.30, float(getattr(bubble_cfg, "koharu_layout_text_threshold", 0.25)))
+        for item in evidence.by_label("text"):
+            if item.mask is None or item.mask.shape != shape:
+                continue
+            if item.confidence >= 0.50:
+                paired_target_letters |= item.mask
+            elif item.confidence >= threshold:
+                if weaker_target_letters is None:
+                    weaker_target_letters = np.zeros(shape, np.uint8)
+                weaker_target_letters |= item.mask
+    # A complete semantic rectangle supersedes partial geometry-only guesses.
+    candidates = [candidate for candidate in candidates if not (
+        str((candidate.meta or {}).get("aligned_hole_candidate_source", "")).startswith("supplemental_")
+        and any(_mask_overlap_fraction(_bubble_mask_from_instance(candidate, shape), opened.mask) > 0.25
+                for opened in open_candidates)
+    )]
+    candidates.extend(open_candidates)
+    if not candidates:
+        return _empty_production_result(source, target, registration, "no_target_container_candidates")
+
     cleaned_target = target.copy()
     lama_jp_mask = np.zeros(shape, dtype=np.uint8)
     japanese_cleanup = {"backend": "telea_fallback", "reason": "runner_unavailable"}
@@ -934,18 +1342,45 @@ def build_production_aligned_hole_result(
 
     for idx, bubble in enumerate(candidates):
         mask = _bubble_mask_from_instance(bubble, shape)
+        original_area = int(cv2.countNonZero(mask))
+        mask = cv2.bitwise_and(mask, valid_source)
         area = int(cv2.countNonZero(mask))
+        clipped = area < original_area
         if area <= 0:
             continue
         area_ratio = area / float(max(1, h * w))
         candidate_source = str((bubble.meta or {}).get("aligned_hole_candidate_source", "primary"))
         is_supplemental = candidate_source.startswith("supplemental_")
+        large_flat = candidate_source == "semantic_large_flat_text"
+        reverse_ink = candidate_source == "semantic_reverse_ink"
+        open_text = candidate_source == "semantic_open_text" or large_flat or reverse_ink
         supplemental_max_area = float(getattr(cfg, "supplemental_max_area_ratio", 0.04))
         translation_diag = _registered_translation_evidence(
             aligned, target, mask, cfg, require_bidirectional_change=is_supplemental
         )
+        if open_text:
+            translation_diag = dict(bubble.meta["translation_evidence"])
+        elif (candidate_source == "primary" and str((bubble.meta or {}).get("backend", "")) == "koharu_layout"
+                and float(bubble.confidence) >= .80 and translation_diag.get("reason") == "insufficient_translation_change"):
+            from .short_white_text_proof import short_white_text_proof
+            proof = short_white_text_proof(aligned, target, mask, registration, source_evidence, evidence, source.shape[:2])
+            if proof is not None:
+                translation_diag = {**translation_diag, **proof, "ordinary_gate_rejected": "insufficient_translation_change"}
+        if clipped:
+            translation_diag["outside_source_clipped_pixels"] = original_area - area
         if is_supplemental and area_ratio > supplemental_max_area:
             translation_diag = {**translation_diag, "passed": False, "reason": "supplemental_area_cap", "area_ratio": area_ratio, "max_area_ratio": supplemental_max_area}
+        if (candidate_source == "supplemental_white" and translation_diag.get("passed")
+                and evidence is not None and evidence.available
+                and source_evidence is not None and source_evidence.available):
+            paper_guard = _unsupported_paper_guard(
+                aligned, target, mask, koharu_source_text_warped,
+                koharu_target_text_mask, translation_diag,
+            )
+            translation_diag["unsupported_paper_guard"] = paper_guard
+            if paper_guard["rejected"]:
+                translation_diag["passed"] = False
+                translation_diag["reason"] = paper_guard["reason"]
         if not bool(translation_diag.get("passed", False)):
             supplemental_filtered_count += int(is_supplemental)
             filter_reason = str(translation_diag.get("reason", "supplemental_translation_gate"))
@@ -960,6 +1395,15 @@ def build_production_aligned_hole_result(
         semantic_primary = bool(candidate_source == "primary" and backend_name == "koharu_layout")
         semantic_area_cap = min(0.30, float(getattr(bubble_cfg, "max_area_ratio", 0.38)))
         effective_area_cap = max(float(cfg.max_single_region_area_ratio), semantic_area_cap) if semantic_primary else float(cfg.max_single_region_area_ratio)
+        if large_flat:
+            effective_area_cap = max(effective_area_cap, 0.14)
+            # Reserve the original page-wide limit, including previously opened areas.
+            union_area = cv2.countNonZero(cv2.bitwise_or(allowed_change_mask, mask))
+            if clipped or union_area > float(cfg.max_erase_area_ratio_per_page) * h * w:
+                continue
+        if reverse_ink and (clipped or np.any((allowed_change_mask > 0) & (mask > 0))
+                or cv2.countNonZero(cv2.bitwise_or(allowed_change_mask, mask)) > float(cfg.max_erase_area_ratio_per_page) * h * w):
+            continue
         if area_ratio > effective_area_cap:
             regions.append(AlignedOverlayRegion(
                 id=f"aligned_hole_{idx:03d}", target_bbox=tuple(map(int, bubble.bbox)),
@@ -982,10 +1426,92 @@ def build_production_aligned_hole_result(
         composite_mode = "colored_text_hole" if colored else "full_bubble_hole"
         reason = "ok"
 
-        if not colored:
+        if open_text:
+            composite_mode = "registered_open_text_hole"
+            triage = "REVIEW"
+            local_hole = mask.copy()
+            local_erase = mask.copy()
+            local_source_ink = ((cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY) < 248) & (mask > 0)).astype(np.uint8)*255
+            upper_alpha[mask > 0] = 0
+            lower_rgba[..., :3][mask > 0] = aligned[mask > 0]
+            lower_rgba[..., 3][mask > 0] = 255
+            if reverse_ink:
+                # Only blend the verified non-letter margin. Both JP and CN
+                # strokes and outlines remain at full SOURCE opacity.
+                protected = bubble.safe_mask > 0
+                d = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+                bg = (mask > 0) & ~protected
+                upper_alpha[bg] = np.rint(255 * np.clip((5-d[bg])/4, 0, 1)).astype(np.uint8)
+                local_source_ink = ((cv2.cvtColor(aligned, cv2.COLOR_BGR2GRAY) >= 160) & protected & (mask > 0)).astype(np.uint8)*255
+                translation_diag["feathered_reverse_background_pixels"] = int(np.count_nonzero(bg & (upper_alpha > 0)))
+            tone = bubble.meta.get("background_tone", {})
+            if tone.get("verified") and bubble.safe_mask is not None:
+                background = (mask > 0) & (bubble.safe_mask == 0)
+                lower_rgba[..., :3][background] = np.clip(
+                    aligned[background].astype(np.float32)*float(tone["scale"])+float(tone["offset"]),
+                    0, 255,
+                ).astype(np.uint8)
+            # Keep the blend within the padding around both detected text runs.
+            padding = int(translation_diag.get("outline_padding_px", 0))
+            # Open captions can sit on light artwork. Their verified tone
+            # and text masks are sufficient even when most pixels are bright.
+            if not reverse_ink and (colored or tone.get("verified")) and padding >= 4 and not clipped:
+                from ...region_alignment import feather_matched_hole_background
+
+                x, y, width, height = cv2.boundingRect(mask)
+                if x > 0 and y > 0 and x + width < w and y + height < h:
+                    roi = np.s_[max(0, y - 8):min(h, y + height + 8), max(0, x - 8):min(w, x + width + 8)]
+                    if colored:
+                        hole_alpha = feather_matched_hole_background(
+                            aligned[roi], target[roi], mask[roi], mask[roi], min(4, padding - 1),
+                        )
+                        edge = (hole_alpha < mask[roi]) & (allowed_change_mask[roi] == 0)
+                        upper_alpha[roi][edge] = 255 - hole_alpha[edge]
+                        translation_diag["feathered_background_pixels"] = int(np.count_nonzero(edge))
+                    if tone.get("verified") and bubble.safe_mask is not None:
+                        target_guard = paired_target_letters[roi]
+                        # A lower confidence mask can protect erased Japanese
+                        # strokes in an already verified caption when no
+                        # stronger detection covers it.
+                        if (weaker_target_letters is not None
+                                and cv2.countNonZero(cv2.bitwise_and(target_guard, mask[roi])) < 32):
+                            target_guard = target_guard | weaker_target_letters[roi]
+                        target_weight, background = _matched_text_background_weight(
+                            aligned[roi], target[roi], mask[roi], bubble.safe_mask[roi],
+                            target_guard, float(tone["scale"]), float(tone["offset"]),
+                            edge_padding=padding,
+                        )
+                        restore = (target_weight > 0) & (allowed_change_mask[roi] == 0)
+                        upper = upper_alpha[roi]
+                        if np.any(background):
+                            # The coarse edge fade runs before the detector
+                            # outlines are known. Restore full SOURCE opacity
+                            # wherever either edition's letters are protected.
+                            guarded = (mask[roi] > 0) & ~background & (allowed_change_mask[roi] == 0)
+                            upper[guarded] = 0
+                        upper[restore] += np.rint((255 - upper[restore]) * target_weight[restore]).astype(np.uint8)
+                        translation_diag["matched_target_background_pixels"] = int(np.count_nonzero(restore))
+                        translation_diag["background_pixels_outside_text_masks"] = int(np.count_nonzero(background))
+            if not clipped:
+                for ax, ay, bx, by in bubble.meta.get("cut_annotation_boxes", []):
+                    annotation = np.s_[ay:by, ax:bx]
+                    erase = (mask[annotation] > 0) & (allowed_change_mask[annotation] == 0)
+                    upper_alpha[annotation][erase] = 0
+                if bubble.meta.get("cut_annotation_boxes"):
+                    translation_diag["completed_target_annotation_count"] = len(bubble.meta["cut_annotation_boxes"])
+        elif not colored:
             # TARGET bubble masks are interior authority.  Never erode them: doing
             # so is exactly what left small kana remnants in earlier builds.
-            local_hole = _expand_white_bubble_for_target_text(target, mask)
+            if translation_diag.get("compact_corridor"):
+                # No white-bubble expansion for the compact exception. Preserve
+                # the contour and reveal only the independently proven corridor.
+                x1, y1, x2, y2 = map(int, translation_diag["scope_bbox"])
+                local_hole = np.zeros(shape, np.uint8)
+                inner = cv2.erode(mask, np.ones((5, 5), np.uint8))
+                local_hole[y1:y2, x1:x2] = inner[y1:y2, x1:x2]
+                local_hole = cv2.bitwise_and(local_hole, valid_source)
+            else:
+                local_hole = cv2.bitwise_and(_expand_white_bubble_for_target_text(target, mask), valid_source)
             local_source_ink = _source_glyph_mask(aligned, local_hole, colored=False)
             if int(cv2.countNonZero(local_source_ink)) < 25:
                 reason = "insufficient_registered_source_ink"
@@ -1023,19 +1549,27 @@ def build_production_aligned_hole_result(
                 triage = "REJECT"
             else:
                 triage = "SAFE"
-                cleaned_target = cv2.inpaint(cleaned_target, jp_mask, 3, cv2.INPAINT_TELEA)
-                lama_jp_mask = cv2.bitwise_or(lama_jp_mask, jp_mask)
                 # Coloured/effect containers must not reveal SOURCE paper RGB.
                 # Render SOURCE glyph darkness as opacity instead: white SOURCE
                 # paper becomes fully transparent, black ink becomes opaque, and
                 # antialiased gray edges blend naturally into TARGET colour.
                 ink_alpha, source_gray = source_text_render(aligned, cn_mask)
+                from .source_text_render import mono_paper_black_ink
+                from ...colour_master_guard import is_mono_to_colour
+                if semantic_primary and saturation_mean >= 50 and is_mono_to_colour(source, target):
+                    mono = mono_paper_black_ink(aligned, cn_mask)
+                    if mono is not None:
+                        ink_alpha, source_gray = mono
+                        translation_diag['mono_paper_black_ink'] = True
                 ink_use = ink_alpha > 0.0
                 ink_mask = ink_use.astype(np.uint8) * 255
                 if int(cv2.countNonZero(ink_mask)) < 25:
                     reason = "insufficient_colored_source_alpha"
                     triage = "REJECT"
                 else:
+                    # A rejected ink proposal must never mutate the shared base.
+                    cleaned_target = cv2.inpaint(cleaned_target, jp_mask, 3, cv2.INPAINT_TELEA)
+                    lama_jp_mask = cv2.bitwise_or(lama_jp_mask, jp_mask)
                     local_erase = cv2.bitwise_or(jp_mask, ink_mask)
                     local_hole = ink_mask.copy()
                     local_source_ink = ink_mask.copy()
@@ -1046,7 +1580,8 @@ def build_production_aligned_hole_result(
                     lower_rgba[..., 3][ink_use] = 255
 
         if triage != "REJECT":
-            applied_white_candidates.append(bubble)
+            if not open_text and not translation_diag.get("compact_corridor"):
+                applied_white_candidates.append(bubble)
             hole_mask = cv2.bitwise_or(hole_mask, local_hole)
             erase_mask = cv2.bitwise_or(erase_mask, local_erase)
             source_ink_mask = cv2.bitwise_or(source_ink_mask, local_source_ink)
@@ -1112,7 +1647,9 @@ def build_production_aligned_hole_result(
     flat[allowed_change_mask == 0] = target[allowed_change_mask == 0]
 
     from ...white_bubble_composite import compose_white_bubbles
-    white = compose_white_bubbles(target, flat, cv2.cvtColor(aligned, cv2.COLOR_BGR2RGBA), applied_white_candidates)
+    white = compose_white_bubbles(
+        target, flat, cv2.cvtColor(aligned, cv2.COLOR_BGR2RGBA), applied_white_candidates, scope=valid_source,
+    )
     flat = white.image
     white_use = white.clear_mask > 0
     allowed_change_mask[white_use] = 255
@@ -1120,6 +1657,48 @@ def build_production_aligned_hole_result(
     hole_mask[white_use] = 255
     source_ink_mask[white_use] = np.where(cv2.cvtColor(flat, cv2.COLOR_BGR2GRAY)[white_use] < 248, 255, 0)
 
+    from ...colour_master_guard import protect_master_colour, is_mono_to_colour
+    from .mixed_paper_texture import restore_mixed_paper_texture
+    texture_restore = np.zeros(shape, np.uint8)
+    texture_rows = []
+    if is_mono_to_colour(source,target) and registration.confidence >= .86 and evidence is not None and evidence.available and source_evidence is not None and source_evidence.available:
+        def effect_support(ev, dims):
+            sh, sw = dims
+            m = np.zeros(dims, np.uint8)
+            for item in ev.by_label('sfx'):
+                if item.confidence >= .25:
+                    x,y,X,Y = map(int,item.box)
+                    m[max(0,y-4):min(sh,Y+4),max(0,x-4):min(sw,X+4)] = 255
+            return m
+        sfx = effect_support(evidence,shape)
+        source_sfx = effect_support(source_evidence, source.shape[:2])
+        sfx |= cv2.warpPerspective(source_sfx, np.asarray(registration.matrix,np.float64), (w,h), flags=cv2.INTER_NEAREST)
+        # Do not undo an independently approved open/coloured-lettering region.
+        for r in regions:
+            if r.triage != 'REJECT' and r.composite_mode != 'full_bubble_hole':
+                sfx |= r.erase_mask
+                sfx |= r.source_ink_mask
+        for r in regions:
+            if r.triage == 'REJECT' or r.composite_mode != 'full_bubble_hole': continue
+            scope = r.full_raster_mask & allowed_change_mask & valid_source
+            flat, restored_part, d = restore_mixed_paper_texture(aligned,target,flat,scope,koharu_target_text_mask,koharu_source_text_warped,sfx)
+            texture_restore |= restored_part
+            if d['restored_pixels']: texture_rows.append({'id':r.id,**d})
+    flat, colour_restore_mask, colour_diag = protect_master_colour(
+        source, target, flat, registration, source_evidence, evidence)
+    colour_restore_mask |= texture_restore
+    colour_diag["mixed_paper_texture"] = texture_rows
+    colour_diag["restored_pixels"] = int(np.count_nonzero(colour_restore_mask))
+    restored = colour_restore_mask > 0
+    if colour_diag['restored_pixels']:
+        for m in (allowed_change_mask, erase_mask, hole_mask, source_ink_mask):
+            m[restored] = 0
+        for r in regions:
+            for m in (r.erase_mask, r.source_ink_mask, r.full_raster_mask):
+                m[restored] = 0
+            if r.triage != "REJECT" and not np.any(r.erase_mask):
+                r.triage = "REJECT"
+                r.reason = "master_colour_guard_no_remaining_change"
     changed = np.any(flat != target, axis=2)
     changed_pixels = int(np.count_nonzero(changed))
     outside_unchanged = bool(np.array_equal(flat[allowed_change_mask == 0], target[allowed_change_mask == 0]))
@@ -1129,7 +1708,7 @@ def build_production_aligned_hole_result(
         accepted=accepted,
         reason=reason,
         aligned_source=aligned,
-        valid_mask=_valid_warp_mask(source.shape[:2], registration, target.shape[:2]),
+        valid_mask=valid_source,
         erase_mask=allowed_change_mask.copy(),
         source_ink_mask=source_ink_mask.copy(),
         # For this renderer full_raster_mask is the actual upper-layer hole mask,
@@ -1143,6 +1722,7 @@ def build_production_aligned_hole_result(
             "applied_region_count": sum(1 for r in regions if r.triage != "REJECT"),
             "full_bubble_holes": sum(1 for r in regions if r.triage != "REJECT" and r.composite_mode == "full_bubble_hole"),
             "colored_text_holes": sum(1 for r in regions if r.triage != "REJECT" and r.composite_mode == "colored_text_hole"),
+            "registered_open_text_holes": sum(1 for r in regions if r.triage != "REJECT" and r.composite_mode == "registered_open_text_hole"),
             "hole_pixels": int(cv2.countNonZero(hole_mask)),
             "allowed_change_pixels": int(cv2.countNonZero(allowed_change_mask)),
             "changed_pixels": changed_pixels,
@@ -1157,6 +1737,7 @@ def build_production_aligned_hole_result(
             "candidate_decisions": candidate_decisions,
             "japanese_cleanup": japanese_cleanup,
             "white_bubble_blank_first": white.diagnostics,
+            "master_colour_guard": colour_diag,
         },
     )
     layer = np.zeros((h, w, 4), dtype=np.uint8)

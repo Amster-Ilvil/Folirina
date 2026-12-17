@@ -5,13 +5,13 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import shutil
-import tempfile
 from typing import Iterable, Any
 
-from .io_utils import load_json, save_json, write_image
+from .io_utils import load_json, save_json
+from .storage_clone import publish_independent_file, write_workspace_png
 from .schema_compat import as_dict, normalize_project
 from .review_artifacts import STATIC_REVIEW_INPUTS, dynamic_review_artifact_names
-from .mode_contracts import MODE_DERIVED_ARTIFACTS
+from .mode_contracts import AUTO_KOHARU_CLEANUP_FILES, MODE_DERIVED_ARTIFACTS
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +46,7 @@ _RUN_SNAPSHOT_FILES = (
     "transparent_bubble_reveal.json", "final_rgba.png", "jp_layer_rgba.png", "cn_layer_rgb.png",
     "target_layer_erase_base.png", "target_layer_erase_effective_mask.png", "target_layer_erase_preview.png", "target_layer_erase.json",
     "target_layer_restore_base.png", "target_layer_restore_effective_mask.png", "target_layer_restore_preview.png", "target_layer_restore.json",
-) + STATIC_REVIEW_INPUTS + tuple(
+) + AUTO_KOHARU_CLEANUP_FILES + STATIC_REVIEW_INPUTS + tuple(
     name for names in MODE_DERIVED_ARTIFACTS.values() for name in names
 )
 
@@ -94,8 +94,8 @@ def create_run_snapshot(page_dir: str | Path, run_id: str) -> Path:
                 dst = backup / name
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if src.suffix.casefold() == ".json" or name in _RUN_SNAPSHOT_COPY_NAMES:
-                    shutil.copy2(src, dst)
-                    row["method"] = "copy"
+                    row["method"] = publish_independent_file(src, dst)
+                    shutil.copystat(src, dst)
                 else:
                     try:
                         # Atomic image publication replaces the destination inode, so
@@ -371,6 +371,8 @@ def commit_automatic_result(
     page_dir: str | Path,
     image,
     final_path: str | Path | None = None,
+    *,
+    png_level: int = 4,
 ) -> tuple[Path, Path | None]:
     """Write a fresh automatic result without creating manual-review state.
 
@@ -381,7 +383,7 @@ def commit_automatic_result(
     page_dir = Path(page_dir)
     page_dir.mkdir(parents=True, exist_ok=True)
     local_final = page_dir / "final.png"
-    write_image(local_final, image)
+    write_workspace_png(local_final, image, level=png_level)
     book_final = None
     if final_path is not None:
         book_final = Path(final_path)
@@ -427,23 +429,7 @@ def _atomic_copy(src: Path, dst: Path) -> None:
     operations trample each other's staging file. Unique sibling temporaries
     preserve the same atomic-replace semantics without that race.
     """
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp-sync", dir=str(dst.parent))
-    os.close(fd)
-    tmp = Path(tmp_name)
-    try:
-        shutil.copyfile(src, tmp)
-        try:
-            with tmp.open("rb") as fh:
-                os.fsync(fh.fileno())
-        except OSError:
-            pass
-        os.replace(tmp, dst)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+    publish_independent_file(src, dst)
 
 
 def atomic_copy_file(src: str | Path, dst: str | Path) -> Path:

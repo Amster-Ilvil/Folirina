@@ -36,9 +36,6 @@ def _active_mask_config(config: Any, mode: str):
     return config.direct_patch
 
 
-def _resolve_hybrid_fallback_policy(mode: str):
-    return frozenset(), None
-
 
 def _resolve_active_pixel_mode_modules(*, mode: str, direct_container_fast: bool):
     from . import transfer_ops
@@ -159,7 +156,6 @@ def run_pixel_transfer_stage(
     active_pixel_owner, transfer_ops, global_registered_raster = _resolve_active_pixel_mode_modules(
         mode=mode, direct_container_fast=direct_container_fast
     )
-    hybrid_integrity_block_reasons, hybrid_mask_result_complete = _resolve_hybrid_fallback_policy(mode)
     finalize_transfer_records = transfer_ops.finalize_transfer_records
     transfer_bubble_patches = transfer_ops.transfer_bubble_patches
     transfer_ocr_guided_text_units = transfer_ops.transfer_ocr_guided_text_units
@@ -261,7 +257,7 @@ def run_pixel_transfer_stage(
                 "dense_flow_geometry_only": False,
                 "glyph_dense_warp": True,
             }
-            if mode in {"mask_replace", "hybrid"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)):
+            if mode in {"mask_replace"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)):
                 paired_render_source, paired_render_diag = global_registered_raster(
                     source, target.shape[:2], registration
                 )
@@ -303,7 +299,7 @@ def run_pixel_transfer_stage(
                 "dense_flow_geometry_only": False,
                 "glyph_dense_warp": True,
             }
-            if mode in {"mask_replace", "hybrid"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)):
+            if mode in {"mask_replace"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)):
                 supplement_transfer_source, supplement_render_diag = global_registered_raster(
                     source, target.shape[:2], registration
                 )
@@ -446,7 +442,7 @@ def run_pixel_transfer_stage(
                 and _cross_rendition_monochrome_source(source, target)
             )
             if (direct_cross_rendition
-                    or (mode in {"mask_replace", "hybrid"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)))):
+                    or (mode in {"mask_replace"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)))):
                 aligned_for_semantic, semantic_render_diag = global_registered_raster(
                     source, target.shape[:2], registration
                 )
@@ -559,7 +555,7 @@ def run_pixel_transfer_stage(
                 and registration.confidence >= float(getattr(mask_cfg, "ocr_guided_min_registration_confidence", 0.62))
                 and source_units and target_units and matches):
             aligned_for_ocr = None
-            if mode in {"mask_replace", "hybrid"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)):
+            if mode in {"mask_replace"} and bool(getattr(mask_cfg, "paired_diff_render_use_global_raster", True)):
                 aligned_for_ocr, ocr_render_diag = global_registered_raster(
                     source, target.shape[:2], registration
                 )
@@ -633,143 +629,9 @@ def run_pixel_transfer_stage(
                 mask_transfer.matches.extend(color_extra.matches)
                 mask_transfer.records.extend(color_extra.records)
         transfer_rgba = mask_transfer.layer_rgba
-        applied_source_bubbles = {r.source_bubble_id for r in mask_transfer.records if r.applied}
-        applied_target_bubbles = {r.target_bubble_id for r in mask_transfer.records if r.applied}
-        source_unit_by_id = {u.id: u for u in source_units}
-        target_unit_by_id = {u.id: u for u in target_units}
-        mask_source_by_id = {b.id: b for b in mask_source_bubbles}
-        mask_target_by_id = {b.id: b for b in mask_target_bubbles}
-
-        def _center_in_boxes(unit, boxes):
-            if unit is None:
-                return False
-            cx, cy = unit.centroid
-            return any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in boxes)
-
-        applied_source_boxes = [mask_source_by_id[i].bbox for i in applied_source_bubbles if i in mask_source_by_id]
-        applied_target_boxes = [mask_target_by_id[i].bbox for i in applied_target_bubbles if i in mask_target_by_id]
-
-        # Source-integrity rejection is stronger than an OCR/reletter fallback.
-        # A camera-edge-clipped photographed bubble may still yield *some* OCR
-        # text, but those characters are necessarily only a prefix/suffix of
-        # the translation that existed outside the frame. Relettering that
-        # partial OCR string into the complete HD target would recreate the
-        # exact v0.8.2 failure through a different code path. Keep these
-        # regions blocked until a complete source or a manual full translation
-        # is supplied.
-        integrity_block_reasons = set(hybrid_integrity_block_reasons)
-        def _integrity_blocked_record(r):
-            return (
-                r.reason in integrity_block_reasons
-                or (bool(getattr(r, "review_required", False)) and getattr(r, "review_reason", "") in integrity_block_reasons)
-            )
-        integrity_blocked_src = {
-            r.source_bubble_id for r in mask_transfer.records if _integrity_blocked_record(r)
-        }
-        integrity_blocked_dst = {
-            r.target_bubble_id for r in mask_transfer.records if _integrity_blocked_record(r)
-        }
-        integrity_blocked_source_boxes = [
-            mask_source_by_id[i].bbox for i in integrity_blocked_src if i in mask_source_by_id
-        ]
-        integrity_blocked_target_boxes = [
-            mask_target_by_id[i].bbox for i in integrity_blocked_dst if i in mask_target_by_id
-        ]
-
-        if mode == "hybrid":
-            # Hybrid is mask-first, not mask-only. A geometrically applied raster
-            # suppresses OCR/reletter fallback only when its content audit is
-            # actually complete. Applied-but-incomplete regions remain eligible
-            # for OCR relettering; physically cropped SOURCE regions are filtered
-            # by the integrity block below and can never be guessed/recreated.
-            assert hybrid_mask_result_complete is not None
-            complete_src_ids = {
-                r.source_bubble_id for r in mask_transfer.records if hybrid_mask_result_complete(r)
-            }
-            complete_dst_ids = {
-                r.target_bubble_id for r in mask_transfer.records if hybrid_mask_result_complete(r)
-            }
-            complete_source_boxes = [
-                mask_source_by_id[i].bbox for i in complete_src_ids if i in mask_source_by_id
-            ]
-            complete_target_boxes = [
-                mask_target_by_id[i].bbox for i in complete_dst_ids if i in mask_target_by_id
-            ]
-            fallback_matches = [
-                m for m in accepted
-                if source_unit_by_id.get(m.source_unit_id) is not None
-                and target_unit_by_id.get(m.target_unit_id) is not None
-                and not _center_in_boxes(source_unit_by_id[m.source_unit_id], complete_source_boxes)
-                and not _center_in_boxes(target_unit_by_id[m.target_unit_id], complete_target_boxes)
-            ]
-            if cache_stats is not None:
-                cache_stats["hybrid_mask_complete_records"] = str(len(complete_dst_ids))
-                cache_stats["hybrid_reletter_fallback_candidates"] = str(len(fallback_matches))
-        elif (mode == "mask_replace" and paired_diff is not None
-                and paired_diff.method == "photo_pair"
-                and mask_cfg.photo_pair_fallback_reletter_missing):
-            # A photographed pair is deliberately conservative: direct mask
-            # transfer handles only geometrically safe containers. Use OCR
-            # re-lettering for every accepted text match not already covered,
-            # including missed/open/clipped burst bubbles and blurry patches.
-            fallback_matches = [
-                m for m in accepted
-                if source_unit_by_id.get(m.source_unit_id) is not None
-                and target_unit_by_id.get(m.target_unit_id) is not None
-                and not _center_in_boxes(source_unit_by_id[m.source_unit_id], applied_source_boxes)
-                and not _center_in_boxes(target_unit_by_id[m.target_unit_id], applied_target_boxes)
-            ]
-        elif mode == "mask_replace" and mask_cfg.fallback_reletter_on_blur:
-            blur_rejected_src = {
-                r.source_bubble_id for r in mask_transfer.records
-                if (not r.applied and r.reason in {
-                    "source_text_too_blurry_for_pixel_transfer",
-                    "source_text_fidelity_rejected",
-                })
-            }
-            blur_rejected_dst = {
-                r.target_bubble_id for r in mask_transfer.records
-                if (not r.applied and r.reason in {
-                    "source_text_too_blurry_for_pixel_transfer",
-                    "source_text_fidelity_rejected",
-                })
-            }
-            rejected_source_boxes = [mask_source_by_id[i].bbox for i in blur_rejected_src if i in mask_source_by_id]
-            rejected_target_boxes = [mask_target_by_id[i].bbox for i in blur_rejected_dst if i in mask_target_by_id]
-            fallback_matches = [
-                m for m in accepted
-                if source_unit_by_id.get(m.source_unit_id) is not None
-                and target_unit_by_id.get(m.target_unit_id) is not None
-                and _center_in_boxes(source_unit_by_id[m.source_unit_id], rejected_source_boxes)
-                and _center_in_boxes(target_unit_by_id[m.target_unit_id], rejected_target_boxes)
-            ]
-        else:
-            fallback_matches = []
-
-        # Apply the source-integrity block *after* every fallback branch so
-        # hybrid mode, photo-pair OCR fallback and future fallback routes all
-        # inherit the same publication guarantee.
-        if integrity_blocked_source_boxes or integrity_blocked_target_boxes:
-            fallback_matches = [
-                m for m in fallback_matches
-                if source_unit_by_id.get(m.source_unit_id) is not None
-                and target_unit_by_id.get(m.target_unit_id) is not None
-                and not _center_in_boxes(source_unit_by_id[m.source_unit_id], integrity_blocked_source_boxes)
-                and not _center_in_boxes(target_unit_by_id[m.target_unit_id], integrity_blocked_target_boxes)
-            ]
-
-        # v0.8.15 strict mode contract. "精准蒙版替换" means exactly that:
-        # preserve the translated source glyph pixels/ink, including punctuation
-        # and stylized symbols. OCR can be used as evidence for detection/review,
-        # but must never rewrite final text in this mode. This intentionally
-        # overrides legacy saved configs whose old fallback flags may still be true.
-        strict_mask_only = bool(
-            (mode == "mask_replace")
-            or (mode == "direct_patch")
-            or (mode == "auto" and direct_container_fast)
-        )
-        if strict_mask_only:
-            fallback_matches = []
+        # Retired OCR translation fallback deleted. Pixel modes never re-render
+        # recognition strings over already-translated image glyphs.
+        fallback_matches = []
 
     # Pixel-owned triage/fallback pruning happens before the stage result leaves
     # this boundary. OCR/reletter orchestration only receives candidates that

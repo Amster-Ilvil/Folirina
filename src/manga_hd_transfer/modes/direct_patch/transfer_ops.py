@@ -1403,6 +1403,24 @@ def _paired_source_label_raster_transfer(
         "label_proof":label_diag,
     }
 
+
+def _unsafe_semantic_telea_brightening(source, target, candidate, write_mask):
+    """Reject large newly white islands contradicted by BOTH original rasters.
+
+    This is not a text classifier or an inpainting replacement. In a textured
+    region, Telea may propagate a bright outline into the dark background.
+    Only inspect actual writes; isolated antialias pixels cannot trigger it.
+    """
+    sg = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
+    tg = cv2.cvtColor(target, cv2.COLOR_BGR2GRAY)
+    cg = cv2.cvtColor(candidate, cv2.COLOR_BGR2GRAY)
+    bad = (write_mask > 0) & (sg <= 150) & (tg <= 150) & (cg >= 220)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(bad.astype(np.uint8), 8)
+    largest = int(stats[1:, cv2.CC_STAT_AREA].max()) if len(stats) > 1 else 0
+    count = int(np.count_nonzero(bad))
+    return {"rejected": bool(largest >= 64 and count >= 128),
+            "contradicted_bright_pixels": count, "largest_component_pixels": largest}
+
 def _transfer_open_complex_text_region(
     aligned_source: np.ndarray,
     target: np.ndarray,
@@ -2320,6 +2338,39 @@ def transfer_koharu_semantic_regions(
             )
         else:
             text_img, write_mask, source_ink_mask, diag = None, np.zeros(shape, np.uint8), np.zeros(shape, np.uint8), {"reason": "source_label_not_applicable"}
+        # A semantic BUBBLE with a text child on demonstrably flat white paper
+        # must use the same blank-first, white-source raster route as a paired
+        # white container.  Sending it through the open-text renderer instead
+        # copies SOURCE screentone into the Japanese balloon (gray-on-white),
+        # even though the TARGET itself is a clean white container.  The
+        # detector's bubble mask is the bounded authority; the child text mask
+        # independently authorizes Japanese clearing inside it.
+        if (
+            text_img is None
+            and not standalone
+            and kind == "bubble"
+            and isinstance(target_text_hint, np.ndarray)
+            and target_text_hint.shape == shape
+        ):
+            from .overlay import _white_container_target_flatness, build_white_source_overlay
+            paper = _white_container_target_flatness(target, gate)
+            if bool(paper.get("flat", False)):
+                white_img, white_write, white_source_ink, white_diag = build_white_source_overlay(
+                    rendered, aligned_source, gate,
+                    target_clear_region_mask=gate,
+                    forced_target_clear_mask=target_text_hint,
+                    border_guard_px=1,
+                    return_internal_masks=True,
+                )
+                clarity = dict(white_diag.get("white_source_clarity") or {})
+                # Do not publish a gray SOURCE scan wholesale if the source
+                # text evidence was too weak to authorize paper normalization.
+                if bool(clarity.get("applied", False)) and cv2.countNonZero(white_write) > 0:
+                    text_img, write_mask, source_ink_mask, diag = white_img, white_write, white_source_ink, white_diag
+                    diag["clear_backend"] = "koharu-semantic-flat-white-source-overlay"
+                    diag["semantic_target_paper"] = paper
+                    diag["semantic_white_source_clarity_accepted"] = True
+                    diag["source_recolor"] = {"reason": "bypassed_flat_white_bubble_raster_route"}
         if text_img is None and raw_gate is not None and raw_gate_diag.get("source_text_overflow_ratio"):
             from .overlay import _white_container_target_flatness, build_white_source_overlay
             paper = _white_container_target_flatness(target, transfer_gate)
@@ -2393,6 +2444,22 @@ def transfer_koharu_semantic_regions(
                     raw_gate_diag = dict(raw_gate_diag)
                     raw_gate_diag["expanded"] = False
                     raw_gate_diag["reason"] = "raw_box_recolor_not_available"
+        # Final check on the actual selected semantic candidate, including the
+        # narrow fallback. Never commit broad white corruption to the master.
+        if text_img is not None and str(diag.get("clear_backend") or "") == "opencv-telea":
+            guard = _unsafe_semantic_telea_brightening(aligned_source, rendered, text_img, write_mask)
+            diag["telea_brightening_guard"] = guard
+            if guard["rejected"]:
+                text_img = None
+                diag["reason"] = "unsafe_semantic_telea_brightening"
+        # A white translated caption cannot safely be pasted as open reverse
+        # lettering onto dark master artwork. Reject before committing pixels.
+        from .edition_paper_guard import incompatible_caption_paper
+        paper_guard = incompatible_caption_paper(aligned_source, target, transfer_gate)
+        diag["edition_paper_guard"] = paper_guard
+        if paper_guard["rejected"]:
+            text_img = None
+            diag["reason"] = paper_guard["reason"]
         rid = str((getattr(row, "meta", {}) or {}).get("item_index", index))
         source_id = f"koharu-semantic-src-{kind}-{rid}"
         target_id = f"koharu-semantic-dst-{kind}-{rid}"
@@ -2416,6 +2483,8 @@ def transfer_koharu_semantic_regions(
             "semantic_target_clear_hint_admitted": bool(diag.get("semantic_target_clear_hint_admitted", False)),
             "semantic_clear_backend": str(diag.get("clear_backend") or ""),
             "semantic_source_recolor": dict(diag.get("source_recolor") or {}),
+            "telea_brightening_guard": dict(diag.get("telea_brightening_guard") or {}),
+            "edition_paper_guard": dict(diag.get("edition_paper_guard") or {}),
         }
         patch_matches.append(BubblePatchMatch(
             source_id, target_id, conf, 0.0, 1.0, 0.0, 1.0,

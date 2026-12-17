@@ -133,6 +133,7 @@ class MaskPaintView(QGraphicsView):
     """
     mask_changed = Signal()
     stroke_finished = Signal()
+    pan_changed = Signal(bool)
 
     def __init__(self, image_path: str | Path, mask: Any, parent=None, *, reference_mask: Any | None = None, reference_original_mask: Any | None = None):
         super().__init__(parent)
@@ -174,7 +175,8 @@ class MaskPaintView(QGraphicsView):
         self.paint_mode = "add"
         self.edit_layer = "manual"
         self._painting = False; self._erase = False; self._last = None
-        self._panning = False; self._pan_last = None
+        self._panning = False; self._pan_last = None; self._pan_mode = False
+        self.setToolTip("点击鼠标中键切换鼠标模式，再用左键拖动画面；再次点击中键返回涂抹。")
         self._auto_fit = True; self._fit_pending = False
         self._zoom_controller = GraphicsZoomController(
             self,
@@ -191,9 +193,23 @@ class MaskPaintView(QGraphicsView):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._refresh_overlay(); self.fit_to_window()
 
+    def set_pan_mode(self, enabled: bool):
+        enabled = bool(enabled)
+        if self._pan_mode == enabled:
+            return
+        self._pan_mode = enabled
+        self._panning = False
+        self._pan_last = None
+        if self._painting:
+            self._painting = False
+            self._last = None
+            self.stroke_finished.emit()
+        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if enabled else Qt.CursorShape.CrossCursor)
+        self.pan_changed.emit(enabled)
+
     def set_paint_mode(self, mode: str):
         self.paint_mode = "erase" if str(mode) == "erase" else "add"
-        self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else Qt.CursorShape.CrossCursor)
 
     def set_edit_layer(self, layer: str):
         self.edit_layer = "reference" if str(layer) == "reference" else "manual"
@@ -321,9 +337,12 @@ class MaskPaintView(QGraphicsView):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.MiddleButton:
-            self._panning = True
-            self._pan_last = event.position().toPoint()
-            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            self.set_pan_mode(not self._pan_mode)
+            event.accept(); return
+        if self._pan_mode:
+            if event.button() == Qt.MouseButton.LeftButton:
+                self._panning = True; self._pan_last = event.position().toPoint()
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
             event.accept(); return
         if event.button() not in (Qt.MouseButton.LeftButton, Qt.MouseButton.RightButton):
             super().mousePressEvent(event); return
@@ -334,34 +353,75 @@ class MaskPaintView(QGraphicsView):
 
     def mouseMoveEvent(self, event):
         if self._panning and self._pan_last is not None:
-            now_view = event.position().toPoint()
-            delta = now_view - self._pan_last
-            self._pan_last = now_view
-            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
-            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
-            event.accept(); return
+            if not (event.buttons() & Qt.MouseButton.LeftButton):
+                # A release can be delivered outside the viewport by the
+                # window system. Do not leave the next gesture stuck in pan.
+                self._panning = False; self._pan_last = None
+                self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else Qt.CursorShape.CrossCursor)
+            else:
+                now_view = event.position().toPoint()
+                delta = now_view - self._pan_last
+                self._pan_last = now_view
+                self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+                self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+                event.accept(); return
         if not self._painting or self._last is None:
             super().mouseMoveEvent(event); return
+        if not event.buttons() & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton):
+            # A release delivered outside the viewport must not draw a long
+            # line when the pointer next re-enters without any button held.
+            self._painting = False; self._last = None
+            self.stroke_finished.emit()
+            event.accept()
+            return
         pos = self.mapToScene(event.position().toPoint()); now = (int(pos.x()), int(pos.y()))
         val = 0 if self._erase else 255
         active = self.active_mask(); previous=self._last
         self._cv2.line(active, previous, now, int(val), max(1, int(self.brush_size)), lineType=self._cv2.LINE_AA)
-        self._last = now; self._refresh_overlay(self._stroke_dirty_bbox(previous,now)); self.mask_changed.emit(); event.accept()
+        dirty=self._stroke_dirty_bbox(previous,now); self._clip_paint_mask(dirty)
+        self._last = now; self._refresh_overlay(dirty); self.mask_changed.emit(); event.accept()
 
     def mouseReleaseEvent(self, event):
-        if self._panning and event.button() == Qt.MouseButton.MiddleButton:
+        if self._panning and event.button() == Qt.MouseButton.LeftButton:
             self._panning = False; self._pan_last = None
-            self.viewport().unsetCursor(); event.accept(); return
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else Qt.CursorShape.CrossCursor); event.accept(); return
+        if event.button() == Qt.MouseButton.MiddleButton:
+            event.accept(); return
         if self._painting:
             self._painting = False; self._last = None; self.stroke_finished.emit(); event.accept(); return
         super().mouseReleaseEvent(event)
+
+    def focusOutEvent(self, event):
+        self._panning = False; self._pan_last = None
+        if self._painting:
+            self._painting = False; self._last = None
+            self.stroke_finished.emit()
+        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else Qt.CursorShape.CrossCursor)
+        super().focusOutEvent(event)
 
     def _paint_to(self, pt):
         x, y = pt
         if 0 <= x < self.mask.shape[1] and 0 <= y < self.mask.shape[0]:
             active = self.active_mask()
             self._cv2.circle(active, (x, y), max(1, int(self.brush_size // 2)), 0 if self._erase else 255, -1, lineType=self._cv2.LINE_AA)
-            self._refresh_overlay(self._stroke_dirty_bbox((x,y))); self.mask_changed.emit()
+            dirty=self._stroke_dirty_bbox((x,y));self._clip_paint_mask(dirty)
+            self._refresh_overlay(dirty); self.mask_changed.emit()
+
+    def _clip_paint_mask(self,dirty):
+        limit=getattr(self,'mask_limit',None)
+        if limit is None:return
+        x,y,u,v=dirty;h,w=self.mask.shape;x,y,u,v=max(0,x),max(0,y),min(w,u),min(h,v)
+        if x<u and y<v:self.active_mask()[y:v,x:u][~limit[y:v,x:u]]=0
+
+
+def _pan_button(view):
+    button = QPushButton("拖动画布 (H)")
+    button.setCheckable(True)
+    button.setShortcut("H")
+    button.setToolTip("H 或鼠标中键切换；开启时左键只拖动画面，不修改蒙版。")
+    button.toggled.connect(view.set_pan_mode)
+    view.pan_changed.connect(button.setChecked)
+    return button
 
 
 class MaskEditorDialog(QDialog):
@@ -397,8 +457,10 @@ class MaskEditorDialog(QDialog):
             self.layer_manual = None; self.layer_reference = None; self.layer_hint = None
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel("画笔模式"))
-        self.paint_add = QPushButton("涂抹蒙版")
-        self.paint_erase = QPushButton("消除蒙版")
+        self.paint_add = QPushButton("涂抹 (B)")
+        self.paint_add.setShortcut("B")
+        self.paint_erase = QPushButton("擦除 (E)")
+        self.paint_erase.setShortcut("E")
         self.paint_add.setCheckable(True); self.paint_erase.setCheckable(True)
         self.paint_add.setChecked(True)
         self.paint_add.setObjectName("softPrimary"); self.paint_erase.setObjectName("segmented")
@@ -406,7 +468,9 @@ class MaskEditorDialog(QDialog):
         self.paint_modes.addButton(self.paint_add); self.paint_modes.addButton(self.paint_erase)
         self.mode_hint = QLabel("左键：涂抹 · 右键：临时擦除")
         self.mode_hint.setObjectName("quiet")
-        mode_row.addWidget(self.paint_add); mode_row.addWidget(self.paint_erase); mode_row.addWidget(self.mode_hint, 1)
+        self.pan_button = _pan_button(self.view)
+        self.view.pan_changed.connect(self._sync_mode_hint)
+        mode_row.addWidget(self.paint_add); mode_row.addWidget(self.paint_erase); mode_row.addWidget(self.pan_button); mode_row.addWidget(self.mode_hint, 1)
         self.auto_assist = QCheckBox(f"处理时使用 {self._reference_label} 辅助")
         self.auto_assist.setChecked(bool(auto_assist_default))
         self.auto_assist.setEnabled(bool(has_reference))
@@ -451,7 +515,15 @@ class MaskEditorDialog(QDialog):
     def _set_mode(self, mode: str):
         erase = str(mode) == "erase"
         self.paint_add.setChecked(not erase); self.paint_erase.setChecked(erase)
+        self.view.set_pan_mode(False)
         self.view.set_paint_mode("erase" if erase else "add")
+        self._sync_mode_hint(False)
+
+    def _sync_mode_hint(self, pan: bool):
+        if pan:
+            self.mode_hint.setText("拖动中 · 不修改蒙版")
+            return
+        erase = self.view.paint_mode == "erase"
         self.mode_hint.setText("左键：消除蒙版 · 右键：消除" if erase else "左键：涂抹蒙版 · 右键：临时擦除")
 
     def _brush(self, value: int):
@@ -607,8 +679,8 @@ class ManualTextMaskPreviewDialog(QDialog):
 class RevealMaskDialog(QDialog):
     """Brush editor that previews target cleanup + aligned Chinese glyph reveal live."""
 
-    def __init__(self, target_path: str | Path, aligned_source: Any, source_mask: Any, target_clear_mask: Any, initial_mask: Any, parent=None, *, focus_bbox=None):
-        super().__init__(parent); self.setWindowTitle("擦除显字编辑器")
+    def __init__(self, target_path: str | Path, aligned_source: Any, source_mask: Any, target_clear_mask: Any, initial_mask: Any, parent=None, *, focus_bbox=None, solid_color_bgr=None):
+        super().__init__(parent); self.setWindowTitle("纯色涂抹" if solid_color_bgr is not None else "擦除显字编辑器")
         _configure_responsive_dialog(self, (1420, 940), (900, 620))
         import cv2
         import numpy as np
@@ -637,11 +709,15 @@ class RevealMaskDialog(QDialog):
                 source_background=self._source_background,
             )
 
+        if solid_color_bgr is not None:
+            self._full_reveal[:]=np.asarray(solid_color_bgr,dtype=np.uint8)
+            self._source_mask[:]=255
         root=QVBoxLayout(self); root.setContentsMargins(12,12,12,12); root.setSpacing(8)
         hint=QLabel("左键擦除/显字，右键恢复日文；滚轮缩放。预览中只在你的 Reveal Mask 范围内清除日文笔画并显示下层中文透明文字，目标彩图背景仍来自高清日文图。")
         hint.setObjectName("hint"); hint.setWordWrap(True); root.addWidget(hint)
         self.view=MaskPaintView(target_path, initial_mask, self); root.addWidget(self.view,1)
-        brush_row=QHBoxLayout(); brush_row.addWidget(QLabel("画笔大小"))
+        self.pan_button = _pan_button(self.view)
+        brush_row=QHBoxLayout(); brush_row.addWidget(self.pan_button); brush_row.addWidget(QLabel("画笔大小"))
         self.slider=QSlider(Qt.Orientation.Horizontal); self.slider.setRange(4,160); self.slider.setValue(32)
         self.size_label=QLabel("32 px"); brush_row.addWidget(self.slider,1); brush_row.addWidget(self.size_label); root.addLayout(brush_row)
         action_bar=QFrame(); action_bar.setObjectName("editorActionBar"); action_grid=QGridLayout(action_bar); action_grid.setContentsMargins(0,0,0,0); action_grid.setHorizontalSpacing(6); action_grid.setVerticalSpacing(5)
@@ -649,6 +725,10 @@ class RevealMaskDialog(QDialog):
         for col,button in enumerate((self.focus_button,self.fit_button,self.auto_button,self.clear_button)):
             button.setMinimumWidth(0); action_grid.addWidget(button,0,col)
         action_grid.setColumnStretch(4,1); action_grid.addWidget(self.save_button,1,3); action_grid.addWidget(self.cancel_button,1,4); root.addWidget(action_bar,0)
+        if solid_color_bgr is not None:
+            hint.setText("左键涂抹所选纯色，右键擦除本次笔触；滚轮缩放。保存后可在工作台撤销。")
+            self.save_button.setText("保存纯色涂抹")
+            self.clear_button.setText("清空本次涂抹")
         self._auto_seed=(np.asarray(initial_mask)>0).astype(np.uint8)*255
         self.slider.valueChanged.connect(self._brush); self.fit_button.clicked.connect(self.view.fit_to_window); self.focus_button.clicked.connect(self._focus_selection)
         self.auto_button.clicked.connect(self._restore_auto); self.clear_button.clicked.connect(self._clear); self.save_button.clicked.connect(self.accept); self.cancel_button.clicked.connect(self.reject)
@@ -733,7 +813,7 @@ class RegionSelectView(QGraphicsView):
         self._start=None; self._points=[]; self._selection_spec={}; self._selection_mask=np.zeros((self._pix.height(),self._pix.width()),np.uint8); self._selection_bbox=[]
         self._last_selection_preview_at=0.0
         self._selection_mode="rect"; self._snap_enabled=False; self._snap_distance=10; self._snap_diag={}; self._snap_cv_cache=None
-        self._panning=False; self._pan_last=None; self._auto_fit=True; self._fit_pending=False
+        self._panning=False; self._pan_last=None; self._pan_mode=False; self._pan_button=None; self._auto_fit=True; self._fit_pending=False
         self._zoom_controller = GraphicsZoomController(
             self,
             minimum_scale=0.05,
@@ -741,6 +821,7 @@ class RegionSelectView(QGraphicsView):
             on_manual_zoom=lambda: setattr(self, "_auto_fit", False),
         )
         self._interaction_mode="selection"; self._brush_size=40; self._brush_last=None; self._brush_right=False
+        self.setToolTip("点击鼠标中键切换鼠标模式，再用左键拖动画面；再次点击中键返回选框或画笔。")
         self.setDragMode(QGraphicsView.DragMode.NoDrag); self.setInteractive(True); self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding); self.fit_to_window()
@@ -775,13 +856,14 @@ class RegionSelectView(QGraphicsView):
         key=str(mode or "selection").strip().lower()
         self._interaction_mode="brush" if key=="brush" else "selection"
         self._brush_last=None; self._brush_right=False
-        self._panning=False; self._pan_last=None; self._start=None
-        self.viewport().setCursor(Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)
+        self._panning=False; self._pan_last=None; self._pan_button=None; self._start=None
+        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor))
         if was_brushing:
             self.brush_stroke_finished.emit()
 
     def focusOutEvent(self,event):
-        self._panning=False; self._pan_last=None
+        self._panning=False; self._pan_last=None; self._pan_button=None
+        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor))
         if self._brush_last is not None:
             self._brush_last=None; self._brush_right=False
             self.brush_stroke_finished.emit()
@@ -792,7 +874,7 @@ class RegionSelectView(QGraphicsView):
 
     def set_selection_mode(self,mode:str):
         mode=str(mode or "rect").strip().lower(); self._selection_mode=mode if mode in {"rect","ellipse","freehand","smart"} else "rect"
-        self.viewport().setCursor(Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)
+        self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor))
 
     def set_snap_enabled(self,enabled:bool): self._snap_enabled=bool(enabled)
     def set_snap_distance(self,value:int): self._snap_distance=max(0,min(32,int(value)))
@@ -963,8 +1045,20 @@ class RegionSelectView(QGraphicsView):
         if final: self._emit_selection()
 
     def mousePressEvent(self,event):
-        if event.button()==Qt.MouseButton.MiddleButton or (self._interaction_mode=="selection" and event.button()==Qt.MouseButton.RightButton):
-            self._panning=True; self._pan_last=event.position().toPoint(); self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor); event.accept(); return
+        if event.button()==Qt.MouseButton.MiddleButton:
+            self._pan_mode=not self._pan_mode; self._panning=False; self._pan_last=None; self._pan_button=None; self._start=None
+            if self._brush_last is not None:
+                self._brush_last=None; self._brush_right=False; self.brush_stroke_finished.emit()
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor))
+            event.accept(); return
+        if self._pan_mode:
+            if event.button()==Qt.MouseButton.LeftButton:
+                self._panning=True; self._pan_last=event.position().toPoint(); self._pan_button=Qt.MouseButton.LeftButton
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept(); return
+        if self._interaction_mode=="selection" and event.button()==Qt.MouseButton.RightButton:
+            self._panning=True; self._pan_last=event.position().toPoint(); self._pan_button=Qt.MouseButton.RightButton
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor); event.accept(); return
         if not self._editable:
             super().mousePressEvent(event); return
         if self._interaction_mode=="brush":
@@ -991,9 +1085,9 @@ class RegionSelectView(QGraphicsView):
         # swallow mouseReleaseEvent. Never keep a stale pan/brush gesture alive
         # once the physical button has been released.
         buttons=event.buttons()
-        if self._panning and not (buttons & (Qt.MouseButton.MiddleButton | Qt.MouseButton.RightButton)):
-            self._panning=False; self._pan_last=None
-            self.viewport().setCursor(Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)
+        if self._panning and (self._pan_button is None or not (buttons & self._pan_button)):
+            self._panning=False; self._pan_last=None; self._pan_button=None
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor))
         if self._brush_last is not None and not (buttons & (Qt.MouseButton.LeftButton | Qt.MouseButton.RightButton)):
             self._brush_last=None; self._brush_right=False
             self.brush_stroke_finished.emit()
@@ -1026,8 +1120,11 @@ class RegionSelectView(QGraphicsView):
         event.accept()
 
     def mouseReleaseEvent(self,event):
-        if self._panning and event.button() in (Qt.MouseButton.MiddleButton,Qt.MouseButton.RightButton):
-            self._panning=False; self._pan_last=None; self.viewport().setCursor(Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor); event.accept(); return
+        if self._panning and event.button()==self._pan_button:
+            self._panning=False; self._pan_last=None; self._pan_button=None
+            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)); event.accept(); return
+        if event.button()==Qt.MouseButton.MiddleButton:
+            event.accept(); return
         if self._editable and self._interaction_mode=="brush" and self._brush_last is not None and event.button() in (Qt.MouseButton.LeftButton,Qt.MouseButton.RightButton):
             self._brush_last=None; self._brush_right=False; self.brush_stroke_finished.emit(); event.accept(); return
         if self._editable and self._start is not None and event.button()==Qt.MouseButton.LeftButton:

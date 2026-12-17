@@ -38,7 +38,6 @@ from .modes.mask_replace.raster_policy import paired_proxy_geometry_risk
 from .external_command import run_external_command
 from .text_only_transfer import target_text_mask_in_container, cleanup_target_residual_specks, clear_uniform_white_container_interior, white_container_paper_mask, white_container_write_envelope, target_container_border_mask, remove_container_boundary_line_components
 from .modes.mask_replace.source_clarity import enhance_white_source_patch as _mask_enhance_white_source_patch
-from .modes.hybrid.source_clarity import enhance_white_source_patch as _hybrid_enhance_white_source_patch
 from .config import MaskReplaceConfig
 from .geometry import polygon_bbox, transform_points, transform_to_homography
 from .io_utils import read_image, write_image
@@ -765,7 +764,7 @@ def _maybe_apply_white_source_clarity(
         return source_image.copy(), diag
     source_text = target_text_mask_in_container(source_image, sm)
     owner = str(getattr(cfg, "renderer_owner", "mask_replace") or "mask_replace").strip().lower()
-    clarity_fn = _hybrid_enhance_white_source_patch if owner == "hybrid" else _mask_enhance_white_source_patch
+    clarity_fn = _mask_enhance_white_source_patch
     enhanced, clarity_diag = clarity_fn(
         source_image,
         sm,

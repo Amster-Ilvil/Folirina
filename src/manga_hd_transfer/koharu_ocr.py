@@ -62,6 +62,7 @@ class KoharuCropOCRBackend(OCRBackend):
             return str(row.get("text") or "").strip(), float(row.get("confidence", getattr(self.config, "hayai_ocr_assumed_confidence", 0.74))), {
                 "backend":"hayai_ocr", "device":row.get("device"), "isolated_runtime":True,
                 "confidence_source":row.get("confidence_source"), "assumed_confidence":row.get("assumed_confidence"),
+                "engine_backend": row.get("engine_backend"),
             }
         if self.backend == "manga_ocr":
             from .vision_runtime import run_manga_ocr
@@ -137,10 +138,12 @@ class KoharuCropOCRBackend(OCRBackend):
                 "请下载/导入 Layout 模型，或只在已知 Region 上使用该 OCR。"
             )
         from .vision_runtime import run_koharu_layout
+        from .koharu_highres import configured_thresholds
+        thresholds = configured_thresholds(str(layout), self.config)
         payload=run_koharu_layout(
             image, model_dir=str(layout), device="auto",
-            text_threshold=float(self.config.koharu_layout_text_threshold),
-            sfx_threshold=float(self.config.koharu_layout_sfx_threshold),
+            text_threshold=thresholds["text_threshold"],
+            sfx_threshold=thresholds["sfx_threshold"],
             bubble_threshold=1.0, panel_threshold=1.0,
             shape=choose_detector_size(
                 "koharu_layout", int(self.config.koharu_layout_shape), image.shape[:2], config=self.config

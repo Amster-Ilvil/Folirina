@@ -7,7 +7,6 @@ artifacts, project metadata, QA summaries, and mode-isolation checks without
 importing the main pipeline orchestrator.
 """
 
-import os
 from pathlib import Path
 
 import cv2
@@ -17,8 +16,8 @@ from .modes.aligned_overlay_reveal.core import AlignedOverlayResult
 from .transparent_bubble_reveal import TransparentBubbleResult
 from .layout_evidence import collect_koharu_layout_evidence_cached
 from .debug import mask_overlay
-from .storage_clone import publish_independent_png
-from .io_utils import save_json, stem_id, write_image
+from .storage_clone import publish_independent_file, publish_independent_png, workspace_png_params, write_workspace_png
+from .io_utils import atomic_hardlink, save_json, stem_id, write_image
 from .export import write_rgba
 from .models import PagePair, PageProject, QAItem, RegistrationResult
 from .page_management import PageMark
@@ -31,14 +30,111 @@ from .qa import qa_summary
 from .mode_contracts import get_mode_contract, mode_artifact_violations, mode_execution_violations
 
 
-def _replace_with_hardlink(alias: Path, target: Path) -> bool:
-    try:
-        alias.unlink(missing_ok=True)
-        os.link(target, alias)
-        return True
-    except OSError:
-        return False
+def _explicit_reveal_gate(accepted: bool, result_image: np.ndarray, target: np.ndarray) -> str:
+    """Publication gate for an explicitly requested pixel-replacement mode.
 
+    A safe refusal preserves the Japanese target, but must not be scored as a
+    successful translation.  Matching pixels also require review.  Validation
+    is intentionally independent of the number of planned detection regions.
+    """
+    if result_image.shape != target.shape:
+        raise ValueError("reveal final image / TARGET shape mismatch")
+    if not accepted:
+        return "rejected"
+    return "applied" if bool(np.any(result_image != target)) else "no_effect"
+
+
+def _summarize_reveal_regions(regions: list[dict[str, object]]) -> dict[str, object]:
+    total = len(regions)
+    triage_counts = {"SAFE": 0, "REVIEW": 0, "REJECT": 0}
+    for row in regions:
+        triage = str(row.get("triage", "") or "").strip().upper()
+        if triage in triage_counts:
+            triage_counts[triage] += 1
+    applied = int(total - triage_counts["REJECT"])
+    required = [
+        {
+            "id": str(row.get("id", "") or ""),
+            "target_bbox": list(row.get("target_bbox", []) or []),
+            "source_bbox": list(row.get("source_bbox", []) or []),
+            "reason": str(row.get("reason", "") or ""),
+            "triage": "REJECT",
+            "review_level": "required",
+        }
+        for row in regions
+        if str(row.get("triage", "") or "").strip().upper() == "REJECT"
+    ]
+    recommended = [
+        {
+            "id": str(row.get("id", "") or ""),
+            "target_bbox": list(row.get("target_bbox", []) or []),
+            "source_bbox": list(row.get("source_bbox", []) or []),
+            "reason": str(row.get("reason", "") or ""),
+            "triage": "REVIEW",
+            "review_level": "recommended",
+        }
+        for row in regions
+        if str(row.get("triage", "") or "").strip().upper() == "REVIEW"
+    ]
+    return {
+        "detected_regions": int(total),
+        "applied_regions": int(applied),
+        "safe_regions": int(triage_counts["SAFE"]),
+        "review_regions": int(triage_counts["REVIEW"]),
+        "rejected_regions": int(triage_counts["REJECT"]),
+        "applied_fraction": float(applied / max(1, total)),
+        "manual_review_required": bool(required),
+        "manual_review_recommended": bool(recommended),
+        "required_regions": required,
+        "recommended_regions": recommended,
+    }
+
+
+def _aligned_overlay_review_qa(gate: str, page_triage: str, region_summary: dict[str, object], result, target: np.ndarray) -> list[QAItem]:
+    qa: list[QAItem] = []
+    if gate == "rejected":
+        qa.append(QAItem(
+            "aligned_overlay_reveal_rejected", "error",
+            "Aligned erase-to-reveal did not run; TARGET is unchanged and this page still needs translation review.",
+            meta={"reason": result.plan.reason, "changed_pixels": 0, **dict(result.diagnostics)},
+        ))
+        return qa
+    if gate == "no_effect":
+        qa.append(QAItem(
+            "aligned_overlay_reveal_no_effect", "error",
+            "Aligned erase-to-reveal produced no pixel changes; verify detected text, masks and SOURCE content before publication.",
+            meta={"applied_count": result.applied_count, "changed_pixels": 0},
+        ))
+        return qa
+    required = int(region_summary.get("rejected_regions", 0) or 0)
+    recommended = int(region_summary.get("review_regions", 0) or 0)
+    detected = int(region_summary.get("detected_regions", 0) or 0)
+    applied = int(region_summary.get("applied_regions", 0) or 0)
+    if required > 0:
+        qa.append(QAItem(
+            "aligned_overlay_reveal_incomplete", "error",
+            "Aligned erase-to-reveal left untreated detected regions; this page must stay in manual review until those text areas are handled.",
+            meta={
+                "detected_regions": detected,
+                "applied_regions": applied,
+                "required_regions": required,
+                "recommended_regions": recommended,
+                "page_triage": str(page_triage or ""),
+            },
+        ))
+    elif page_triage == "REVIEW":
+        qa.append(QAItem(
+            "aligned_overlay_reveal_review", "warning",
+            "Experimental aligned erase-to-reveal produced reviewable regions; inspect the diagnostic overlay or finish with manual Reveal.",
+            meta={"applied_count": result.applied_count, "review_regions": recommended},
+        ))
+    elif page_triage == "SAFE":
+        qa.append(QAItem(
+            "aligned_overlay_reveal_safe", "info",
+            "Experimental aligned erase-to-reveal passed strict white-region and registration gates.",
+            meta={"applied_count": result.applied_count},
+        ))
+    return qa
 
 
 def _draw_layout_items_overlay(image: np.ndarray, items, *, labels: tuple[str, ...], title: str = "") -> np.ndarray:
@@ -191,7 +287,9 @@ def emit_aligned_overlay_page(
     """
     page_root = Path(page_root)
     page_root.mkdir(parents=True, exist_ok=True)
-    local_final, book_final = commit_automatic_result(page_root, result.image, final_path)
+    persistent_level = config.export.persistent_png_compression
+    sparse_png = workspace_png_params(config.export.sparse_png_compression)
+    local_final, book_final = commit_automatic_result(page_root, result.image, final_path, png_level=persistent_level)
 
     source_original = page_root / "source_original.png"
     target_original = page_root / "target_original.png"
@@ -205,23 +303,19 @@ def emit_aligned_overlay_page(
     review_preview = page_root / "review_preview.png"
     target_clear_mask = page_root / "target_clear_mask.png"
 
-    persistent_level = int(max(0, min(9, getattr(config.export, "persistent_png_compression", 4))))
-    sparse_level = int(max(0, min(9, getattr(config.export, "sparse_png_compression", 9))))
-    persistent_png = [cv2.IMWRITE_PNG_COMPRESSION, persistent_level]
-    sparse_png = [cv2.IMWRITE_PNG_COMPRESSION, sparse_level]
     source_method = publish_independent_png(pair.source_path, source_original) if bool(getattr(config.export, "prefer_input_reflink", True)) else None
     target_method = publish_independent_png(pair.target_path, target_original) if bool(getattr(config.export, "prefer_input_reflink", True)) else None
     if source_method is None:
-        write_image(source_original, source, params=persistent_png)
+        write_workspace_png(source_original, source, level=persistent_level)
     if target_method is None:
-        write_image(target_original, target, params=persistent_png)
+        write_workspace_png(target_original, target, level=persistent_level)
     write_rgba(layer_path, result.layer_rgba, params=sparse_png)
     write_image(mask_path, result.erase_mask, params=sparse_png)
     write_image(source_mask_path, result.source_ink_mask, params=sparse_png)
     write_image(hole_mask_path, result.plan.full_raster_mask, params=sparse_png)
-    write_image(erase_mask_path, result.erase_mask, params=sparse_png)
-    write_image(regions_path, result.regions_overlay)
-    write_image(target_clear_mask, result.erase_mask, params=sparse_png)
+    publish_independent_file(mask_path, erase_mask_path)
+    publish_independent_file(mask_path, target_clear_mask)
+    write_workspace_png(regions_path, result.regions_overlay, level=persistent_level)
 
     # Aligned whole-page mode owns only its dedicated diagnostics.  Do not borrow
     # Transparent Reveal debug writers/artifacts.
@@ -229,6 +323,7 @@ def emit_aligned_overlay_page(
 
     regions = [r.to_dict() for r in result.plan.regions]
     manual_candidates = list(result.diagnostics.get("manual_effect_candidates", []) or [])
+    region_summary = _summarize_reveal_regions(regions)
     review_regions = [
         {
             "id": r.get("id", ""),
@@ -242,27 +337,17 @@ def emit_aligned_overlay_page(
         }
         for r in regions if r.get("triage") in {"REVIEW", "REJECT"}
     ]
-    write_image(review_preview, result.regions_overlay if review_regions else result.image)
+    if config.export.save_review_preview_always:
+        publish_independent_file(regions_path if review_regions else local_final, review_preview)
+    else:
+        review_preview.unlink(missing_ok=True)
+        review_preview = regions_path if review_regions else local_final
 
-    qa: list[QAItem] = []
-    if not result.plan.accepted:
-        qa.append(QAItem(
-            "aligned_overlay_reveal_rejected", "warning",
-            "Experimental aligned erase-to-reveal did not pass its strict gates; TARGET was kept unchanged.",
-            meta={"reason": result.plan.reason, **dict(result.diagnostics)},
-        ))
-    elif result.plan.page_triage == "REVIEW":
-        qa.append(QAItem(
-            "aligned_overlay_reveal_review", "warning",
-            "Experimental aligned erase-to-reveal produced reviewable regions; inspect the diagnostic overlay or finish with manual Reveal.",
-            meta={"applied_count": result.applied_count},
-        ))
-    elif result.plan.page_triage == "SAFE":
-        qa.append(QAItem(
-            "aligned_overlay_reveal_safe", "info",
-            "Experimental aligned erase-to-reveal passed strict white-region and registration gates.",
-            meta={"applied_count": result.applied_count},
-        ))
+    # A requested translation mode that returns the unchanged Japanese master
+    # must not be treated as a successful translated page.  Fail safely while
+    # preserving the original page for manual review or a different route.
+    gate = _explicit_reveal_gate(bool(result.plan.accepted), result.image, target)
+    qa = _aligned_overlay_review_qa(gate, result.plan.page_triage, region_summary, result, target)
 
     payload = {
         "schema": "manga_hd_translation_transfer.aligned_overlay_reveal.v2",
@@ -276,6 +361,8 @@ def emit_aligned_overlay_page(
         "debug_artifacts": debug_artifacts,
         "regions": regions,
         "review_regions": review_regions,
+        "coverage": region_summary,
+        "manual_review_queue": list(region_summary.get("required_regions", [])),
         "manual_effect_candidates": manual_candidates,
         "planner": planner_decision.to_dict(),
         "page_pairing_check": pair_check.to_dict(),
@@ -377,7 +464,9 @@ def emit_transparent_bubble_page(
     """
     page_root = Path(page_root)
     page_root.mkdir(parents=True, exist_ok=True)
-    local_final, book_final = commit_automatic_result(page_root, result.image_rgb, final_path)
+    persistent_level = config.export.persistent_png_compression
+    sparse_png = workspace_png_params(config.export.sparse_png_compression)
+    local_final, book_final = commit_automatic_result(page_root, result.image_rgb, final_path, png_level=persistent_level)
 
     source_original = page_root / "source_original.png"
     target_original = page_root / "target_original.png"
@@ -389,25 +478,29 @@ def emit_transparent_bubble_page(
     meta_path = page_root / "transparent_bubble_reveal.json"
     review_preview = page_root / "review_preview.png"
 
-    persistent_level = int(max(0, min(9, getattr(config.export, "persistent_png_compression", 4))))
-    sparse_level = int(max(0, min(9, getattr(config.export, "sparse_png_compression", 9))))
-    persistent_png = [cv2.IMWRITE_PNG_COMPRESSION, persistent_level]
-    sparse_png = [cv2.IMWRITE_PNG_COMPRESSION, sparse_level]
     source_method = publish_independent_png(pair.source_path, source_original) if bool(getattr(config.export, "prefer_input_reflink", True)) else None
     target_method = publish_independent_png(pair.target_path, target_original) if bool(getattr(config.export, "prefer_input_reflink", True)) else None
     if source_method is None:
-        write_image(source_original, source, params=persistent_png)
+        write_workspace_png(source_original, source, level=persistent_level)
     if target_method is None:
-        write_image(target_original, target, params=persistent_png)
+        write_workspace_png(target_original, target, level=persistent_level)
     write_rgba(final_rgba, result.image_rgba, params=sparse_png)
-    if not _replace_with_hardlink(jp_layer, final_rgba):
+    if np.array_equal(result.image_rgba, result.jp_layer_rgba):
+        publish_independent_file(final_rgba, jp_layer)
+    else:
         write_rgba(jp_layer, result.jp_layer_rgba, params=sparse_png)
-    write_image(cn_layer, result.cn_layer_rgb)
+    write_workspace_png(cn_layer, result.cn_layer_rgb, level=persistent_level)
     write_image(clear_mask, result.clear_mask, params=sparse_png)
-    if not _replace_with_hardlink(target_clear_mask, clear_mask):
+    if not atomic_hardlink(target_clear_mask, clear_mask):
         write_image(target_clear_mask, result.clear_mask, params=sparse_png)
-    write_image(review_preview, mask_overlay(target, result.clear_mask) if cv2.countNonZero(result.clear_mask) else target)
-    debug_artifacts = _write_transparent_reveal_debug_artifacts(page_root, target, result, config.bubbles, target_path=pair.target_path)
+    if config.export.save_debug or config.export.save_review_preview_always:
+        write_workspace_png(review_preview, mask_overlay(target, result.clear_mask) if cv2.countNonZero(result.clear_mask) else target, level=persistent_level)
+    else:
+        review_preview.unlink(missing_ok=True)
+        review_preview = local_final
+    debug_artifacts = {}
+    if config.export.save_debug:
+        debug_artifacts = _write_transparent_reveal_debug_artifacts(page_root, target, result, config.bubbles, target_path=pair.target_path)
     semantic_artifacts = _write_semantic_artifacts(page_root, target, result, config.semantic)
 
     regions = [r.to_dict() for r in result.plan.regions]
@@ -424,11 +517,18 @@ def emit_transparent_bubble_page(
         for row in regions if row.get("triage") in {"REVIEW", "REJECT"}
     ]
     qa: list[QAItem] = []
-    if not result.plan.accepted:
+    gate = _explicit_reveal_gate(bool(result.plan.accepted), result.image_rgb, target)
+    if gate == "rejected":
         qa.append(QAItem(
-            "transparent_bubble_reveal_rejected", "warning",
-            "Transparent bubble reveal was rejected; TARGET was kept unchanged.",
-            meta={"reason": result.plan.reason, **dict(result.diagnostics)},
+            "transparent_bubble_reveal_rejected", "error",
+            "Transparent reveal did not run; TARGET is unchanged and this page still needs translation review.",
+            meta={"reason": result.plan.reason, "changed_pixels": 0, **dict(result.diagnostics)},
+        ))
+    elif gate == "no_effect":
+        qa.append(QAItem(
+            "transparent_bubble_reveal_no_effect", "error",
+            "Transparent reveal produced no pixel changes; check Koharu SOURCE glyph masks or pre-cleaned TARGET before publication.",
+            meta={"applied_count": result.applied_count, "changed_pixels": 0, **dict(result.diagnostics)},
         ))
     elif result.plan.page_triage == "REVIEW":
         qa.append(QAItem(
@@ -450,9 +550,11 @@ def emit_transparent_bubble_page(
         "accepted": bool(result.plan.accepted),
         "reason": result.plan.reason,
         "page_triage": result.plan.page_triage,
-        "contract": "registered_cn_lower_layer__transparent_target_bubble_holes",
-        "source_detection_used": False,
-        "target_only_detection": True,
+        "contract": ("aligned_cn_glyph_alpha_holes_on_jp_top"
+                     if result.plan.diagnostics.get("glyph_reveal_only")
+                     else "registered_cn_lower_layer__transparent_target_bubble_holes"),
+        "source_detection_used": bool(result.plan.diagnostics.get("source_detector_used", False)),
+        "target_only_detection": bool(result.plan.diagnostics.get("target_only_detection", True)),
         "diagnostics": dict(result.diagnostics),
         "regions": regions,
         "review_regions": review_regions,
@@ -473,12 +575,11 @@ def emit_transparent_bubble_page(
         "target_clear_mask": str(target_clear_mask),
         "transparent_bubble_reveal_json": str(meta_path),
         "review_preview": str(review_preview),
-        "koharu_bubble_mask": str(debug_artifacts["koharu_bubble_mask"]),
-        "koharu_text_sfx_mask": str(debug_artifacts["koharu_text_sfx_mask"]),
-        "koharu_bubble_overlay": str(debug_artifacts["koharu_bubble_overlay"]),
-        "koharu_text_sfx_overlay": str(debug_artifacts["koharu_text_sfx_overlay"]),
-        "refined_jp_text_erase_mask": str(debug_artifacts["refined_jp_text_erase_mask"]),
     }
+    for key in ("koharu_bubble_mask", "koharu_text_sfx_mask", "koharu_bubble_overlay",
+                "koharu_text_sfx_overlay", "refined_jp_text_erase_mask"):
+        if key in debug_artifacts:
+            artifacts[key] = str(debug_artifacts[key])
     if semantic_artifacts.get("semantic_layout_json"):
         artifacts["semantic_layout_json"] = str(semantic_artifacts["semantic_layout_json"])
     if semantic_artifacts.get("semantic_layout_overlay"):

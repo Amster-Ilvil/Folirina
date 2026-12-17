@@ -22,6 +22,7 @@ from PIL import Image
 
 from .config import DeliveryExportConfig
 from .io_utils import load_json, save_json
+from .storage_clone import publish_independent_file
 from .publication_runtime import find_caesium, find_upscayl
 from .cancellation import PipelineCancelled
 
@@ -198,7 +199,7 @@ def publish_delivery(source: str | Path, requested: str | Path, value=None, *, p
                 encoded, compression_log = _compress(image_source, staging / "compressed", cfg, runtime, cancel_cb)
             else:
                 encoded = staging / "final.png"
-                shutil.copyfile(image_source, encoded)
+                publish_independent_file(image_source, encoded)
                 compression_log = ""
             with Image.open(encoded) as image:
                 image.load()
@@ -216,7 +217,7 @@ def publish_delivery(source: str | Path, requested: str | Path, value=None, *, p
                 if baseline is None or result is None or not np.array_equal(baseline, result):
                     raise RuntimeError("无损压缩像素一致性校验失败，已保留旧结果。")
                 if cfg.format == "png" and image_source.stat().st_size < encoded.stat().st_size:
-                    shutil.copyfile(image_source, encoded)
+                    publish_independent_file(image_source, encoded)
             _check_cancel(cancel_cb)
             receipt = {
                 "schema": "folirina.delivery.v1", "settings": settings, "runtime": runtime,
@@ -269,7 +270,8 @@ def snapshot_delivery_outputs(snapshot: Path, requested: Path, value, previous=N
             try:
                 os.link(path, backup / name)
             except OSError:
-                shutil.copy2(path, backup / name)
+                publish_independent_file(path, backup / name)
+                shutil.copystat(path, backup / name)
         rows.append({"path": str(path), "existed": exists, "backup": name})
     save_json(backup / "manifest.json", rows)
 

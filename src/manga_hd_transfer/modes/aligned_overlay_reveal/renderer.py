@@ -293,7 +293,19 @@ def execute_aligned_overlay(
     cfg: AlignedOverlayRevealConfig,
 ) -> AlignedOverlayResult:
     # Re-apply before execution in case a caller persisted or manually altered a
-    # plan between build and execute.
+    # plan between build and execute. Check geometry before mask indexing.
+    shape = target.shape[:2]
+    if plan.valid_mask.shape != shape:
+        raise ValueError("aligned_overlay valid_mask shape does not match TARGET; rebuild registration")
+    if plan.aligned_source.shape != target.shape:
+        raise ValueError("aligned_overlay aligned_source shape does not match TARGET; rebuild registration")
+    for name in ("erase_mask", "source_ink_mask", "full_raster_mask"):
+        if getattr(plan, name).shape != shape:
+            raise ValueError(f"aligned_overlay {name} shape does not match TARGET")
+    for region in plan.regions:
+        for name in ("erase_mask", "source_ink_mask", "full_raster_mask"):
+            if getattr(region, name).shape != shape:
+                raise ValueError(f"aligned_overlay region {name} shape does not match TARGET")
     protect = _target_color_protect_mask(target, cfg)
     _strip_protected_pixels(plan, protect)
     result = _core.execute_aligned_overlay(plan, source, target, cfg)

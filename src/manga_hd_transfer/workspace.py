@@ -174,22 +174,13 @@ def resolve_page_workspace(
             artifacts.get("review_preview"),
             result_path,
         )
-        if transfer_mode == "hybrid":
-            mask_path = _existing_path(
-                root / "manual_transfer_mask.png",
-                root / "hybrid_transfer_mask.png",
-                artifacts.get("hybrid_transfer_mask"),
-                root / "clear_mask.png",
-                artifacts.get("clear_mask"),
-            )
-        else:
-            mask_path = _existing_path(
-                root / "manual_transfer_mask.png",
-                root / "mask_transfer_mask.png",
-                artifacts.get("mask_transfer_mask"),
-                root / "clear_mask.png",
-                artifacts.get("clear_mask"),
-            )
+        mask_path = _existing_path(
+            root / "manual_transfer_mask.png",
+            root / "mask_transfer_mask.png",
+            artifacts.get("mask_transfer_mask"),
+            root / "clear_mask.png",
+            artifacts.get("clear_mask"),
+        )
         qa_data = _safe_json(root / "qa.json")
         if isinstance(qa_data.get("summary"), dict):
             qa_summary = dict(qa_data["summary"])
@@ -197,7 +188,7 @@ def resolve_page_workspace(
         result_path = _existing_path(artifacts.get("final"), artifacts.get("book_final"))
         review_path = _existing_path(artifacts.get("review_preview"), result_path)
         mask_path = _existing_path(
-            artifacts.get("hybrid_transfer_mask") if transfer_mode == "hybrid" else artifacts.get("mask_transfer_mask"),
+            artifacts.get("mask_transfer_mask"),
             artifacts.get("clear_mask"),
         )
 
@@ -221,19 +212,9 @@ def resolve_page_workspace(
         mm = aligned_meta
     elif direct_used:
         mm = direct_meta
-    elif transfer_mode == "hybrid":
-        mm = normalize_route_meta(meta.get("hybrid"))
-    elif transfer_mode == "reletter":
-        mm = normalize_route_meta(meta.get("reletter"))
     else:
         mm = normalize_route_meta(meta.get("mask_replace"))
-    # Reletter review is region-centric rather than bubble-candidate-centric.
-    # Successful automatic regions are intentionally editable too; keep this
-    # isolated from Direct/Mask review queues.
-    if transfer_mode == "reletter":
-        review_regions = as_dict_rows(as_dict(meta.get("reletter")).get("editable_regions"))
-    else:
-        review_regions = as_dict_rows(mm.get("review_regions") or mm.get("manual_reletter_required"))
+    review_regions = as_dict_rows(mm.get("review_regions") or mm.get("manual_reletter_required"))
     route_diag = as_dict(mm.get("diagnostics"))
     direct_diag = as_dict(direct_meta.get("diagnostics"))
     if transparent_route:
@@ -266,11 +247,6 @@ def resolve_page_workspace(
         candidates = [artifacts.get("direct_patch_regions")]
         if root is not None:
             candidates[:0] = [root / "manual_direct_patch_regions.png", root / "direct_patch_regions.png"]
-        mask_path = _existing_path(*candidates)
-    elif transfer_mode == "hybrid":
-        candidates = [artifacts.get("hybrid_transfer_mask")]
-        if root is not None:
-            candidates[:0] = [root / "manual_transfer_mask.png", root / "hybrid_transfer_mask.png"]
         mask_path = _existing_path(*candidates)
     elif transfer_mode == "mask_replace":
         candidates = [artifacts.get("mask_transfer_mask")]

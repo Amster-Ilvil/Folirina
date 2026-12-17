@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .koharu_highres import configured_thresholds, is_highres
 
 """Shared Koharu Layout evidence adapters for visual transfer modes.
 
@@ -18,6 +19,7 @@ from collections import OrderedDict
 import logging
 import os
 import time
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,31 @@ from .layout_evidence_models import LayoutAuthorityDecision, LayoutEvidence, Lay
 
 _LAYOUT_EVIDENCE_MEMO: OrderedDict[str, LayoutEvidence] = OrderedDict()
 _LAYOUT_EVIDENCE_MEMO_MAX = 128
+# A single 2048px page can retain dozens of full-canvas instance masks.
+# Counting entries alone allowed multi-GiB resident growth in CPU batches.
+_LAYOUT_EVIDENCE_MEMO_MAX_BYTES = 128 * 1024 * 1024
+_LAYOUT_EVIDENCE_MEMO_LOCK = threading.RLock()
+
+
+def _layout_evidence_mask_bytes(evidence: LayoutEvidence) -> int:
+    return sum(int(item.mask.nbytes) for item in evidence.items
+               if isinstance(item.mask, np.ndarray))
+
+
+def _remember_layout_evidence(signature: str, evidence: LayoutEvidence) -> None:
+    # A large individual result remains usable by its caller and disk cache;
+    # it must not evict everything merely to sit over the memory budget.
+    with _LAYOUT_EVIDENCE_MEMO_LOCK:
+        _LAYOUT_EVIDENCE_MEMO.pop(signature, None)
+        cost = _layout_evidence_mask_bytes(evidence)
+        if cost > _LAYOUT_EVIDENCE_MEMO_MAX_BYTES:
+            return
+        total = cost + sum(_layout_evidence_mask_bytes(row) for row in _LAYOUT_EVIDENCE_MEMO.values())
+        while _LAYOUT_EVIDENCE_MEMO and (len(_LAYOUT_EVIDENCE_MEMO) >= _LAYOUT_EVIDENCE_MEMO_MAX
+                                         or total > _LAYOUT_EVIDENCE_MEMO_MAX_BYTES):
+            _, previous = _LAYOUT_EVIDENCE_MEMO.popitem(last=False)
+            total -= _layout_evidence_mask_bytes(previous)
+        _LAYOUT_EVIDENCE_MEMO[signature] = evidence
 
 
 def _array_signature(image: np.ndarray) -> str:
@@ -66,6 +93,11 @@ def _koharu_requested_shape(cfg: BubbleConfig) -> int:
     that explicit environment override keeps GUI runs on the same detector scale
     as the verified headless Koharu acceptance path.
     """
+    # HighRes always uses its native 1920x1920 network input.  The legacy
+    # cloud-only KOHARU_SHAPE override must not silently change that model.
+    resolved = discovered_model_path("koharu_layout", getattr(cfg, "koharu_layout_model_path", None))
+    if resolved is not None and is_highres(resolved):
+        return 1920
     base = int(getattr(cfg, "koharu_layout_shape", 1152) or 1152)
     raw = str(os.environ.get("KOHARU_SHAPE", "") or "").strip()
     if not raw:
@@ -90,7 +122,10 @@ def _model_revision_token(cfg: BubbleConfig) -> str:
         q = p / name
         try:
             st = q.stat()
-            parts.append(f"{name}:{st.st_size}:{st.st_mtime_ns}")
+            parts.append(
+                f"{name}:{st.st_dev}:{st.st_ino}:{st.st_size}:"
+                f"{st.st_mtime_ns}:{st.st_ctime_ns}"
+            )
         except OSError:
             parts.append(f"{name}:missing")
     import hashlib
@@ -107,6 +142,12 @@ def _layout_signature(
 ) -> str:
     cfg = bubble_cfg or BubbleConfig()
     cache_role = _canonical_cache_role(role)
+    resolved_model = discovered_model_path("koharu_layout", getattr(cfg, "koharu_layout_model_path", None))
+    model_variant = (
+        "highres" if resolved_model is not None and is_highres(resolved_model)
+        else "1152" if resolved_model is not None
+        else "missing"
+    )
     payload = {
         'backend': 'koharu_layout',
         'mask_transport': 'foreground_png_v1',
@@ -125,6 +166,11 @@ def _layout_signature(
             'postprocess_downscale_trigger_side': int(getattr(cfg, 'koharu_layout_postprocess_downscale_trigger_side', 2048)),
             'device': str(getattr(cfg, 'device', 'auto')),
             'model_path': str(getattr(cfg, 'koharu_layout_model_path', '') or ''),
+            'model_variant': model_variant,
+            'model_revision_token': _model_revision_token(cfg),
+            'active_thresholds': configured_thresholds(str(resolved_model or ''), cfg),
+            'highres_pipeline_revision': 'top-left-cpu-mask-v1',
+            'highres_thresholds': [getattr(cfg, 'koharu_highres_'+name+'_threshold', default) for name,default in zip(('text','sfx','bubble','panel'),(.25,.30,.50,.40))],
             'm6_koharu_weight_fp16_auto': bool(getattr(cfg, 'm6_koharu_weight_fp16_auto', True)),
             # v5 only binds the Koharu-relevant part of the M6 policy. The broad
             # token remains available for unrelated pipeline stages.
@@ -137,12 +183,16 @@ def _layout_signature(
                 return image_stage_signature(image_path, payload)
         except OSError:
             pass
-    return (
-        f"array:foreground_png_v1:{cache_role if legacy else 'shared'}:{_array_signature(image)}:"
-        f"{payload['thresholds']['shape']}:{payload['thresholds']['postprocess_max_side']}:"
-        f"{payload['thresholds']['postprocess_downscale_trigger_side']}:"
-        f"{payload['thresholds']['text']}:{payload['thresholds']['bubble']}:{payload['thresholds']['m6_policy']}"
-    )
+    # In-memory requests need the same model/version/weight/threshold isolation
+    # as on-disk image-stage caches.  Hash the whole detector settings payload
+    # so changing any active class threshold cannot reuse stale detections.
+    import hashlib
+    import json
+    settings = json.dumps(payload['thresholds'], sort_keys=True, ensure_ascii=False, default=str)
+    digest = hashlib.sha256(
+        (_array_signature(image) + "|" + settings).encode("utf-8")
+    ).hexdigest()
+    return f"array:foreground_png_v2:{cache_role if legacy else 'shared'}:{digest}"
 
 
 def collect_koharu_layout_evidence_cached(
@@ -194,9 +244,11 @@ def collect_koharu_layout_evidence_cached(
                         logger.debug('Koharu cache migration write failed role=%s', role, exc_info=True)
                 return cached
 
-    memo = _LAYOUT_EVIDENCE_MEMO.get(signature)
+    with _LAYOUT_EVIDENCE_MEMO_LOCK:
+        memo = _LAYOUT_EVIDENCE_MEMO.get(signature)
+        if memo is not None:
+            _LAYOUT_EVIDENCE_MEMO.move_to_end(signature)
     if memo is not None:
-        _LAYOUT_EVIDENCE_MEMO.move_to_end(signature)
         token = 'hit_memory' if memo.available else 'hit_memory_unavailable'
         _mark_stats(token, origin='memory')
         if stats is not None and not memo.available:
@@ -216,10 +268,7 @@ def collect_koharu_layout_evidence_cached(
         pass
     memo_reason = str((evidence.diagnostics or {}).get('reason') or '')
     if evidence.available or memo_reason == 'runtime_error':
-        _LAYOUT_EVIDENCE_MEMO[signature] = evidence
-        _LAYOUT_EVIDENCE_MEMO.move_to_end(signature)
-        while len(_LAYOUT_EVIDENCE_MEMO) > _LAYOUT_EVIDENCE_MEMO_MAX:
-            _LAYOUT_EVIDENCE_MEMO.popitem(last=False)
+        _remember_layout_evidence(signature, evidence)
     if cache is not None and cache_enabled and image_path is not None and evidence.available and hasattr(cache, 'save_layout_evidence'):
         cache.save_layout_evidence(cache_role, signature, evidence)
     _mark_stats('miss_built' if evidence.available else 'miss_unavailable', origin='inference' if evidence.available else 'none')
@@ -232,6 +281,31 @@ def collect_koharu_layout_evidence_cached(
             if error:
                 stats[f'layout_{role}_error'] = error[:800]
     return evidence
+
+
+def require_reliable_primary_layout(mode: str, evidence: dict, *, trace=None) -> None:
+    """Do not publish a degraded Direct/Hole page after a primary worker crash.
+
+    An available layout with zero detections is valid. A deliberately absent
+    optional model is not a runtime crash. Evict failed memo entries on abort so
+    an explicit retry can really invoke the model again.
+    """
+    if mode not in {"direct_patch", "aligned_overlay_reveal"}:
+        return
+    failed = {role: str((ev.diagnostics or {}).get("error") or "runtime_error")[:800]
+              for role, ev in evidence.items()
+              if ev is not None and not ev.available
+              and (ev.diagnostics or {}).get("reason") == "runtime_error"}
+    if not failed:
+        return
+    with _LAYOUT_EVIDENCE_MEMO_LOCK:
+        for key, ev in list(_LAYOUT_EVIDENCE_MEMO.items()):
+            if not ev.available and (ev.diagnostics or {}).get("reason") == "runtime_error":
+                _LAYOUT_EVIDENCE_MEMO.pop(key, None)
+    if trace is not None:
+        trace.event("primary_layout_runtime_failure", failed_roles=list(failed), errors=failed)
+    raise RuntimeError("Koharu primary layout runtime failure; page not published; retry required: "
+                       + ", ".join(failed) + " | " + " | ".join(failed.values()))
 
 def prepare_page_layout_evidence(
     mode: str,
@@ -560,12 +634,9 @@ def collect_koharu_layout_evidence(
         post_max = min(int(getattr(cfg, "koharu_layout_postprocess_max_side", 1152)), dynamic_shape)
         payload = run_koharu_layout(
             image,
+            **configured_thresholds(str(resolved), cfg),
             model_dir=str(resolved),
             device=str(getattr(cfg, "device", "auto")),
-            text_threshold=float(getattr(cfg, "koharu_layout_text_threshold", 0.25)),
-            sfx_threshold=float(getattr(cfg, "koharu_layout_sfx_threshold", 0.20)),
-            bubble_threshold=float(getattr(cfg, "koharu_layout_bubble_threshold", 0.50)),
-            panel_threshold=float(getattr(cfg, "koharu_layout_panel_threshold", 0.50)),
             shape=dynamic_shape,
             postprocess_max_side=post_max,
             postprocess_downscale_trigger_side=max(int(getattr(cfg, "koharu_layout_postprocess_downscale_trigger_side", 2048)), dynamic_shape),
@@ -658,6 +729,12 @@ def collect_koharu_layout_evidence(
         "model_device": str(payload.get("model_device", "unknown")),
         "input_device": str(payload.get("input_device", "unknown")),
         "fallback_reason": str(payload.get("fallback_reason", "")),
+        "model_variant": str(payload.get("model_variant", "1152")),
+        "preprocessing": payload.get("preprocessing", "legacy_square"),
+        "network_shape": payload.get("network_shape"),
+        "requested_network_shape": payload.get("requested_network_shape"),
+        "mask_postprocess_device": payload.get("mask_postprocess_device"),
+        "duplicates_suppressed": int(payload.get("duplicates_suppressed", 0)),
     }
     return LayoutEvidence(True, "koharu_layout", items, diagnostics)
 

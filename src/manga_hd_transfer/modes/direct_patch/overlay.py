@@ -19,6 +19,7 @@ from .text_transfer import (
     transfer_text_only,
 )
 from .source_clarity import enhance_white_source_patch
+from .ink_integrity import restore_source_backed_pinholes
 
 
 def _gray(image: np.ndarray) -> np.ndarray:
@@ -253,6 +254,7 @@ def build_white_source_overlay(
     white_source_clarity_black_boost: int = 0,
     white_source_clarity_pure_white_floor: int = 248,
     white_source_clarity_min_text_pixels: int = 18,
+    direct_source_ink_pinholes_repair_enabled: bool = True,
     post_structural_restore_enabled: bool = True,
     post_structural_restore_target_dark_max: int = 205,
     post_structural_restore_min_lighten: int = 18,
@@ -263,6 +265,7 @@ def build_white_source_overlay(
     post_structural_restore_fringe_px: int = 1,
     post_structural_restore_fringe_gray_max: int = 238,
     post_structural_restore_text_exclusion_dilate_px: int = 2,
+    return_internal_masks: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Borderless SOURCE overlay with independent TARGET clearing authority.
 
@@ -387,6 +390,13 @@ def build_white_source_overlay(
         if cv2.countNonZero(restored_structural) > 0:
             source_text[restored_structural > 0] = 0
             clear_mask[restored_structural > 0] = 0
+    candidate, ink_integrity_diag = restore_source_backed_pinholes(
+        candidate, source_region, source_text, write_mask,
+        enabled=bool(direct_source_ink_pinholes_repair_enabled),
+    )
+    # SOURCE-like pixels must remain committed even when they happen to be
+    # identical to the Japanese underlay: a later clean-base composition must
+    # not turn coincident CN/JP strokes into transparent white holes.
     changed = (np.any(candidate != target_region, axis=2)).astype(np.uint8) * 255
     # SOURCE placement is still bounded by the write authority.  TARGET-only
     # clearing may legitimately extend beyond it inside the mapped HD container.
@@ -404,6 +414,7 @@ def build_white_source_overlay(
         "clear_diag": clear_diag,
         "target_clear_envelope": clear_env_diag,
         "white_source_clarity": clarity_diag,
+        "source_ink_pinholes": ink_integrity_diag,
         "post_structural_restore": post_restore_diag,
         **full_clear_diag,
         "write_pixels": int(cv2.countNonZero(changed)),
@@ -412,6 +423,12 @@ def build_white_source_overlay(
         "target_text_pixels": int(cv2.countNonZero(tgt_changed)),
         "target_clear_region_pixels": int(cv2.countNonZero(clear_region)),
     }
+    if bool(return_internal_masks):
+        # The returned write mask also contains source pixels, so it cannot
+        # stand in for either of these during semantic QA/merge stages.  Keep
+        # the arrays opt-in because ordinary diagnostics are persisted as JSON.
+        diag["clear_mask"] = clear_mask
+        diag["target_ink_mask"] = tgt_changed
     return candidate, changed, source_text, diag
 
 
@@ -540,6 +557,7 @@ def compose_direct_overlay(
     white_source_clarity_black_boost: int = 0,
     white_source_clarity_pure_white_floor: int = 248,
     white_source_clarity_min_text_pixels: int = 18,
+    direct_source_ink_pinholes_repair_enabled: bool = True,
     post_structural_restore_enabled: bool = True,
     post_structural_restore_target_dark_max: int = 205,
     post_structural_restore_min_lighten: int = 18,
@@ -594,6 +612,7 @@ def compose_direct_overlay(
             white_source_clarity_black_boost=white_source_clarity_black_boost,
             white_source_clarity_pure_white_floor=white_source_clarity_pure_white_floor,
             white_source_clarity_min_text_pixels=white_source_clarity_min_text_pixels,
+            direct_source_ink_pinholes_repair_enabled=direct_source_ink_pinholes_repair_enabled,
             post_structural_restore_enabled=post_structural_restore_enabled,
             post_structural_restore_target_dark_max=post_structural_restore_target_dark_max,
             post_structural_restore_min_lighten=post_structural_restore_min_lighten,

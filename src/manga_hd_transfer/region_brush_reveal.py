@@ -207,6 +207,41 @@ def paint_reveal_stroke_inplace(
     return BrushStrokeDiagnostics(key, bbox, stroke_pixels, changed, limit_mask is not None)
 
 
+def paint_mask_stroke_inplace(
+    mask: np.ndarray,
+    points: Iterable[tuple[int, int] | list[int]],
+    diameter: int,
+    *,
+    erase: bool = False,
+    limit_mask: np.ndarray | None = None,
+) -> BrushStrokeDiagnostics:
+    """Paint or erase an independent manual inpainting authority mask."""
+    if mask.ndim != 2:
+        raise ValueError("repair mask must be a 2D array")
+    if limit_mask is not None and limit_mask.shape != mask.shape:
+        raise ValueError("repair mask limit dimensions differ")
+    pts = _normalise_points(points)
+    bbox = stroke_bbox(mask.shape, pts, diameter)
+    if bbox is None:
+        return BrushStrokeDiagnostics("erase" if erase else "repair", (0, 0, 0, 0), 0, 0, limit_mask is not None)
+    x0, y0, x1, y1 = bbox
+    stroke = _stroke_alpha(mask.shape, pts, diameter, bbox)
+    if limit_mask is not None:
+        stroke = cv2.bitwise_and(stroke, np.asarray(limit_mask[y0:y1, x0:x1], np.uint8))
+    active = stroke > 0
+    pixels = int(np.count_nonzero(active))
+    if pixels <= 0:
+        return BrushStrokeDiagnostics("erase" if erase else "repair", bbox, 0, 0, limit_mask is not None)
+    local = mask[y0:y1, x0:x1]
+    before = local[active].copy()
+    if erase:
+        local[active] = 0
+    else:
+        local[active] = np.maximum(local[active], stroke[active])
+    changed = int(np.count_nonzero(local[active] != before))
+    return BrushStrokeDiagnostics("erase" if erase else "repair", bbox, pixels, changed, limit_mask is not None)
+
+
 def _inward_feather(mask: np.ndarray, feather_px: int) -> np.ndarray:
     binary = (np.asarray(mask, np.uint8) > 0).astype(np.uint8)
     if not np.any(binary):

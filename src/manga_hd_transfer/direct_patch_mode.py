@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from .modes.direct_patch.overlay import classify_target_region, compose_direct_overlay
+from .storage_clone import write_workspace_png
 
 
 @dataclass
@@ -64,12 +65,7 @@ def _imread(path: Path, flags=cv2.IMREAD_COLOR) -> np.ndarray:
 
 
 def _imwrite(path: Path, image: np.ndarray) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    ext = path.suffix.lower() or ".png"
-    ok, encoded = cv2.imencode(ext, image)
-    if not ok:
-        raise RuntimeError(f"Unable to encode image for: {path}")
-    encoded.tofile(str(path))
+    write_workspace_png(path, image, level=9 if image.ndim == 2 else 4)
 
 
 def _polygon_to_mask(shape: Tuple[int, int], polygon: Sequence[Sequence[float]]) -> np.ndarray:

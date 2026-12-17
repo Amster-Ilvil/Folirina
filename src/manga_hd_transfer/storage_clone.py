@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-"""Independent copy-on-write publication for immutable page inputs.
+"""Independent copy-on-write publication for page artifacts.
 
-Page workspaces need their own SOURCE/TARGET copies for offline restore and
-manual review.  Re-encoding an already-PNG input wastes CPU and disk.  Prefer a
-filesystem clone (APFS clonefile / Linux FICLONE), which is independent but
-shares physical blocks until either side changes.  Never use a hardlink to user
-inputs: source edits must not mutate an already-processed workspace.
+Filesystem clones share physical blocks while keeping each file independent.
+This applies to review snapshots, publication mirrors and copies of original
+PNG inputs, including files older renderers may update in place.
 """
 
 import ctypes
@@ -15,6 +13,11 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .io_utils import write_image
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -59,16 +62,15 @@ def _clone_linux(source: Path, destination: Path) -> bool:
         return False
 
 
-def publish_independent_png(source: str | Path, destination: str | Path) -> str | None:
-    """Atomically publish an independent copy of an existing PNG.
-
-    Returns ``reflink``, ``copy`` or ``None`` when the source is not a PNG and
-    the caller should encode its decoded pixels instead.
-    """
+def publish_independent_file(
+    source: str | Path, destination: str | Path, *,
+    clone_only: bool = False, preserve_destination_stat: bool = False,
+) -> str | None:
+    """Publish an independent inode, sharing disk blocks when supported."""
     src = Path(source)
     dst = Path(destination)
-    if not src.is_file() or not _is_png(src):
-        return None
+    if not src.is_file():
+        raise FileNotFoundError(src)
     try:
         if src.resolve() == dst.resolve():
             return "existing"
@@ -83,18 +85,26 @@ def publish_independent_png(source: str | Path, destination: str | Path) -> str 
         cloned = _clone_macos(src, tmp) or _clone_linux(src, tmp)
         method = "reflink" if cloned else "copy"
         if not cloned:
+            if clone_only:
+                return None
             shutil.copyfile(src, tmp)
-        try:
-            with tmp.open("rb") as fh:
-                os.fsync(fh.fileno())
-        except OSError:
-            pass
         # A reflink/copy must be a distinct directory entry/inode, never a hardlink.
         try:
             if os.path.samefile(src, tmp):
+                if clone_only:
+                    return None
                 tmp.unlink(missing_ok=True)
                 shutil.copyfile(src, tmp)
                 method = "copy"
+        except OSError:
+            pass
+        if preserve_destination_stat:
+            shutil.copystat(dst, tmp)
+        else:
+            os.utime(tmp, None)
+        try:
+            with tmp.open("rb") as fh:
+                os.fsync(fh.fileno())
         except OSError:
             pass
         os.replace(tmp, dst)
@@ -104,3 +114,26 @@ def publish_independent_png(source: str | Path, destination: str | Path) -> str 
             tmp.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def publish_independent_png(source: str | Path, destination: str | Path) -> str | None:
+    """Reuse an existing PNG without decoding or encoding it again."""
+    if not _is_png(Path(source)):
+        return None
+    return publish_independent_file(source, destination)
+
+
+def workspace_png_params(level: int) -> list[int]:
+    return [cv2.IMWRITE_PNG_COMPRESSION, max(0, min(9, int(level)))]
+
+
+def write_workspace_png(path: str | Path, image: np.ndarray, *, level: int = 4) -> None:
+    """Store an opaque monochrome page as one channel without changing RGB pixels."""
+    if Path(path).suffix.lower() not in ("", ".png"):
+        write_image(path, image)
+        return
+    if (image.dtype == np.uint8 and image.ndim == 3 and image.shape[2] == 3
+            and np.array_equal(image[..., 0], image[..., 1])
+            and np.array_equal(image[..., 1], image[..., 2])):
+        image = image[..., 0]
+    write_image(path, image, params=workspace_png_params(level))

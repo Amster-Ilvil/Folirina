@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .koharu_highres import configured_thresholds
 
 import json
 import re
@@ -685,10 +686,7 @@ def detect_koharu_layout_bubbles(
     from .vision_runtime import run_koharu_layout
     payload = run_koharu_layout(
         image, model_dir=str(resolved), device=str(cfg.device),
-        text_threshold=float(cfg.koharu_layout_text_threshold),
-        sfx_threshold=float(cfg.koharu_layout_sfx_threshold),
-        bubble_threshold=float(cfg.koharu_layout_bubble_threshold),
-        panel_threshold=float(cfg.koharu_layout_panel_threshold),
+        **configured_thresholds(str(resolved), cfg),
         shape=choose_detector_size("koharu_layout", int(cfg.koharu_layout_shape), image.shape[:2], config=cfg),
     )
     h, w = image.shape[:2]

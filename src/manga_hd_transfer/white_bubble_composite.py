@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .registration_geometry import registration_homography
+from .registration_geometry import registration_homography, normalize_registration_matrix
 from .region_alignment import aligned_source_roi
 
 
@@ -110,6 +110,22 @@ def white_bubble_interior(
     return inner, {**diag, "reason": "verified_white_bubble"}
 
 
+def replacement_white_bubble_interior(target: np.ndarray, bubble: Any) -> tuple[np.ndarray | None, dict]:
+    """One white-paper authority policy for every replacement compositor.
+
+    High-confidence Direct geometry has already bounded the matched container;
+    burst balloons may have an open rim. Keep paper/artwork checks and the inset
+    while avoiding a second flood-enclosure veto for this proven geometry.
+    """
+    row = bubble.to_dict() if hasattr(bubble, "to_dict") else bubble
+    meta = row.get("meta", {}) if isinstance(row, dict) else {}
+    trusted = (isinstance(meta, dict) and meta.get("backend") == "source_direct_container"
+               and float(row.get("confidence", 0) or 0) >= .80)
+    inner, diag = white_bubble_interior(target, bubble, require_enclosed=not trusted)
+    diag["trusted_direct_geometry"] = trusted
+    return inner, diag
+
+
 def verified_white_bubble_mask(target: np.ndarray, bubbles: list, *, inset: int = 3) -> np.ndarray:
     union = np.zeros(target.shape[:2], np.uint8)
     for bubble in bubbles or ():
@@ -181,7 +197,7 @@ def compose_white_bubbles(target: np.ndarray, proposed: np.ndarray, raster_rgba:
             raise ValueError("white bubble foreground dimensions differ")
     rows = []
     for bubble in bubbles or ():
-        inner, diag = white_bubble_interior(target, bubble)
+        inner, diag = replacement_white_bubble_interior(target, bubble)
         if inner is None:
             continue
         if scope is not None:
@@ -533,3 +549,53 @@ def apply_white_bubble_blank_first(
 
 
 __all__ = ["apply_white_bubble_blank_first", "white_bubble_interior", "verified_white_bubble_mask", "compose_white_bubbles"]
+
+
+def compose_registered_white_pairs(source, target, proposed, registration, source_evidence, target_evidence):
+    """Rebuild proven paired white interiors from one registered SOURCE raster.
+
+    A merged automatic region can omit a small individual balloon. Independent
+    bilateral bubble geometry is used here; no OCR, detection rerun or inpainting.
+    """
+    out = proposed.copy()
+    mask = np.zeros(target.shape[:2], np.uint8)
+    diag = {'policy': 'bilateral_white_bubble_single_raster', 'applied': 0, 'regions': []}
+    if (source_evidence is None or target_evidence is None
+            or not source_evidence.available or not target_evidence.available
+            or registration.confidence < .85 or registration.reprojection_error > 2):
+        return out, mask, diag
+    H = normalize_registration_matrix(registration.matrix)
+    h,w = target.shape[:2]
+    aligned = cv2.warpPerspective(source,H,(w,h),flags=cv2.INTER_LINEAR,borderValue=(255,255,255))
+    valid = cv2.warpPerspective(np.full(source.shape[:2],255,np.uint8),H,(w,h),flags=cv2.INTER_NEAREST)
+    gray = cv2.cvtColor(aligned,cv2.COLOR_BGR2GRAY)
+    sat = cv2.cvtColor(aligned,cv2.COLOR_BGR2HSV)[...,1]
+    candidates = [(r,cv2.warpPerspective(r.mask,H,(w,h),flags=cv2.INTER_NEAREST))
+                  for r in source_evidence.by_label('bubble') if r.confidence >= .70]
+    used = set()
+    for row in target_evidence.bubble_instances():
+        if row.confidence < .70: continue
+        ranked = []
+        for i,(src,sm) in enumerate(candidates):
+            if i in used: continue
+            iou = np.count_nonzero((sm>0)&(row.mask>0))/max(1,np.count_nonzero((sm>0)|(row.mask>0)))
+            if iou >= .50: ranked.append((iou,i))
+        if not ranked: continue
+        overlap,index = max(ranked)
+        inner,proof = white_bubble_interior(target,row)
+        if inner is None: continue
+        use = inner > 0
+        if not np.all(valid[use]>0): continue
+        if np.mean(gray[use]>=240)<.68 or np.median(gray[use])<248 or np.percentile(sat[use],95)>15: continue
+        if np.count_nonzero(gray[use]<210)<8: continue
+        # Equal white paper is the only background authority admitted here.
+        # Keep SOURCE gray antialias values; remove near-paper scan wobble.
+        pixels = aligned[use].copy()
+        pixels[pixels.min(axis=1)>=248] = 255
+        out[use] = pixels
+        mask[use] = 255
+        used.add(index)
+        diag['regions'].append({'target_id':row.id,'source_id':index,'iou':float(overlap),
+                                'bbox':list(cv2.boundingRect(inner)), 'pixels':int(use.sum())})
+    diag['applied'] = len(diag['regions'])
+    return out,mask,diag

@@ -9,13 +9,14 @@ from typing import Any
 
 import cv2
 import numpy as np
+from shiboken6 import isValid
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QDialog, QFormLayout, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
-    QSizePolicy, QSplitter, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QColorDialog, QDialog, QFormLayout, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QFileDialog,
+    QSizePolicy, QSplitter, QVBoxLayout, QWidget, QStackedWidget,
 )
 from .gui_toast import notify
 from .config import PipelineConfig
@@ -23,7 +24,7 @@ from .gui_workers import PageActionWorker
 from .gui_components import _configure_responsive_dialog, StableComboBox, StableSpinBox, StableSlider
 from .region_workspace_state import RegionWorkspaceLinkState, selection_signature
 from .region_brush_reveal import (
-    stroke_bbox as brush_stroke_bbox, paint_reveal_stroke_inplace, compose_reveal_patch,
+    stroke_bbox as brush_stroke_bbox, paint_reveal_stroke_inplace, paint_mask_stroke_inplace, compose_reveal_patch,
     mask_bbox as brush_mask_bbox, mask_counts as brush_mask_counts,
 )
 from .region_selection import project_selection_spec
@@ -43,9 +44,6 @@ def _manual_effect_ops_for_mode(mode: str):
     key = str(mode or "").strip().lower()
     if key == "mask_replace":
         from .modes.mask_replace import open_text_manual as ops
-        return ops
-    if key == "hybrid":
-        from .modes.hybrid import open_text_manual as ops
         return ops
     from . import manual_effect as ops
     return ops
@@ -93,10 +91,15 @@ class RegionCompositeDialog(QDialog):
     _TOOLS = [
         ("直接贴图", "region_direct_patch", "把已配准 SOURCE 像素直接写入选区；适合两版画面完全一致的局部。"),
         ("精准蒙版", "region_precise_mask", "只清 TARGET 日文字形并迁移 SOURCE 中文原字形；现在只计算选区周边 ROI，不再为一个小框重跑整页。"),
-        ("挖孔揭示", "region_hole_reveal", "把选区内部揭示为已配准 SOURCE；可向内缩保护气泡/文本框边线。"),
-        ("透明文字", "region_transparent", "只迁移 SOURCE 中文笔画差量，尽量保留 TARGET 彩图、肤色和背景纹理。"),
+        ("挖孔揭示", "region_hole_reveal", "框住中日文字并留一点底纹，边缘羽化只混合匹配的背景。"),
+        ("透明文字", "region_transparent", "只在中文版字形及描边处打透明洞；背景修补请单独使用 LaMa。"),
         ("白底气泡", "region_white_bubble", "框选白底气泡：先把完整气泡内区清成纯白，再显示配准后的中文笔画；保留气泡边框。"),
         ("OCR / 排字", "region_ocr", "只 OCR 当前选区；可修改中文、方向、字号、断句和排版后再应用。"),
+        ("跨底保字", "region_review_cross_tone", "框一次，分别核对中文保留和日文清除；加减笔可修正，不移动或重排原字。"),
+        ("窄孔 + LaMa", "region_review_hole_lama", "独立选择中日文字，窄孔透出中文并清除旧字。"),
+        ("极性清底 / 字形", "region_review_glyph_polar", "白底吸附、独立清底、字芯点选和 SOURCE 排除。"),
+        ("残笔点修 / 锁定", "region_review_spot", "点选残笔，锁定正确字形，取样或匹配高清背景。"),
+        ("中文字形迁移", "region_review_ink", "仅迁移人工确认的中文前景，不清底。"),
     ]
 
     def __init__(self, page_dir: str|Path, source_path: str|Path, target_path: str|Path,
@@ -117,7 +120,10 @@ class RegionCompositeDialog(QDialog):
         self._ocr_request_signature=""
         self._commit_worker=None
         self._pending_repair_preview=None
+        self._verified_paths=None
+        self._verified_proof=None
         self._lama_repair_active=False
+        self._special_review=None
         self._embedded=False
         self._closing=False
         self._discard_confirmed=False
@@ -198,8 +204,15 @@ class RegionCompositeDialog(QDialog):
         bh,bw=self._brush_base.shape[:2]
         self._brush_transparent=np.zeros((bh,bw),np.uint8); self._brush_hole=np.zeros((bh,bw),np.uint8)
         self._brush_restore=np.zeros((bh,bw),np.uint8)
+        # LaMa owns a separate selection mask/history. It never borrows the
+        # transparent/hole brush buffers or reads the aligned SOURCE layer.
+        self._lama_repair_mask=np.zeros((bh,bw),np.uint8)
+        self._lama_history=[]; self._lama_redo_stack=[]; self._lama_stroke_before={}
         self._brush_history=[]; self._brush_redo_stack=[]; self._brush_stroke_before={}; self._brush_stroke_tiles=set()
         self._brush_preview_items={}; self._brush_source_tile_cache={}; self._brush_tile_size=256
+        # Shared Koharu SOURCE-glyph alpha used by both transparent brush and
+        # transparent shape selections. Filled lazily on the preview worker.
+        self._brush_cn_glyph_mask=None
         # Inpainting and inward feathering need pixels *outside* a tile. Without
         # this halo a character crossing x=256 gets a new artificial feather
         # boundary, and the submitted (cropped) patch disagrees with preview.
@@ -244,6 +257,13 @@ class RegionCompositeDialog(QDialog):
         tool_panel=QFrame(); tool_panel.setObjectName("selectionPanel")
         tp=QVBoxLayout(tool_panel); tp.setContentsMargins(8,7,8,7); tp.setSpacing(5)
         tools_head=QLabel("② 区域处理工具"); tools_head.setObjectName("sectionTitle"); tp.addWidget(tools_head)
+        self.verified_assets_btn=QPushButton("载入透明导出和回传图")
+        self.verified_preview_btn=QPushButton("一键预览回贴")
+        self.verified_preview_btn.setObjectName("softPrimary")
+        self.verified_assets_btn.clicked.connect(self._choose_verified_reveal)
+        self.verified_preview_btn.clicked.connect(self._preview_verified_reveal)
+        tp.addWidget(self.verified_assets_btn)
+        tp.addWidget(self.verified_preview_btn)
         tools_widget=QWidget(); tg=QGridLayout(tools_widget); tg.setContentsMargins(0,0,0,0); tg.setHorizontalSpacing(5); tg.setVerticalSpacing(5)
         self.tool_group=QButtonGroup(self); self.tool_group.setExclusive(True); self.tool_buttons=[]
         for i,(label,key,_hint) in enumerate(self._TOOLS):
@@ -306,15 +326,18 @@ class RegionCompositeDialog(QDialog):
         brush_actions=QGridLayout(); brush_actions.setHorizontalSpacing(5); brush_actions.setVerticalSpacing(5)
         self.brush_undo_btn=QPushButton("撤销一笔"); self.brush_redo_btn=QPushButton("重做一笔"); self.brush_clear_btn=QPushButton("清空本次涂抹")
         brush_actions.addWidget(self.brush_undo_btn,0,0); brush_actions.addWidget(self.brush_redo_btn,0,1); brush_actions.addWidget(self.brush_clear_btn,1,0,1,2); brush_actions.setColumnStretch(0,1); brush_actions.setColumnStretch(1,1); bp.addLayout(brush_actions)
+        self.solid_paint_btn=QPushButton("纯色清理 · 手动/自动")
+        self.solid_paint_btn.clicked.connect(self._open_solid_paint)
+        bp.addWidget(self.solid_paint_btn)
         self.brush_repair_btn=QPushButton("去字白边并修补背景 · LaMa")
         self.brush_repair_btn.setCheckable(True)
-        self.brush_repair_btn.setToolTip("框选或涂抹残留白边，后台用已有 LaMa 修复完整选区并先显示预览。确认后应用，也可取消；不下载模型，不改选区外画面。")
+        self.brush_repair_btn.setToolTip("独立的背景修复工具：框选或涂抹要修补的区域，后台使用本机 LaMa 并先显示预览。与透明揭示分开保存；不下载模型，不改选区外画面。")
         self.brush_repair_btn.clicked.connect(self._repair_outlined_background)
         bp.addWidget(self.brush_repair_btn)
         self.cancel_repair_preview_btn=QPushButton("取消修复预览")
         self.cancel_repair_preview_btn.clicked.connect(self._cancel_repair_preview)
         self.cancel_repair_preview_btn.hide(); bp.addWidget(self.cancel_repair_preview_btn)
-        self.brush_status=QLabel("尚未涂抹 · 选择“透明揭示”或“挖孔揭示”后直接在中间画布操作")
+        self.brush_status=QLabel("透明揭示、挖孔揭示和 LaMa 背景修补各自独立；先选工具，再在中间画布操作")
         self.brush_status.setObjectName("hint"); self.brush_status.setWordWrap(True); self.brush_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); bp.addWidget(self.brush_status)
         ip.addWidget(brush_panel); ip.addStretch(1)
         inspector_scroll.setWidget(inspector_host)
@@ -442,8 +465,13 @@ class RegionCompositeDialog(QDialog):
     def _pending_brush_pixels(self)->int:
         if not hasattr(self,"_brush_transparent"):
             return 0
+        if self._lama_repair_active:
+            return int(cv2.countNonZero(self._lama_repair_mask))
         self._update_dirty_brush_counts()
         return int(self._brush_counts["union_pixels"])
+
+    def _pending_lama_pixels(self)->int:
+        return int(cv2.countNonZero(self._lama_repair_mask)) if hasattr(self,"_lama_repair_mask") else 0
 
     def _invalidate_ocr_binding(self, *, keep_user_text:bool=False):
         self._ocr_payload={}; self._link_state.clear_ocr()
@@ -471,8 +499,12 @@ class RegionCompositeDialog(QDialog):
 
     def _update_region_action_state(self):
         if not hasattr(self,"apply_btn"): return
+        if hasattr(self,'verified_preview_btn'):
+            self.verified_assets_btn.setEnabled(not self._link_state.applying)
+            self.verified_preview_btn.setEnabled(bool(self._verified_paths) and bool(self.target_view.box())
+                                                and not self._link_state.applying)
         if self._pending_repair_preview is not None:
-            self.apply_btn.setText("应用修复预览")
+            self.apply_btn.setText("确认回贴" if self._pending_repair_preview[0].get("_verified_guard") is not None else "应用修复预览")
             self.apply_btn.setEnabled(not self._link_state.applying)
             return
         valid_selection=len(self.target_view.box())==4 and bool(selection_signature(self.target_view.selection_spec()))
@@ -488,7 +520,7 @@ class RegionCompositeDialog(QDialog):
         if self._link_state.active_family=="brush":
             self.apply_btn.setText("提交当前涂抹揭示" if pending else "先在画布涂抹")
         else:
-            self.apply_btn.setText("应用当前工具到选区" if valid_selection else "先建立选区")
+            self.apply_btn.setText(("打开跨底保字" if self._tool_key()=="region_review_cross_tone" else "应用当前工具到选区") if valid_selection else "先建立选区")
 
     def _shape_changed(self,*_):
         self._activate_selection_interaction(restore_region_tool=True)
@@ -509,15 +541,14 @@ class RegionCompositeDialog(QDialog):
     def _tool_key(self)->str: return self._checked_property(self.tool_group,"regionTool","region_precise_mask")
 
     def _tool_changed(self,*_):
-        self._lama_repair_active=False
-        if hasattr(self,'brush_repair_btn'): self.brush_repair_btn.setChecked(False)
+        self._deactivate_lama_repair()
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         key=self._tool_key(); self._link_state.activate_region(key)
         self._activate_selection_interaction(restore_region_tool=False)
         hints={k:h for _l,k,h in self._TOOLS}; self.tool_hint.setText(hints.get(key,""))
         is_ocr=key=="region_ocr"; self.ocr_box.setVisible(is_ocr); self.performance_hint.setVisible(key=="region_precise_mask")
         self.inset.setEnabled(key in {"region_hole_reveal", "region_white_bubble"})
-        self.feather.setEnabled(key in {"region_direct_patch","region_hole_reveal","region_transparent"})
+        self.feather.setEnabled(key in {"region_direct_patch","region_hole_reveal"})
         offsets=key!="region_ocr"; self.offset_x.setEnabled(offsets); self.offset_y.setEnabled(offsets)
         if key=="region_hole_reveal" and self.feather.value()==0: self.feather.setValue(1)
         self._trace_region("region_tool_activated",{"tool":key,"selection_bbox":self.target_view.box()})
@@ -540,12 +571,19 @@ class RegionCompositeDialog(QDialog):
             self._set_group_value(self.tool_group,self.tool_buttons,"regionTool",key)
         self._update_region_action_state()
 
+    def _deactivate_lama_repair(self):
+        if not getattr(self,"_lama_repair_active",False):return
+        ys,xs=np.where(self._lama_repair_mask>0)
+        keys=self._tiles_for_bbox([int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)]) if len(xs) else set()
+        self._lama_repair_active=False
+        if hasattr(self,"brush_repair_btn"):self.brush_repair_btn.setChecked(False)
+        if keys:self._refresh_brush_tiles(keys)
+
     def _brush_mode_key(self)->str:
         return self._checked_property(self.brush_group,"brushRevealMode","transparent")
 
     def _brush_mode_changed(self,*_):
-        self._lama_repair_active=False
-        self.brush_repair_btn.setChecked(False)
+        self._deactivate_lama_repair()
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         key=self._brush_mode_key(); self._link_state.activate_brush(key)
         self._brush_interaction=True
@@ -558,7 +596,7 @@ class RegionCompositeDialog(QDialog):
         self.target_view.set_interaction_mode("brush")
         self.target_view.set_brush_size(int(self.brush_size.value()))
         names={"transparent":"透明揭示","hole":"挖孔揭示","restore":"恢复日文"}
-        safety={"transparent":"仅揭示笔触内黑灰文字候选；过滤 SOURCE 纸色和彩色内容，不自动扩展气泡", "hole":"完整揭示 SOURCE，包含背景和图案", "restore":"恢复笔触内的原始日文图"}
+        safety={"transparent":"仅在笔迹覆盖的 Koharu 中文字形（含可信描边）处透明；与透明选框同规则，不带入 SOURCE 纸面背景", "hole":"完整揭示 SOURCE，包含背景和图案", "restore":"恢复笔触内的原始日文图"}
         self.selection_status.setText(f"涂抹模式 · {names.get(key,key)} · {safety.get(key,'')} · 右键恢复，中键平移")
         self._trace_region("region_brush_activated",{"brush_mode":key,"selection_bbox":self.target_view.box()})
         self._update_brush_controls(); self._update_region_action_state()
@@ -588,6 +626,12 @@ class RegionCompositeDialog(QDialog):
             self._brush_stroke_before[key]=(self._brush_transparent[y0:y1,x0:x1].copy(),self._brush_hole[y0:y1,x0:x1].copy(),self._brush_restore[y0:y1,x0:x1].copy())
             self._brush_stroke_tiles.add(key)
 
+    def _remember_lama_before_tiles(self,keys):
+        for key in keys:
+            if key in self._lama_stroke_before: continue
+            x0,y0,x1,y1=self._tile_bounds(key)
+            self._lama_stroke_before[key]=self._lama_repair_mask[y0:y1,x0:x1].copy()
+
     def _source_tile(self,key):
         dx=int(self.offset_x.value()); dy=int(self.offset_y.value()); cache_key=(int(key[0]),int(key[1]),dx,dy)
         cached=self._brush_source_tile_cache.get(cache_key)
@@ -601,7 +645,8 @@ class RegionCompositeDialog(QDialog):
         x0,y0,x1,y1=self._tile_bounds(key)
         tr=self._brush_transparent[y0:y1,x0:x1]; ho=self._brush_hole[y0:y1,x0:x1]
         restore=self._brush_restore[y0:y1,x0:x1]
-        alpha_present=bool(np.any(tr>0) or np.any(ho>0) or np.any(restore>0))
+        lama=self._lama_repair_mask[y0:y1,x0:x1]
+        alpha_present=bool(np.any(lama>0)) if self._lama_repair_active else bool(np.any(tr>0) or np.any(ho>0) or np.any(restore>0))
         item=self._brush_preview_items.get(key)
         if not alpha_present:
             if item is not None:
@@ -611,7 +656,7 @@ class RegionCompositeDialog(QDialog):
             return
         base=self._brush_base[y0:y1,x0:x1]
         if self._lama_repair_active:
-            preview=base.copy();active=(np.maximum.reduce([tr,ho,restore])>0)
+            preview=base.copy();active=lama>0
             preview[active]=np.rint(base[active].astype(np.float32)*.55+np.array([210,60,220])*.45).astype(np.uint8)
         else:
             under=self._source_tile(key)
@@ -624,6 +669,11 @@ class RegionCompositeDialog(QDialog):
         item.setPos(x0,y0)
 
     def _update_dirty_brush_counts(self):
+        if self._lama_repair_active:
+            # Keep LaMa's authority accounting separate from transparent brush
+            # counts; a LaMa stroke must never appear as a transparency stroke.
+            self._lama_pending_count=int(cv2.countNonZero(self._lama_repair_mask))
+            return
         keys = set(self._brush_count_dirty)
         self._brush_count_dirty.clear()
         for key in keys:
@@ -674,15 +724,42 @@ class RegionCompositeDialog(QDialog):
         source=self._brush_source; project=self.project; shape=self._brush_base.shape[:2]
         dx=int(self.offset_x.value()); dy=int(self.offset_y.value())
         feather=int(self.brush_feather.value()); opacity=float(self.brush_opacity.value())/100.0
+        config=self.config.model_copy(deep=True); page_dir=self.page_dir
+        target_image=self._brush_target
+        cached_glyph_mask=(self._brush_cn_glyph_mask.copy()
+                           if self._brush_cn_glyph_mask is not None else None)
         cached={key:self._brush_source_tile_cache.get((key[0],key[1],dx,dy,tuple(ext))) for key,_,_,ext,*_ in snapshots}
         def render():
             rows=[]
+            glyph_mask=cached_glyph_mask
+            if glyph_mask is None and any(np.any(item[5]) for item in snapshots):
+                from .transparent_glyph_reveal import build_cn_glyph_only_plan
+                plan, _policy=build_cn_glyph_only_plan(
+                    source, target_image, project, config, page_dir=page_dir,
+                    source_offset_x=dx, source_offset_y=dy,
+                )
+                if not plan.accepted:
+                    raise ValueError(f"透明涂抹无法取得与选框相同的中文文字蒙版：{plan.reason}")
+                glyph_mask=plan.clear_mask.copy()
             for key,version,roi,extended,base,tr,ho,target,white,restore,text_mask in snapshots:
                 if not np.any(tr) and not np.any(ho) and not np.any(restore):
                     rows.append((key,version,roi,None,None)); continue
                 under=cached[key]
                 if under is None:
                     under,_identity=_aligned_source_roi(source,shape,project,extended,source_offset_x=dx,source_offset_y=dy)
+                if np.any(tr):
+                    from .transparent_glyph_reveal import render_cn_glyph_only_patch
+                    xa,ya,xb,yb=extended
+                    glyph=glyph_mask[ya:yb,xa:xb].copy()
+                    glyph[tr==0]=0
+                    local,_patch=render_cn_glyph_only_patch(
+                        base,under,glyph,hole_mask=ho,restore_mask=restore,
+                        target_bgr=target,
+                    )
+                    x0,y0,x1,y1=roi
+                    preview=local[y0-ya:y1-ya,x0-xa:x1-xa]
+                    rows.append((key,version,roi,cv2.cvtColor(preview,cv2.COLOR_BGR2RGB),under,extended,glyph_mask))
+                    continue
                 # The expanded tile can be 300x300, while one pen segment is
                 # often only 10-40px wide. Compose its active brush footprint
                 # plus halo instead of the entire expanded square.
@@ -703,15 +780,18 @@ class RegionCompositeDialog(QDialog):
                 x0,y0,x1,y1=roi; xa,ya,_,_=extended
                 preview=preview[y0-ya:y1-ya,x0-xa:x1-xa]
                 rows.append((key,version,roi,cv2.cvtColor(preview,cv2.COLOR_BGR2RGB),under,extended))
-            return rows
+            return rows,glyph_mask
         worker=PageActionWorker("区域画笔预览",render,parent=self); self._preview_worker=worker
-        def done(rows):
+        def done(payload):
             if epoch!=self._preview_epoch: return
+            rows,glyph_mask=payload
+            if glyph_mask is not None:
+                self._brush_cn_glyph_mask=glyph_mask
             for result in rows:
                 key,version,roi,rgb,under,*extra=result
                 # Alignment is independent of the mask version. Keep it even
                 # when another pen segment arrived during rendering.
-                if extra: self._brush_source_tile_cache[(key[0],key[1],dx,dy,tuple(extra[0]))]=under
+                if extra and isinstance(extra[0],tuple): self._brush_source_tile_cache[(key[0],key[1],dx,dy,tuple(extra[0]))]=under
                 # Show intermediate frames during a live stroke; otherwise a
                 # continuously changing tile never publishes until mouse-up.
                 if self._preview_versions.get(key)!=version and not self._brush_stroke_tiles: continue
@@ -744,11 +824,13 @@ class RegionCompositeDialog(QDialog):
     def _brush_alignment_changed(self):
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         if not hasattr(self,"_brush_source_tile_cache"): return
+        self._brush_cn_glyph_mask=None
         self._brush_source_tile_cache.clear(); self._refresh_all_brush_tiles()
 
     def _brush_stroke_started(self,payload):
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         self._brush_stroke_before={}; self._brush_stroke_tiles=set()
+        self._lama_stroke_before={}
 
     def _brush_stroke_segment(self,payload):
         if self._link_state.applying: return
@@ -756,6 +838,22 @@ class RegionCompositeDialog(QDialog):
         start=list((payload or {}).get("from") or []); end=list((payload or {}).get("to") or [])
         if len(start)!=2 or len(end)!=2: return
         diameter=int((payload or {}).get("brush_size") or self.brush_size.value())
+        if self._lama_repair_active:
+            candidate=brush_stroke_bbox(self._lama_repair_mask.shape,[start,end],diameter)
+            keys=self._tiles_for_bbox(candidate); self._remember_lama_before_tiles(keys)
+            limit=None
+            if self.brush_limit_selection.isChecked():
+                if len(self.target_view.box())!=4:
+                    self.brush_status.setText("已启用“仅在当前选区内涂抹”，但当前没有选区。先建立选区或关闭限制。")
+                    return
+                limit=self.target_view._selection_mask
+            diag=paint_mask_stroke_inplace(
+                self._lama_repair_mask,[start,end],diameter,
+                erase=bool((payload or {}).get("right")),limit_mask=limit,
+            )
+            if diag.changed_pixels>0:
+                self._refresh_brush_tiles(self._tiles_for_bbox(self._halo_bounds(diag.bbox)))
+            return
         candidate=brush_stroke_bbox(self._brush_transparent.shape,[start,end],diameter)
         keys=self._tiles_for_bbox(candidate); self._remember_before_tiles(keys)
         limit=None
@@ -776,6 +874,20 @@ class RegionCompositeDialog(QDialog):
             self._refresh_brush_tiles(dirty)
 
     def _brush_stroke_finished(self):
+        if self._lama_repair_active:
+            entries=[]; changed_keys=set()
+            for key,before in sorted(self._lama_stroke_before.items()):
+                x0,y0,x1,y1=self._tile_bounds(key)
+                after=self._lama_repair_mask[y0:y1,x0:x1].copy()
+                if np.array_equal(before,after): continue
+                entries.append((key,before,after)); changed_keys.add(key)
+            self._lama_stroke_before={}
+            if entries:
+                self._lama_history.append(entries)
+                if len(self._lama_history)>100:self._lama_history=self._lama_history[-100:]
+                self._lama_redo_stack.clear()
+            self._refresh_brush_tiles(changed_keys)
+            return
         entries=[]; changed_keys=set()
         for key in sorted(self._brush_stroke_tiles):
             before=self._brush_stroke_before.get(key)
@@ -798,24 +910,49 @@ class RegionCompositeDialog(QDialog):
         keys=set()
         for key,before,changed in record:
             x0,y0,x1,y1=self._tile_bounds(key)
-            for mask,value in zip((self._brush_transparent,self._brush_hole,self._brush_restore),changed if after else before):
-                mask[y0:y1,x0:x1]=value
+            if self._lama_repair_active:
+                self._lama_repair_mask[y0:y1,x0:x1]=changed if after else before
+            else:
+                for mask,value in zip((self._brush_transparent,self._brush_hole,self._brush_restore),changed if after else before):
+                    mask[y0:y1,x0:x1]=value
             keys.update(self._tiles_for_bbox(self._halo_bounds((x0,y0,x1,y1))))
         self._refresh_brush_tiles(keys)
 
     def _brush_undo(self):
+        if self._lama_repair_active:
+            if not self._lama_history:return
+            if self._pending_repair_preview is not None:self._cancel_repair_preview()
+            record=self._lama_history.pop();self._restore_brush_record(record,False);self._lama_redo_stack.append(record);self._update_brush_controls()
+            return
         if not self._brush_history: return
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         record=self._brush_history.pop(); self._restore_brush_record(record,False); self._brush_redo_stack.append(record); self._update_brush_controls()
         if self._lama_repair_active: self.target_view.clear_selection(emit=True)
 
     def _brush_redo(self):
+        if self._lama_repair_active:
+            if not self._lama_redo_stack:return
+            if self._pending_repair_preview is not None:self._cancel_repair_preview()
+            record=self._lama_redo_stack.pop();self._restore_brush_record(record,True);self._lama_history.append(record);self._update_brush_controls()
+            return
         if not self._brush_redo_stack: return
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         record=self._brush_redo_stack.pop(); self._restore_brush_record(record,True); self._brush_history.append(record); self._update_brush_controls()
 
     def _brush_clear(self):
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
+        if self._lama_repair_active:
+            ys,xs=np.where(self._lama_repair_mask>0)
+            if not len(xs):return
+            box=[int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)]
+            keys=self._tiles_for_bbox(box);records=[]
+            for key in sorted(keys):
+                x0,y0,x1,y1=self._tile_bounds(key);before=self._lama_repair_mask[y0:y1,x0:x1].copy()
+                if not np.any(before):continue
+                records.append((key,before,np.zeros_like(before)));self._lama_repair_mask[y0:y1,x0:x1]=0
+            if records:self._lama_history.append(records);self._lama_redo_stack.clear();self._refresh_brush_tiles(keys)
+            if self.target_view.interaction_mode()=="selection":self.target_view.clear_selection(emit=True)
+            self._update_brush_controls();return
         box=brush_mask_bbox(self._brush_transparent,self._brush_hole,self._brush_restore)
         keys=self._tiles_for_bbox(box)
         if not keys: return
@@ -833,6 +970,11 @@ class RegionCompositeDialog(QDialog):
 
     def _update_brush_controls(self):
         if not hasattr(self,"brush_status"): return
+        if self._lama_repair_active:
+            count=int(getattr(self,"_lama_pending_count",cv2.countNonZero(self._lama_repair_mask)))
+            self.brush_undo_btn.setEnabled(bool(self._lama_history));self.brush_redo_btn.setEnabled(bool(self._lama_redo_stack));self.brush_clear_btn.setEnabled(count>0)
+            self.brush_status.setText(f"LaMa 背景修补 · {count:,} px · 撤销 {len(self._lama_history)} / 重做 {len(self._lama_redo_stack)} · 右键移除修补范围")
+            self._update_region_action_state();return
         counts=self._brush_counts
         self.brush_undo_btn.setEnabled(bool(self._brush_history)); self.brush_redo_btn.setEnabled(bool(self._brush_redo_stack)); self.brush_clear_btn.setEnabled(counts["union_pixels"]>0)
         self.brush_status.setText(f"透明 {counts['transparent_pixels']:,} px · 挖孔 {counts['hole_pixels']:,} px · 恢复 {counts['restore_pixels']:,} px · 撤销 {len(self._brush_history)} / 重做 {len(self._brush_redo_stack)}")
@@ -870,6 +1012,7 @@ class RegionCompositeDialog(QDialog):
             "target":self._brush_target[y0:y1,x0:x1].copy() if self._brush_target is not None else None,
             "white":self._brush_white[y0:y1,x0:x1].copy() if getattr(self,"_brush_white",None) is not None else None,
             "target_text_mask":self._brush_text_mask[y0:y1,x0:x1].copy() if self._brush_text_mask is not None else None,
+            "target_full":self._brush_target,
             "source":self._brush_source,"shape":self._brush_base.shape[:2],"project":copy.deepcopy(self.project),
             "dx":int(self.offset_x.value()),"dy":int(self.offset_y.value()),
             "feather":int(self.brush_feather.value()),"opacity":float(self.brush_opacity.value())/100.0,
@@ -883,6 +1026,30 @@ class RegionCompositeDialog(QDialog):
         tr=snapshot["tr"]; ho=snapshot["ho"]
         under,_identity=_aligned_source_roi(snapshot["source"],snapshot["shape"],snapshot["project"],(x0,y0,x1,y1),source_offset_x=snapshot["dx"],source_offset_y=snapshot["dy"])
         restore=snapshot.get("restore")
+        glyph_pixels=0
+        glyph_policy=False
+        if np.any(tr) and not snapshot.get("repair_outlined_background"):
+            from .transparent_glyph_reveal import build_cn_glyph_only_plan, render_cn_glyph_only_patch
+            plan, _policy=build_cn_glyph_only_plan(
+                snapshot["source"], snapshot["target_full"], snapshot["project"], self.config,
+                page_dir=self.page_dir,
+                source_offset_x=snapshot["dx"], source_offset_y=snapshot["dy"],
+            )
+            if not plan.accepted:
+                raise ValueError(f"透明涂抹无法取得与选框相同的中文文字蒙版：{plan.reason}")
+            xa,ya,xb,yb=box
+            glyph=plan.clear_mask[ya:yb,xa:xb].copy()
+            glyph[tr==0]=0
+            glyph_pixels=int(cv2.countNonZero(glyph))
+            if glyph_pixels<=0 and not np.any(ho) and not np.any(restore):
+                raise ValueError("笔迹范围内没有可信的中文版文字前景；未把底层背景写入结果。请覆盖完整字形或调整配准。")
+            _preview,patch=render_cn_glyph_only_patch(
+                snapshot["base"],under,glyph,hole_mask=ho,restore_mask=restore,
+                target_bgr=snapshot.get("target"),
+            )
+            glyph_policy=True
+        else:
+            patch=None
         repair_diag={}; inpaint=None; outlined_pixels=0
         repair_text_mask=snapshot.get('target_text_mask')
         if snapshot.get("repair_outlined_background"):
@@ -925,7 +1092,8 @@ class RegionCompositeDialog(QDialog):
                 diag.update(smooth)
                 repair_diag.update(diag)
                 return result,diag
-        _preview,patch=compose_reveal_patch(snapshot["base"],under,tr,ho,glyph_scale=min(1.,1152./max(snapshot["shape"])),transparent_feather_px=snapshot["feather"],transparent_opacity=snapshot["opacity"],target_bgr=snapshot["target"],verified_white_mask=snapshot.get("white"),restore_mask=restore,inpaint_callback=inpaint,target_text_mask=repair_text_mask,repair_full_selection=bool(snapshot.get('repair_outlined_background')))
+        if patch is None:
+            _preview,patch=compose_reveal_patch(snapshot["base"],under,tr,ho,glyph_scale=min(1.,1152./max(snapshot["shape"])),transparent_feather_px=snapshot["feather"],transparent_opacity=snapshot["opacity"],target_bgr=snapshot["target"],verified_white_mask=snapshot.get("white"),restore_mask=restore,inpaint_callback=inpaint,target_text_mask=repair_text_mask,repair_full_selection=bool(snapshot.get('repair_outlined_background')))
         if cv2.countNonZero(patch[:,:,3])<=0:
             raise ValueError("笔触内没有可安全揭示的黑灰文字或可清除的日文；长直线和画面内容会被保护。请覆盖完整字形，或使用显式挖孔工具。")
         counts=brush_mask_counts(tr,ho,restore); kinds=[]
@@ -939,6 +1107,8 @@ class RegionCompositeDialog(QDialog):
             "transparent_feather_px":snapshot["feather"],"transparent_opacity":snapshot["opacity"],
             "brush_reveal_kind":"+".join(kinds) if kinds else "none",**counts,
         }
+        if glyph_policy:
+            row.update(transparent_policy="cn_glyph_only", cn_glyph_pixels=glyph_pixels)
         if snapshot.get("repair_outlined_background"):
             row.update(background_repair="lama_manga",outlined_text_pixels=outlined_pixels,
                        background_repair_diagnostics=repair_diag)
@@ -947,60 +1117,63 @@ class RegionCompositeDialog(QDialog):
         return row,union,patch
 
     def _outlined_repair_snapshot(self):
-        if self._pending_brush_pixels():
-            snapshot=self._brush_commit_snapshot(halo=128)
-            snapshot['tr']=np.maximum.reduce([snapshot['tr'],snapshot['ho'],snapshot['restore']])
-            snapshot['ho']=np.zeros_like(snapshot['tr'])
-            snapshot['restore']=np.zeros_like(snapshot['tr'])
+        mask=self._lama_repair_mask.copy()
+        if not np.any(mask):
+            mask=self.target_view._selection_mask.copy()
+        ys,xs=np.where(mask>0)
+        if not len(xs):raise ValueError("请先框选或涂抹修补范围")
+        box=list(self._halo_bounds([xs.min(),ys.min(),xs.max()+1,ys.max()+1],pad=128))
+        x,y,X,Y=box
+        return {"box":box,"mask":mask[y:Y,x:X].copy(),"base":self._brush_base[y:Y,x:X].copy(),
+                "cache_base":self._brush_base.copy() if self._brush_base.shape[0]*self._brush_base.shape[1]<=16000000 else None,
+                "cache_mask":mask,
+                "lama_model_path":self.config.inpainting.lama_model_path,"_session_kind":"lama",
+                "tr":mask[y:Y,x:X].copy(),"ho":np.zeros((Y-y,X-x),np.uint8),"restore":np.zeros((Y-y,X-x),np.uint8)}
+
+    def _build_lama_repair_commit(self,snapshot):
+        import uuid
+        from .lama_manga_runtime import inpaint_koharu_text
+        mask=(snapshot["mask"]>0).astype(np.uint8)*255
+        base = snapshot.get("cache_base")
+        if base is not None:
+            from .incremental_repair import IncrementalRepair
+            from .lama_manga_runtime import status
+            if getattr(self, "_incremental_lama", None) is None:
+                self._incremental_lama = IncrementalRepair()
+            model = status(snapshot.get("lama_model_path")).model_path
+            state = model.stat() if model and model.exists() else None
+            token = (str(self.page_dir.resolve()), str(model),
+                     (state.st_size,state.st_mtime_ns,state.st_ctime_ns) if state else None)
+            full,diag = self._incremental_lama.render(base,snapshot["cache_mask"],token,
+                lambda image, m: inpaint_koharu_text(image,m,model_path=snapshot.get("lama_model_path")))
+            x,y,X,Y=snapshot["box"]
+            repaired=full[y:Y,x:X]
         else:
-            box=list(self.target_view.box() or [])
-            if len(box)!=4:
-                raise ValueError("请先框选白描边文字，或用透明画笔涂抹要修补的位置。")
-            from .region_selection import selection_mask_from_row
-            selection=selection_mask_from_row({"target_bbox":box,"selection_spec":self.target_view.selection_spec()},self._brush_base.shape[:2])
-            xa,ya,xb,yb=self._halo_bounds(box,pad=128)
-            tr=selection[ya:yb,xa:xb].copy(); zero=np.zeros_like(tr)
-            snapshot={"box":[xa,ya,xb,yb],"tr":tr,"ho":zero,"restore":zero.copy(),
-                "base":self._brush_base[ya:yb,xa:xb].copy(),
-                "target":self._brush_target[ya:yb,xa:xb].copy(),
-                "white":self._brush_white[ya:yb,xa:xb].copy() if self._brush_white is not None else None,
-                "target_text_mask":self._brush_text_mask[ya:yb,xa:xb].copy() if self._brush_text_mask is not None else None,
-                "source":self._brush_source,"shape":self._brush_base.shape[:2],"project":copy.deepcopy(self.project),
-                "dx":int(self.offset_x.value()),"dy":int(self.offset_y.value()),
-                "feather":int(self.brush_feather.value()),"opacity":float(self.brush_opacity.value())/100.,
-                "diameter":int(self.brush_size.value())}
-        snapshot["repair_outlined_background"]=True
-        snapshot["lama_model_path"]=self.config.inpainting.lama_model_path
-        snapshot['bubble_config']=self.config.bubbles.model_dump()
-        return snapshot
+            repaired,diag=inpaint_koharu_text(snapshot["base"],mask,model_path=snapshot.get("lama_model_path"))
+        patch=np.dstack((repaired,mask))
+        row={"id":"region-lama-"+uuid.uuid4().hex[:10],"enabled":True,"mode":"region_lama_repair",
+             "tool_kind":"region_lama_repair","target_bbox":snapshot["box"],"reveal_patch_bbox":snapshot["box"],
+             "background_repair":"lama_manga","background_repair_diagnostics":diag}
+        return row,mask,patch
 
     def _activate_lama_repair(self):
-        """Adopt the existing footprint as repair strokes, without losing undo."""
+        """Enter the independent LaMa tool without borrowing reveal-brush state."""
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         input_mode=self.target_view.interaction_mode()
-        if input_mode=='brush':
-            self._set_group_value(self.brush_group,self.brush_buttons,'brushRevealMode','transparent')
-            self._brush_mode_changed()
-        else:
+        if input_mode!='brush':
             self._activate_selection_interaction(restore_region_tool=False)
-            self._set_group_value(self.tool_group,self.tool_buttons,'regionTool',None)
+            self._brush_interaction=False
+        else:
+            self._brush_interaction=True
+            self._uncheck_brush_buttons()
+            self._set_group_value(self.tool_group,self.tool_buttons,"regionTool",None)
         self._lama_repair_active=True;self.brush_repair_btn.setChecked(True)
         self._preview_epoch+=1;self._preview_timer.stop();self._preview_dirty.clear()
-        box=brush_mask_bbox(self._brush_transparent,self._brush_hole,self._brush_restore)
-        records=[];keys=self._tiles_for_bbox(box)
-        for key in sorted(keys):
-            x0,y0,x1,y1=self._tile_bounds(key)
-            before=tuple(mask[y0:y1,x0:x1].copy() for mask in (self._brush_transparent,self._brush_hole,self._brush_restore))
-            if not (np.any(before[1]) or np.any(before[2])): continue
-            merged=np.maximum.reduce(before)
-            after=(merged,np.zeros_like(merged),np.zeros_like(merged))
-            for mask,value in zip((self._brush_transparent,self._brush_hole,self._brush_restore),after):
-                mask[y0:y1,x0:x1]=value
-            records.append((key,before,after))
-        if records:
-            self._brush_history.append(records);self._brush_redo_stack.clear()
+        ys,xs=np.where(self._lama_repair_mask>0)
+        keys=self._tiles_for_bbox([int(xs.min()),int(ys.min()),int(xs.max()+1),int(ys.max()+1)]) if len(xs) else set()
         if keys:self._refresh_brush_tiles(keys)
         if input_mode=='selection':self._lama_selection_finished(self.target_view.selection_spec())
+        self.selection_status.setText("LaMa 背景修补已单独启用 · 框选或涂抹要修补的区域，再预览；不使用透明揭示或中文 SOURCE")
         self._update_region_action_state()
 
     def _lama_selection_finished(self,spec):
@@ -1011,13 +1184,13 @@ class RegionCompositeDialog(QDialog):
         records=[];keys=self._tiles_for_bbox(box)
         for key in sorted(keys):
             x0,y0,x1,y1=self._tile_bounds(key)
-            before=tuple(m[y0:y1,x0:x1].copy() for m in (self._brush_transparent,self._brush_hole,self._brush_restore))
-            merged=np.maximum(before[0],selection[y0:y1,x0:x1])
-            if np.array_equal(merged,before[0]):continue
-            after=(merged,before[1],before[2]);self._brush_transparent[y0:y1,x0:x1]=merged
+            before=self._lama_repair_mask[y0:y1,x0:x1].copy()
+            merged=np.maximum(before,selection[y0:y1,x0:x1])
+            if np.array_equal(merged,before):continue
+            after=merged.copy();self._lama_repair_mask[y0:y1,x0:x1]=merged
             records.append((key,before,after))
         if records:
-            self._brush_history.append(records);self._brush_redo_stack.clear();self._refresh_brush_tiles(keys)
+            self._lama_history.append(records);self._lama_redo_stack.clear();self._refresh_brush_tiles(keys)
             # Repair selections use a cheap tint, so show the completed range
             # immediately instead of waiting for the ordinary brush debounce.
             self._flush_brush_preview()
@@ -1037,12 +1210,16 @@ class RegionCompositeDialog(QDialog):
         # stroke finishes while the background task is running.
         self._preview_epoch+=1;self._preview_dirty.clear();self._preview_timer.stop()
         self._clear_brush_preview_items()
+        repair_version=(str(self.page_dir.resolve()),self._preview_epoch)
         self._link_state.applying=True
         self.target_view.setEnabled(False); self._region_inspector.setEnabled(False)
         self.apply_btn.setText("后台 LaMa 预览…"); self.apply_btn.setEnabled(False)
-        worker=PageActionWorker("LaMa 修复预览",lambda:self._build_brush_commit(snapshot),parent=self)
+        worker=PageActionWorker("LaMa 修复预览",lambda:self._build_lama_repair_commit(snapshot),parent=self)
         self._commit_worker=worker
         def done(payload):
+            from .incremental_repair import preview_is_current
+            if not preview_is_current(repair_version,str(self.page_dir.resolve()),self._preview_epoch,self._closing):
+                return
             row,reveal,patch=payload
             # Detector evidence belongs to the unchanged original TARGET.
             # Keep it across repairs: a later small selection may contain only
@@ -1075,11 +1252,88 @@ class RegionCompositeDialog(QDialog):
         worker.done.connect(done, Qt.ConnectionType.QueuedConnection);worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection);worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(worker.deleteLater);worker.start()
 
+    def _choose_verified_reveal(self):
+        if self._link_state.applying or self._pending_brush_pixels() or self._pending_lama_pixels():
+            self.selection_status.setText("请先提交或取消正在处理的笔触。")
+            return
+        exp,_=QFileDialog.getOpenFileName(self,"选择原透明导出（旁边须有同名 JSON）",str(self.page_dir),"透明 PNG (*.png)")
+        if not exp: return
+        ret,_=QFileDialog.getOpenFileName(self,"选择同页 Gemini 回传",str(Path(exp).parent),"图片 (*.png *.jpg *.jpeg *.webp)")
+        if not ret: return
+        if self._pending_repair_preview is not None: self._cancel_repair_preview()
+        self._verified_paths=(Path(exp),Path(ret)); self._verified_proof=None
+        self.selection_status.setText("已选文件；框住一处文字，再点“一键预览回贴”。配准验证在首次预览执行。")
+        self._update_region_action_state()
+
+    def _preview_verified_reveal(self):
+        if (not self._verified_paths or self._link_state.applying or self._preview_worker is not None
+                or self._ocr_busy or self._pending_brush_pixels() or self._pending_lama_pixels()):
+            self.selection_status.setText("请先载入对应文件并结束正在使用的工具。")
+            return
+        spec,box,sig=self._selection_snapshot()
+        if not sig or len(box)!=4: return
+        if self._pending_repair_preview is not None: self._cancel_repair_preview()
+        before_path=self.page_dir/"final_reviewed.png"
+        if not before_path.exists(): before_path=self.page_dir/"final.png"
+        paths=self._verified_paths; cached=self._verified_proof
+        before=cv2.imread(str(before_path),cv2.IMREAD_COLOR)
+        target=cv2.imread(str(self.target_path),cv2.IMREAD_COLOR)
+        if before is None or target is None or not np.array_equal(before,self._brush_base):
+            self.selection_status.setText("当前结果已更新，请重新打开本页。")
+            return
+        self._link_state.applying=True
+        self.target_view.setEnabled(False); self._region_inspector.setEnabled(False)
+        self._update_region_action_state()
+        self.selection_status.setText("正在核验导出范围并生成局部预览…")
+        def run():
+            from .studio_verified_reveal import UnchangedDonor,VerifiedReveal,plan_reveal
+            proof=cached if cached is not None and cached.files[0]==paths[0] and cached.files[2]==paths[1] else VerifiedReveal.load(*paths,target)
+            try:
+                return proof,plan_reveal(proof,before,target,spec,self.config),''
+            except UnchangedDonor as exc:
+                return proof,None,str(exc)
+        worker=PageActionWorker("局部回贴预览",run,parent=self); self._commit_worker=worker
+        def done(payload):
+            if not isValid(self) or self._closing or self._verified_paths!=paths: return
+            if self._selection_snapshot()[2]!=sig: return
+            proof,result,note=payload
+            if result is None:
+                self._verified_proof=proof
+                self.selection_status.setText(note)
+                return
+            snapshot,patch,out,diag=result
+            snapshot.update(_session_kind="verified_reveal",_verified_guard=proof,_verified_selection_signature=sig)
+            self._verified_proof=proof
+            if not self.target_view.replace_display_array(out):
+                self.selection_status.setText("预览尺寸无效，未提交。")
+                return
+            self._pending_repair_preview=(snapshot,patch)
+            self.cancel_repair_preview_btn.show()
+            text="开放文字/拟声：请检查描边和底纹，必要时改用专项工具。" if diag["open_text"] else "请检查首尾是否齐全及是否残留日文字。"
+            if diag.get("paper_preserved"):
+                text="已减少对原浅底的改动。"+text
+            self.selection_status.setText("局部回贴预览 · 尚未保存。"+text)
+        def failed(message):
+            self._verified_proof=None
+            self.selection_status.setText("回贴预览失败，成品不变："+str(message).strip().splitlines()[0])
+        def finished():
+            self._commit_worker=None; self._link_state.applying=False
+            self.target_view.setEnabled(True); self._region_inspector.setEnabled(True)
+            self._update_region_action_state()
+        worker.done.connect(done,Qt.ConnectionType.QueuedConnection)
+        worker.failed.connect(failed,Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(finished,Qt.ConnectionType.QueuedConnection)
+        worker.finished.connect(worker.deleteLater); worker.start()
+
     def _cancel_repair_preview(self):
+        self._preview_epoch += 1
         self._pending_repair_preview=None
         self.cancel_repair_preview_btn.hide()
         path=self.page_dir/'final.png'
-        self.target_view.replace_display_image(path if path.exists() else self.display_path)
+        if self._brush_base is not None:
+            self.target_view.replace_display_array(self._brush_base)
+        else:
+            self.target_view.replace_display_image(path if path.exists() else self.display_path)
         self.selection_status.setText("已取消修复预览 · 成品保持不变")
         if self._tile_counts: self._refresh_brush_tiles(set(self._tile_counts))
         self._update_region_action_state()
@@ -1101,19 +1355,35 @@ class RegionCompositeDialog(QDialog):
         def action():
             prepared=snapshot.get('_prepared_brush')
             row,reveal,patch=prepared if prepared is not None else self._build_brush_commit(snapshot)
+            guard=snapshot.get('_verified_guard')
+            if guard is not None:
+                guard.assert_fresh()
+                master=cv2.imread(str(self.target_path),cv2.IMREAD_COLOR)
+                import hashlib
+                if master is None or hashlib.sha256(master.tobytes()).hexdigest()!=guard.target_sha:
+                    raise ValueError("日文原图已变化，请重新导入并预览。")
             return row,self._commit_handler(row,reveal,patch)
         worker=PageActionWorker("区域涂抹提交",action,parent=self); self._commit_worker=worker
         def failed(message):
             self._trace_region("region_brush_commit_failed",{"reason":str(message)})
-            if interactive: QMessageBox.critical(self,"涂抹揭示提交失败",str(message))
+            if snapshot.get('_verified_guard') is not None:
+                self._cancel_repair_preview()
+                self._verified_proof=None
+                self.selection_status.setText("未提交回贴：" + str(message).strip().splitlines()[0])
+            elif interactive: QMessageBox.critical(self,"涂抹揭示提交失败",str(message))
             else: self.selection_status.setText("涂抹提交失败，笔触已保留，请重试。")
         def done(payload):
             row,result=payload
             try:
                 final=self._commit_finalize_handler(row,result) if self._commit_finalize_handler is not None else result
                 final_path=Path(str(getattr(final,"final_reviewed",final) or self.page_dir/"final_reviewed.png"))
-                self._reset_brush_session(final_path); self._applied+=1
-                label="去字背景修补已提交" if row.get("background_repair") else "涂抹揭示已提交"
+                if snapshot.get("_session_kind") in {"lama","verified_reveal"}:
+                    self._lama_repair_mask[:]=0;self._lama_history.clear();self._lama_redo_stack.clear()
+                    self._brush_base=cv2.imread(str(final_path));self.target_view.replace_display_image(final_path)
+                    self._pending_repair_preview=None;self.cancel_repair_preview_btn.hide();self._clear_brush_preview_items()
+                else:self._reset_brush_session(final_path)
+                self._applied+=1
+                label="人工复核已提交" if row.get("brush_reveal_kind")=="review_tool" else "纯色涂抹已提交" if row.get("brush_reveal_kind")=="solid" else "去字背景修补已提交" if row.get("background_repair") else "涂抹揭示已提交"
                 self.selection_status.setText(f"{label} · 已叠加 {self._applied} 步")
                 self._trace_region("region_brush_commit_succeeded",{"target_bbox":snapshot["box"],"applied_count":self._applied})
                 succeeded.append(True)
@@ -1126,6 +1396,21 @@ class RegionCompositeDialog(QDialog):
         worker.done.connect(done, Qt.ConnectionType.QueuedConnection); worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection); worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
         worker.finished.connect(worker.deleteLater); worker.start()
         return True
+
+    def _open_solid_paint(self):
+        if not isValid(self) or self._closing or self._link_state.applying: return
+        if self._pending_repair_preview is not None: self._cancel_repair_preview()
+        if self._pending_lama_pixels():
+            self.selection_status.setText("请先提交或清空 LaMa 修补蒙版，再进入纯色涂抹。")
+            return
+        if self._pending_brush_pixels():
+            self._commit_brush_session(interactive=False,after_commit=self._open_solid_paint)
+            return
+        spec,box,_=self._selection_snapshot()
+        if len(box)!=4:
+            self.selection_status.setText("请先在当前结果框选需要清底的范围，再打开纯色涂抹。")
+            return
+        self._open_integrated_review("region_solid_paint",spec)
 
     def _apply_brush_session(self):
         self._commit_brush_session(interactive=True)
@@ -1184,14 +1469,17 @@ class RegionCompositeDialog(QDialog):
         return str(((self.project.get("meta") or {}).get("transfer_mode") or "")).strip().lower()
 
     def can_leave(self):
-        if self._closing: return True
+        if not isValid(self) or self._closing: return True
+        if self._special_review is not None:
+            if isValid(self._special_review): return False
+            self._special_review=None
         for worker,label in ((getattr(self,"_ocr_worker",None),"OCR"),(getattr(self,"_commit_worker",None),"区域提交"),(getattr(self,"_preview_worker",None),"画笔预览")):
             if worker is not None:
                 if hasattr(self,"ocr_status"):
                     self.ocr_status.setText(f"{label}仍在运行，请稍候完成后再关闭。")
                 self.selection_status.setText(f"{label}仍在运行，完成后即可返回。")
                 return False
-        if (self._pending_brush_pixels()>0 or self._ocr_dirty or self._pending_repair_preview is not None) and not self._discard_confirmed:
+        if (self._pending_brush_pixels()>0 or self._pending_lama_pixels()>0 or self._ocr_dirty or self._pending_repair_preview is not None) and not self._discard_confirmed:
             self._leave_notice.show()
             self.selection_status.setText("编辑未提交：请提交，或在下方选择放弃。")
             return False
@@ -1211,15 +1499,16 @@ class RegionCompositeDialog(QDialog):
         if not self._closing: self._discard_confirmed=False
 
     def done(self,result):
-        if self._closing or not self.can_leave(): return
+        if not isValid(self) or self._closing or not self.can_leave(): return
         # QDialog.done/close/reject may re-enter each other on Cocoa, especially
         # inside QGraphicsProxyWidget. Finish an embedded session explicitly and
         # emit once; do not invoke native dialog teardown for a child QWidget.
         self._closing=True
         self._preview_epoch+=1; self._preview_timer.stop()
+        self._incremental_lama = None
         if self._embedded:
             self.hide()
-            self.finished.emit(int(result))
+            if isValid(self): self.finished.emit(int(result))
         else:
             super().done(result)
 
@@ -1304,6 +1593,10 @@ class RegionCompositeDialog(QDialog):
             "source_offset_x":int(self.offset_x.value()),"source_offset_y":int(self.offset_y.value()),"feather_px":int(self.feather.value()),"inset_px":int(self.inset.value()),
             "origin":"region_composite_editor","tool_kind":"region_composite","owner_transfer_mode":"","ocr_allowed":key=="region_ocr",
         }
+        if key=="region_transparent":
+            row["transparent_policy"] = "cn_glyph_only"
+        if key == "region_hole_reveal":
+            row["feather_matched_background"] = "screen_tone_v3"
         if key=="region_ocr":
             payload=dict(self._ocr_payload or {}) if self._link_state.ocr_matches_current_selection() else {}
             payload.pop("id",None); row.update(payload)
@@ -1315,9 +1608,156 @@ class RegionCompositeDialog(QDialog):
             })
         return row
 
+    def _report_special_review_error(self, message):
+        # Do not create a second modal dialog from an error handler, especially
+        # when the graphics proxy or region editor is being destroyed.
+        if isValid(self) and not self._closing and isValid(self.selection_status):
+            self.selection_status.setText("区域复核未提交：" + str(message))
+
+    def _open_integrated_review(self, key, spec):
+        """Run the existing review dialogs against the current Studio page."""
+        from .studio_review_bridge import StudioReviewSnapshot
+        from .region_selection import selection_mask_from_spec
+        from .manual_raster import bitmap_selection
+        if not isValid(self) or self._closing:
+            return
+        if self._special_review is not None:
+            if isValid(self._special_review):
+                return
+            self._special_review=None
+        if any(getattr(self,name,None) is not None for name in ("_ocr_worker","_commit_worker","_preview_worker")):
+            self.selection_status.setText("后台任务仍在运行，请完成后再打开专项复核。")
+            return
+        if self._pending_brush_pixels():
+            self._commit_brush_session(after_commit=self._apply_tool)
+            return
+        try:
+            # Read the committed image again; never preview stale cached pixels.
+            path=self.page_dir/"final_reviewed.png"
+            if not path.exists(): path=self.page_dir/"final.png"
+            before=cv2.imread(str(path),cv2.IMREAD_COLOR)
+            if before is None: raise ValueError("当前页没有已处理成品")
+            if key!="region_solid_paint":
+                book=StudioReviewSnapshot(before,self._brush_source,self._brush_target,self.project,self.source_path,dx=self.offset_x.value(),dy=self.offset_y.value())
+                auth=bitmap_selection(selection_mask_from_spec(spec,before.shape[:2])>0)
+            if key=="region_review_hole_lama":
+                from .manual_hole_lama_gui import HoleLamaDialog as Dialog
+            elif key=="region_review_cross_tone":
+                from .manual_cross_tone_gui import CrossToneDialog as Dialog
+            elif key=="region_review_glyph_polar":
+                from .manual_glyph_polar_gui import GlyphPolarDialog as Dialog
+            elif key=="region_review_spot":
+                from .manual_spot_repair_gui import SpotRepairDialog as Dialog
+            elif key=="region_review_ink":
+                from .manual_ink_gui import InkDialog as Dialog
+            elif key=="region_solid_paint":
+                from .studio_solid_paint import SolidPaintDialog as Dialog, composite_protection_masks
+            else: raise ValueError("未知复核工具")
+            stack=self.parentWidget() if self._embedded else None
+            if self._embedded and not isinstance(stack,QStackedWidget):
+                raise RuntimeError("区域复核工作区已关闭，请重新打开")
+            # Never run a nested exec(), even in the standalone entry. The
+            # completion callback is the single owner of normal cleanup.
+            parent=None if stack is not None else self
+            if key=="region_solid_paint":
+                protected,exact= composite_protection_masks(self.page_dir,before.shape[:2])
+                dlg=Dialog(path,before,self._brush_target,spec,"#ffffff",parent,protected=protected,exact_protected=exact,target_text_mask=self._brush_text_mask)
+            else:
+                dlg=Dialog(book,auth,parent,history_root=self.page_dir) if key=="region_review_spot" else Dialog(book,auth,parent)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose,False)
+            self._special_review=dlg
+            finished=False
+
+            def recover_after_destroy():
+                if not isValid(self) or self._closing or self._special_review is not dlg:
+                    return
+                self._special_review=None
+                if stack is not None and isValid(stack) and stack.indexOf(self)>=0:
+                    stack.setCurrentWidget(self)
+                self._report_special_review_error("专项窗口已关闭，未提交任何修改")
+
+            def destroyed(_obj=None):
+                # Never touch the destroyed object or switch stack pages from a
+                # destructor. The context cancels the callback if the owner dies.
+                if not finished and isValid(self):
+                    QTimer.singleShot(0,self,recover_after_destroy)
+
+            def completed(result):
+                nonlocal finished
+                if finished:
+                    return
+                finished=True
+                if not isValid(self) or self._special_review is not dlg:
+                    if isValid(dlg): dlg.deleteLater()
+                    return
+                action=dlg.action if isValid(dlg) and result==int(QDialog.DialogCode.Accepted) else None
+                try:
+                    if stack is not None:
+                        if not isValid(stack) or stack.indexOf(self)<0:
+                            action=None
+                        else:
+                            stack.setCurrentWidget(self)
+                            if isValid(stack) and isValid(dlg) and stack.indexOf(dlg)>=0:
+                                stack.removeWidget(dlg)
+                    if isValid(self) and not self._closing and self._special_review is dlg:
+                        self._special_review=None
+                        if action is not None:
+                            self._finish_integrated_review(path,before,action,spec,key)
+                except Exception as exc:
+                    logger.exception("Specialized review completion failed: %s",key)
+                    if isValid(self): self._report_special_review_error(exc)
+                finally:
+                    if isValid(self) and self._special_review is dlg:
+                        self._special_review=None
+                    if isValid(dlg): dlg.deleteLater()
+
+            dlg.destroyed.connect(destroyed)
+            dlg.finished.connect(completed)
+            try:
+                if stack is not None:
+                    dlg.embed_in(stack)
+                else:
+                    dlg.setWindowModality(Qt.WindowModality.WindowModal)
+                    dlg.open()
+            except Exception:
+                completed(int(QDialog.DialogCode.Rejected))
+                raise
+        except Exception as exc:
+            logger.exception("Failed to open specialized review: %s", key)
+            if isValid(self): self._report_special_review_error(exc)
+
+    def _finish_integrated_review(self,path,before,action,spec,key):
+        from .studio_review_bridge import prepare_studio_patch
+        try:
+            if not isValid(self) or self._closing: return
+            current_path=self.page_dir/"final_reviewed.png"
+            if not current_path.exists(): current_path=self.page_dir/"final.png"
+            current=cv2.imread(str(current_path),cv2.IMREAD_COLOR)
+            if current_path!=path or current is None or not np.array_equal(current,before):
+                raise ValueError("预览后底图发生变化，请重新打开工具")
+            if key=="region_solid_paint":
+                from .studio_solid_paint import prepare_solid_patch, composite_protection_masks
+                protected,exact=composite_protection_masks(self.page_dir,before.shape[:2])
+                snapshot=prepare_solid_patch(before,action,spec,target=self._brush_target,protected=protected,exact_protected=exact)
+            else:
+                snapshot=prepare_studio_patch(before,action,spec,key)
+            self._commit_brush_session(snapshot=snapshot,interactive=False)
+        except Exception as exc:
+            logger.exception("Specialized review commit failed: %s", key)
+            if isValid(self): self._report_special_review_error(exc)
+
     def _apply_tool(self):
+        if not isValid(self) or self._closing: return
+        if self._special_review is not None:
+            if isValid(self._special_review): return
+            self._special_review=None
         if self._pending_repair_preview is not None:
             snapshot,payload=self._pending_repair_preview
+            marker=snapshot.get('_verified_selection_signature')
+            if marker and marker!=self._selection_snapshot()[2]:
+                self._cancel_repair_preview()
+                self.selection_status.setText("选区已变化，请重新预览。")
+                return
             self._commit_brush_session(snapshot={**snapshot,'_prepared_brush':payload})
             return
         if self._lama_repair_active:
@@ -1340,6 +1780,9 @@ class RegionCompositeDialog(QDialog):
             return
         if self._commit_handler is None:
             QMessageBox.warning(self,"无法提交","当前区域编辑器没有连接复核提交器。"); return
+        if key.startswith("region_review_"):
+            self._open_integrated_review(key,spec)
+            return
         spec,box,sig=self._selection_snapshot(); row=self._row(selection_spec=spec,selection_box=box,tool_key=key)
         if self._pending_brush_pixels()>0:
             # Commit the immutable brush snapshot first, then launch the region

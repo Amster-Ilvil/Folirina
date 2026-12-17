@@ -277,9 +277,11 @@ def finalize_transfer_records(records: list[Any], cfg: MaskReplaceConfig) -> Non
             rec.triage_state = "REJECT"
             continue
         if not _publication_safety_enabled(cfg):
-            # Diagnostics remain on the record, but they no longer block or
-            # downgrade a successfully written region.
-            rec.triage_state = "SAFE"
+            # Disabling publication filtering permits the write, not a
+            # contradictory SAFE label after an explicit failed content check.
+            failed_check = (str(getattr(rec, "content_check", "")).startswith("checked")
+                            and not bool(getattr(rec, "content_complete", False)))
+            rec.triage_state = "REVIEW" if getattr(rec, "review_required", False) or failed_check else "SAFE"
             continue
         if float(getattr(rec, "confidence", 0.0)) < reject_conf:
             rec.triage_state = "REJECT"

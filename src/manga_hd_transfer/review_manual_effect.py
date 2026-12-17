@@ -14,6 +14,7 @@ from .config import PipelineConfig
 from .export import export_openraster, export_psd_imagemagick, make_text_layer_rgba, write_rgba
 from .inpainting import inpaint_image
 from .io_utils import read_image, save_json, write_image
+from .storage_clone import write_workspace_png
 from . import manual_effect as _legacy_manual_effect
 from .result_state import ensure_manual_baseline, manual_baseline_path, commit_reviewed_result
 from .schema_compat import as_list
@@ -36,9 +37,6 @@ def _manual_effect_ops_for_project(project: dict):
     mode = str(meta.get("transfer_mode", "") or "").strip().lower() if isinstance(meta, dict) else ""
     if mode == "mask_replace":
         from .modes.mask_replace import open_text_manual as ops
-        return ops
-    if mode == "hybrid":
-        from .modes.hybrid import open_text_manual as ops
         return ops
     return _legacy_manual_effect
 
@@ -383,14 +381,14 @@ def _commit_reviewed_result(page_dir: Path, final_path: Path) -> Path:
     """Compatibility wrapper; all result synchronization is centralized."""
     return commit_reviewed_result(page_dir, final_path)
 
-def _manual_effect_can_overlay_final(page_dir: Path, overrides: dict) -> bool:
+def _manual_effect_can_overlay_final(page_dir: Path, overrides: dict, *, allow_empty: bool = False) -> bool:
     """True when manual omission repair is the only visual review operation.
 
     In this common workflow the already-rendered automatic ``final.png`` is the
     authoritative base.  Reconstructing the whole page from one transfer layer
     can drop successful replacements produced by another route/supplement.
     """
-    if not _dict_rows(overrides.get("manual_effect_regions")):
+    if not allow_empty and not _dict_rows(overrides.get("manual_effect_regions")):
         return False
     visual_keys = (
         "restore_target_bubbles", "manual_reletter", "text_overrides",
@@ -427,7 +425,7 @@ def _apply_manual_effect_only_review(page_dir: Path, project: dict, overrides: d
         page_dir, rendered, target, refresh_base=True
     )
     final_path = page_dir / "final_reviewed.png"
-    write_image(final_path, rendered)
+    write_workspace_png(final_path, rendered)
     # Preserve every pre-existing successful replacement in the flattened base.
     # Only the newly requested TARGET text-clear pixels are updated here.
     clean_base = base.copy()
@@ -437,7 +435,7 @@ def _apply_manual_effect_only_review(page_dir: Path, project: dict, overrides: d
         cleaned = fill_verified_white_under_mask(target, cleaned, clear_mask, project.get("target_bubbles", []))
         clean_base[clear_mask > 0] = cleaned[clear_mask > 0]
     clean_path = page_dir / "review_base.png"
-    write_image(clean_path, clean_base)
+    write_workspace_png(clean_path, clean_base)
     transfer_path = page_dir / "manual_effect_transfer_layer.png"
     empty_text = make_text_layer_rgba(target.shape[:2], [], color=cfg.lettering.fill)
     text_path = page_dir / "text_layer_reviewed.png"

@@ -53,6 +53,27 @@ QFrame#card {{
     border:1px solid {BORDER};
     border-radius:12px;
 }}
+QGraphicsView#roundtripCanvas {{
+    background:#F5F7FB;
+    border:1px solid {BORDER};
+    border-radius:8px;
+}}
+QTabWidget#roundtripInspector::pane {{
+    border-top:1px solid {BORDER};
+    top:-1px;
+}}
+QTabWidget#roundtripInspector QTabBar::tab {{
+    color:{MUTED};
+    background:transparent;
+    padding:7px 12px;
+    border-bottom:2px solid transparent;
+    font-weight:650;
+}}
+QTabWidget#roundtripInspector QTabBar::tab:selected {{
+    color:{ACCENT_HOVER};
+    border-bottom-color:{ACCENT};
+}}
+QListWidget#roundtripLayers::item {{ min-height:32px; padding-left:6px; }}
 QFrame#cardBlue {{
     background:{CARD_BLUE};
     border:1px solid #DCE6F3;

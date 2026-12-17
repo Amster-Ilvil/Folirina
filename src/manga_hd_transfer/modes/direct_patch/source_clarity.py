@@ -201,11 +201,41 @@ def enhance_white_source_patch(
     # silhouette, hard-core forcing or mask clipping is involved.
     paper_scale = 255.0 / max(1.0, float(paper_gray))
     normalized = np.clip(src_gray * paper_scale, 0.0, 255.0)
-    from ...scan_paper import shadow_free_ink
-    local_ink = shadow_free_ink(src_gray.astype(np.uint8), use)
-    if local_ink is not None:
-        normalized[use & ~local_ink] = 255.0
-        diag['scan_shadow_support'] = 'local_sauvola_antialias'
+    # Local Sauvola cleanup is useful for a genuinely shadowed scan, but it is
+    # destructive when applied to a clean white bubble: gray antialias pixels
+    # inside bold glyphs can fall outside the binary local-ink mask and get
+    # replaced with white.  That turns solid Chinese strokes into thin/hollow
+    # outlines (the JP011 regression).  Do not run that filter unless there is
+    # measurable gray paper outside the text evidence.
+    shadow_signal_floor = max(32, int(round(region_pixels * 0.001)))
+    shadow_signal_pixels = before_gray_bg
+    diag['scan_shadow_signal_pixels'] = int(shadow_signal_pixels)
+    diag['scan_shadow_signal_floor'] = int(shadow_signal_floor)
+    diag['scan_shadow_filter_applied'] = False
+    diag['scan_shadow_glyph_fringe_preserved_pixels'] = 0
+    if shadow_signal_pixels >= shadow_signal_floor:
+        from ...scan_paper import shadow_free_ink
+        local_ink = shadow_free_ink(src_gray.astype(np.uint8), use)
+        if local_ink is not None:
+            # The threshold mask is only authoritative for paper cleanup. Keep
+            # source glyph cores plus a narrow antialias halo around the source
+            # text evidence so it cannot punch holes through bold strokes.
+            seed_core = (seed_text > 0) & use & (src_gray < (paper_gray - 3.0))
+            preserve_zone = cv2.dilate(
+                seed_core.astype(np.uint8),
+                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+                iterations=1,
+            ) > 0
+            glyph_fringe = preserve_zone & use & (src_gray < (paper_gray - 2.0))
+            suppress = use & ~local_ink & ~glyph_fringe
+            normalized[suppress] = 255.0
+            diag['scan_shadow_support'] = 'local_sauvola_antialias_text_guarded'
+            diag['scan_shadow_filter_applied'] = True
+            diag['scan_shadow_glyph_fringe_preserved_pixels'] = int(np.count_nonzero(glyph_fringe & ~local_ink))
+        else:
+            diag['scan_shadow_support'] = 'skipped_insufficient_local_contrast'
+    else:
+        diag['scan_shadow_support'] = 'skipped_clean_white_paper_source_fidelity'
     coverage = np.clip((255.0 - normalized) / 255.0, 0.0, 1.0)
     gamma = max(0.40, float(alpha_gamma))
     if abs(gamma - 1.0) > 1e-6:

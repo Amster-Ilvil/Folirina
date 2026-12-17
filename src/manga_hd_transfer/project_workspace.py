@@ -18,7 +18,7 @@ import tempfile
 import uuid
 import zipfile
 
-from .io_utils import load_json, save_json
+from .io_utils import IMAGE_EXTENSIONS, load_json, save_json
 from .models import PagePair
 
 SCHEMA_VERSION = 1
@@ -92,7 +92,8 @@ class ProjectWorkspaceManager:
             if not root.is_dir():
                 continue
             for folder in root.iterdir():
-                if not folder.is_dir():
+                if (folder.is_symlink() or not folder.is_dir()
+                        or ".folirina-recovery" in folder.resolve().parts):
                     continue
                 info = self._read_info(folder)
                 if info is not None:
@@ -110,6 +111,7 @@ class ProjectWorkspaceManager:
         payload = {
             "schema_version": SCHEMA_VERSION,
             "format": PROJECT_FORMAT,
+            "workspace_kind": "replace",
             "project_id": uuid.uuid4().hex,
             "name": display,
             "created_at": now,
@@ -164,20 +166,44 @@ class ProjectWorkspaceManager:
             staged.rename(target)
         return self.open_project(target)
 
-    def delete_project(self, path: str | Path) -> None:
-        project = Path(path).expanduser().resolve()
+    def _owned_lifecycle_project(self, path: str | Path) -> Path:
+        candidate = Path(path).expanduser()
         root = self.projects_root.resolve()
-        try:
-            relative = project.relative_to(root)
-            if not (len(relative.parts) == 1 or (len(relative.parts) == 2 and relative.parts[0] == "projects")):
-                raise ValueError("不是当前工作区的顶层项目目录")
-        except ValueError as exc:
-            raise ValueError("只能删除当前工作区中的命名项目目录") from exc
-        if self._read_info(project) is None:
+        project = candidate.resolve()
+        if candidate.is_symlink() or ((root / "projects").is_symlink() and project.parent == (root / "projects").resolve()):
+            raise ValueError("不能操作链接指向的项目")
+        if project.parent != root and project.parent != root / "projects":
+            raise ValueError("只能操作当前工作区中的命名项目目录")
+        if (project / PROJECT_FILE).is_symlink() or self._read_info(project) is None:
             raise ValueError("目标目录不是有效 Folirina 项目")
+        from .workspace_guard import _is_stale, _load_lock, _DEFAULT_STALE_SECONDS
+        output = project / "output"
+        pages = output / "pages"
+        if output.is_symlink() or pages.is_symlink():
+            raise ValueError("项目输出目录是链接，不能安全操作")
+        for folder in pages.iterdir() if pages.is_dir() else ():
+            if not folder.is_symlink() and folder.is_dir():
+                lock = folder / ".page_processing.lock"
+                if lock.is_symlink() or (lock.exists() and not _is_stale(lock, _load_lock(lock), _DEFAULT_STALE_SECONDS)):
+                    raise ValueError("项目正在处理页面，请等待任务结束")
+        return project
+
+    def delete_project(self, path: str | Path) -> Path:
+        from .workspace_lifecycle import retire
+        project = self._owned_lifecycle_project(path)
+        backup = retire(project)
         if self.active_project is not None and self.active_project.resolve() == project:
             self.active_project = None
-        shutil.rmtree(project)
+        return backup
+
+    def reset_processing(self, path: str | Path) -> Path:
+        from .workspace_lifecycle import reset_sections
+        project = self._owned_lifecycle_project(path)
+        cleanup = ("output", "exports", "metadata", "logs", "cache")
+        payload = self._project_payload(project)
+        payload.update(active_stage="workspace", updated_at=_now_iso())
+        return reset_sections(project, cleanup, tuple(p for p in self.LAYOUT if p.split("/")[0] in cleanup),
+                              after=lambda: save_json(project / PROJECT_FILE, payload))
 
     def export_project_backup(self, destination: str | Path, *, include_cache: bool = False) -> Path:
         """Create a portable project ZIP. Cache is excluded by default."""
@@ -308,6 +334,54 @@ class ProjectWorkspaceManager:
     def export_dir(self) -> Path | None:
         return None if self.active_project is None else self.active_project / "exports"
 
+    def append_input_files(self, kind: str, files) -> tuple[Path, int, list[str]]:
+        """Append without replacing existing inputs, preserving published results.
+
+        SOURCE/TARGET identification and all derived caches use page stems.
+        Never rename a conflicting page behind the user's back: that could bind
+        it to the wrong language counterpart. Staging precedes publication.
+        """
+        from .roundtrip_workspace import stem_key
+        from .roundtrip_detect import sha
+        if kind not in {"source", "target"}:
+            raise ValueError("输入类型错误。")
+        project = self._require_project().resolve()
+        destination = project / "inputs" / kind
+        if destination.resolve() != destination:
+            raise ValueError("项目输入目录不能是指向其他目录的链接。")
+        destination.mkdir(parents=True, exist_ok=True)
+        existing = {stem_key(p): p for p in destination.iterdir() if p.suffix.casefold() in IMAGE_EXTENSIONS}
+        added, skipped = [], []
+        with tempfile.TemporaryDirectory(prefix=".images-", dir=destination.parent) as td:
+            for source in files:
+                source = Path(source).expanduser()
+                if (not source.is_file() or source.is_symlink() or source.suffix.casefold() not in IMAGE_EXTENSIONS
+                        or source.name.startswith("._")):
+                    continue
+                key = stem_key(source)
+                prior = existing.get(key)
+                if prior is not None:
+                    if prior.is_symlink() or not prior.is_file() or sha(prior) != sha(source):
+                        skipped.append(source.name)
+                    continue
+                temp = Path(td) / source.name
+                shutil.copyfile(source, temp)
+                existing[key] = temp
+            try:
+                for temp in Path(td).iterdir():
+                    target = destination / temp.name
+                    # Exclusive create: a concurrent writer must never be overwritten.
+                    with temp.open("rb") as reader, target.open("xb") as writer:
+                        added.append(target)
+                        shutil.copyfileobj(reader, writer, 1024 * 1024)
+                if added:
+                    self.touch(active_stage="pages")
+            except Exception:
+                for target in added:
+                    target.unlink(missing_ok=True)
+                raise
+        return destination, len(added), skipped
+
     def import_input_directory(self, kind: str, source_dir: str | Path) -> Path:
         """Copy an input tree into the active portable project.
 
@@ -380,6 +454,7 @@ class ProjectWorkspaceManager:
         book_pairing_ready: bool = False,
         restored_processed_only: bool = False,
         config: dict[str, Any] | None = None,
+        studio_transfer_route: str = "",
         active_stage: str | None = None,
     ) -> None:
         project = self._require_project()
@@ -396,6 +471,7 @@ class ProjectWorkspaceManager:
             "restored_processed_only": bool(restored_processed_only),
             "page_marks": dict(page_marks or {}),
             "config": dict(config or {}),
+            "studio_transfer_route": str(studio_transfer_route or ""),
             "pairs": [self._pair_to_dict(pair) for pair in pairs],
             "saved_at": _now_iso(),
         }
@@ -422,6 +498,7 @@ class ProjectWorkspaceManager:
                 "selected_index": 0,
                 "page_marks": {},
                 "config": {},
+                "studio_transfer_route": "",
                 "book_pairing_ready": False,
                 "restored_processed_only": False,
             }
@@ -441,6 +518,7 @@ class ProjectWorkspaceManager:
             "selected_index": max(0, int(raw.get("selected_index") or 0)),
             "page_marks": dict(raw.get("page_marks") or {}),
             "config": dict(raw.get("config") or {}),
+            "studio_transfer_route": str(raw.get("studio_transfer_route") or ""),
             "book_pairing_ready": bool(raw.get("book_pairing_ready")),
             "restored_processed_only": bool(raw.get("restored_processed_only")),
         }
@@ -464,21 +542,34 @@ class ProjectWorkspaceManager:
                 pass
         return total
 
+    def retain_registration_only(self) -> dict:
+        from .workspace_cleanup import retain_project_registration
+        result = retain_project_registration(self._require_project())
+        self._ensure_layout(self._require_project())
+        self.touch(active_stage="pages")
+        return result
+
+    def storage_report(self) -> dict:
+        from .workspace_storage import storage_report
+        return storage_report(self._require_project())
+
+    def cache_preview(self) -> dict:
+        from .workspace_storage import cache_preview
+        return cache_preview(self._require_project())
+
+    def create_lossless_workspace_copy(self, destination: str | Path, *,
+                                      deep: bool = False, progress=None, cancel=None) -> dict:
+        """Create a validated smaller copy; never edit the active project."""
+        from .workspace_lossless_pack import pack_workspace_copy
+        return pack_workspace_copy(self._require_project(), destination,
+                                   levels=(3, 6) if deep else (3,),
+                                   progress=progress, cancel=cancel)
+
     def clear_project_cache(self) -> int:
-        project = self._require_project()
-        cache = project / "cache"
-        removed = 0
-        if cache.exists():
-            for path in cache.rglob("*"):
-                try:
-                    if path.is_file():
-                        removed += path.stat().st_size
-                except OSError:
-                    pass
-            shutil.rmtree(cache, ignore_errors=True)
-        cache.mkdir(parents=True, exist_ok=True)
+        from .workspace_storage import clear_project_cache
+        result = clear_project_cache(self._require_project(), dry_run=False)
         self.touch()
-        return removed
+        return int(result['bytes_freed'])
 
     def _require_project(self) -> Path:
         if self.active_project is None:
@@ -489,6 +580,8 @@ class ProjectWorkspaceManager:
         raw = load_json(project / PROJECT_FILE)
         if not isinstance(raw, dict):
             raise ValueError("项目元数据损坏")
+        if raw.get("workspace_kind", "replace") != "replace":
+            raise ValueError("不能将提取与回贴工作区作为中日替换项目打开。")
         if raw.get("format") != PROJECT_FORMAT or int(raw.get("schema_version") or 0) != SCHEMA_VERSION:
             raise ValueError("项目格式或版本不受支持")
         return dict(raw)
@@ -521,7 +614,8 @@ class ProjectWorkspaceManager:
         target = self.projects_root / base
         serial = 2
         legacy_root = self.projects_root / "projects"
-        while target.exists() or (legacy_root / target.name).exists():
+        while (target.exists() or target.is_symlink() or (legacy_root / target.name).exists()
+               or target.name == "提取与回贴"):
             target = self.projects_root / f"{base} {serial}"
             serial += 1
         return target

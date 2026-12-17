@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import shlex
+import os
 import sys
 import tempfile
 
@@ -44,11 +45,14 @@ def runtime_python_path() -> Path:
     # Use the shared isolated Torch environment; never import Torch in the GUI
     # interpreter (which may be Python 3.14 or a deliberately light venv).
     from .deep_registration_runtime import venv_python
-    return venv_python()
+    override = os.environ.get("FOLIRINA_LAMA_PYTHON", "").strip()
+    return Path(override).expanduser() if override else venv_python()
 
 
 def status(model_path: str | Path | None = None) -> LamaMangaRunnerStatus:
-    weights = Path(model_path).expanduser() if model_path else model_home() / "inpainting" / "lama-manga.safetensors"
+    home = model_home() / "inpainting"
+    explicit = model_path or os.environ.get("FOLIRINA_LAMA_WEIGHTS", "").strip()
+    weights = Path(explicit).expanduser() if explicit else (home / "anime-manga-big-lama.pt" if (home / "anime-manga-big-lama.pt").is_file() else home / "lama-manga.safetensors")
     python = runtime_python_path()
     runner = runner_path()
     missing = []
@@ -83,13 +87,18 @@ def inpaint_koharu_text(
     mask: np.ndarray,
     *,
     model_path: str | Path | None = None,
+    force_model: bool = False,
+    crop_margin: int | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Run the configured LaMa Manga sidecar for one protected text mask."""
     mask = binary_text_mask(image, mask)
     if not np.any(mask):
         return image.copy(), {'clear_pixels':0, 'outside_mask_changed_pixels':0}
     original = image
-    image, pending, flat = preclear_flat_components(image, mask)
+    if force_model:
+        pending, flat = mask, {"flat_components": 0, "flat_pixels": 0, "remaining_inpaint_pixels": int(np.count_nonzero(mask))}
+    else:
+        image, pending, flat = preclear_flat_components(image, mask)
     if not np.any(pending):
         return image, {**flat, 'backend':'verified-local-flat', 'outside_mask_changed_pixels':0}
     current = status(model_path)
@@ -102,6 +111,11 @@ def inpaint_koharu_text(
     ))
     if not command:
         raise RuntimeError("LaMa Manga runner is unavailable")
+
+    if crop_margin is not None:
+        if type(crop_margin) is not int or not 0<=crop_margin<=256:
+            raise ValueError("Invalid LaMa context margin")
+        command+=f" --crop-margin {crop_margin}"
     with tempfile.TemporaryDirectory(prefix="folirina-lama-manga-") as temp_dir:
         root = Path(temp_dir)
         input_path = root / "input.png"
@@ -109,12 +123,16 @@ def inpaint_koharu_text(
         output_path = root / "output.png"
         write_image(input_path, image)
         write_image(mask_path, pending)
-        proc = run_external_command(
-            command,
-            {"input": input_path, "mask": mask_path, "output": output_path, "model": current.model_path},
-            timeout=600,
-            allow_shell=False,
-        )
+        # Share the small Linux CPU memory lease with Koharu. Two isolated
+        # workers can otherwise exceed the cloud container even if each fits.
+        from .vision_runtime import _koharu_memory_lease
+        with _koharu_memory_lease("auto"):
+            proc = run_external_command(
+                command,
+                {"input": input_path, "mask": mask_path, "output": output_path, "model": current.model_path},
+                timeout=600,
+                allow_shell=False,
+            )
         if proc.returncode != 0 or not output_path.is_file():
             raise RuntimeError(f"LaMa Manga runner failed ({proc.returncode}): {proc.stderr[-1600:]}")
         result = read_image(output_path)
@@ -129,6 +147,8 @@ def inpaint_koharu_text(
             "command_exit": proc.returncode,
             "shell": proc.shell,
             "model_path": str(current.model_path),
+            "backend": "lama-manga",
+            "real_inference": "real_inference=True" in proc.stdout,
         }
 
 

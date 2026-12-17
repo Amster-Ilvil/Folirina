@@ -170,52 +170,6 @@ def _existing_text_delta_mask(base: np.ndarray, target: np.ndarray, selection: n
     return keep
 
 
-def _mode_text_layer_mask(page_dir: Path, mode: str, shape: tuple[int, int]) -> np.ndarray:
-    """Return the mode-owned automatic OCR text alpha, when one exists."""
-    names: tuple[str, ...]
-    if mode == "reletter":
-        names = ("reletter_text_layer.png", "text_layer.png")
-    elif mode == "hybrid":
-        names = ("hybrid_text_layer.png", "text_layer.png")
-    else:
-        names = ()
-    for name in names:
-        layer = cv2.imread(str(page_dir / name), cv2.IMREAD_UNCHANGED)
-        if layer is None or layer.shape[:2] != shape:
-            continue
-        if layer.ndim == 3 and layer.shape[2] == 4:
-            return np.where(layer[...,3] > 0, 255, 0).astype(np.uint8)
-    return np.zeros(shape, np.uint8)
-
-def _rebuild_reletter_base_from_target(page_dir: Path, target: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any]]:
-    """Reconstruct an old OCR-Reletter auto result without inherited inpaint shadows.
-
-    v2.3.14 could already have ``final.png``/``final_auto.png`` containing grey
-    triangles.  The mode-owned editor base must not freeze those pixels forever.
-    OCR-Reletter has an explicit TARGET clear mask plus a transparent Chinese
-    text layer, so it can be deterministically rebuilt from pristine TARGET.
-    """
-    clear_path = page_dir / "target_clear_mask.png"
-    text_path = page_dir / "text_layer.png"
-    if not clear_path.exists() or not text_path.exists():
-        return None, {"rebuilt": False, "reason": "missing_target_clear_or_text_layer"}
-    clear = cv2.imread(str(clear_path), cv2.IMREAD_GRAYSCALE)
-    layer = cv2.imread(str(text_path), cv2.IMREAD_UNCHANGED)
-    if clear is None or clear.shape != target.shape[:2] or layer is None or layer.shape[:2] != target.shape[:2] or layer.ndim != 3 or layer.shape[2] != 4:
-        return None, {"rebuilt": False, "reason": "invalid_target_clear_or_text_layer"}
-    paper_base, handled, _changed, diag = clear_broad_neutral_paper_components(target, target, clear)
-    # Non-paper regions still need the already published auto result; refusing to
-    # rebuild the whole page is safer than silently dropping coloured cleanup.
-    remaining = clear.copy()
-    remaining[handled > 0] = 0
-    if cv2.countNonZero(remaining) > 0:
-        return None, {"rebuilt": False, "reason": "nonpaper_clear_regions_present", **diag}
-    alpha = layer[..., 3:4].astype(np.float32) / 255.0
-    rgb = layer[..., :3].astype(np.float32)
-    out = np.clip(paper_base.astype(np.float32) * (1.0 - alpha) + rgb * alpha, 0, 255).astype(np.uint8)
-    return out, {"rebuilt": True, "reason": "pristine_target_plus_text_layer", **diag}
-
-
 def apply_ocr_edit_blocks(
     page_dir: str | Path, project: dict[str, Any], cfg, *,
     blocks_override: list[dict[str, Any]] | None = None, preview: bool = False,
@@ -270,8 +224,6 @@ def apply_ocr_edit_blocks(
         if (not base_path.exists()) or str(base_state.get("schema") or "") != "folirina.ocr_edit.base.v2":
             base_img = None
             base_diag: dict[str, Any] = {}
-            if mode == "reletter":
-                base_img, base_diag = _rebuild_reletter_base_from_target(page_dir, target)
             if base_img is None:
                 candidate = ensure_manual_baseline(page_dir, preferred_source=page_dir / "final.png")
                 base_img = read_image(candidate)
@@ -347,7 +299,7 @@ def apply_ocr_edit_blocks(
         # guard, then remove TARGET Japanese glyphs.  No rectangular background
         # reset is permitted, so balloon outlines and artwork remain pixel-owned
         # by the pre-OCR base.
-        prior_text = _mode_text_layer_mask(page_dir, mode, target.shape[:2])
+        prior_text = np.zeros(target.shape[:2], np.uint8)
         # Previous OCR text can itself be an old overflow bug, so remove it by
         # text authority inside the locator rather than by the new layout-safe
         # mask. This never resets the rectangle background.

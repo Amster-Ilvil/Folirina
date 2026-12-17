@@ -42,6 +42,34 @@ class StableDoubleSpinBox(QDoubleSpinBox):
         event.ignore()
 
 
+class PageNumberControl(StableSpinBox):
+    """An editable page number followed by Qt's non-editable total suffix."""
+
+    pageRequested = Signal(int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setKeyboardTracking(False)
+        self.setFixedWidth(100)
+        self.setToolTip('输入当前页码，按回车跳转')
+        self.lineEdit().returnPressed.connect(self._request_page)
+        self.set_page(0, 0)
+
+    def set_page(self, page: int, total: int):
+        total = max(0, int(total))
+        self.setRange(1 if total else 0, total)
+        self.setSuffix(f' / {total}')
+        self.setValue(max(1, min(total, int(page))) if total else 0)
+        self.setEnabled(bool(total))
+
+    def _request_page(self):
+        self.interpretText()
+        if self.maximum() > 0:
+            self.pageRequested.emit(self.value())
+
+
 class StableSlider(QSlider):
     """Drag-only parameter slider; wheel gestures belong to panel scrolling."""
 
@@ -127,7 +155,7 @@ class StableComboBox(QComboBox):
         menu = QMenu(None)
         menu.setObjectName("stableComboPopup")
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-        menu.setToolTipsVisible(True)
+        menu.setToolTipsVisible(False)
         current = self.currentIndex()
         model = self.model()
         root_index = self.rootModelIndex()
@@ -145,9 +173,6 @@ class StableComboBox(QComboBox):
             action.setEnabled(bool(flags & Qt.ItemFlag.ItemIsEnabled))
             action.setCheckable(True)
             action.setChecked(row == current)
-            tooltip = self.itemData(row, Qt.ItemDataRole.ToolTipRole)
-            if tooltip:
-                action.setToolTip(str(tooltip))
             action.hovered.connect(lambda r=row: self._highlight_menu_row(r))
             action.triggered.connect(lambda _checked=False, r=row: self._activate_menu_row(r))
 
@@ -482,9 +507,14 @@ class WorkbenchPageRail(QFrame):
 
 
 class ImageView(QGraphicsView):
-    def __init__(self, parent=None, *, max_decode_side: int = 0):
+    def __init__(self, parent=None, *, max_decode_side: int = 0, zoomable: bool = False):
         super().__init__(parent)
         self._max_decode_side = max(0, int(max_decode_side))
+        self._auto_fit = True
+        self._zoom_controller = GraphicsZoomController(
+            self, minimum_scale=0.05, maximum_scale=12.0,
+            on_manual_zoom=lambda: setattr(self, '_auto_fit', False),
+        ) if zoomable else None
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self._item = None
@@ -521,6 +551,9 @@ class ImageView(QGraphicsView):
         self.setSizeAdjustPolicy(QAbstractScrollArea.SizeAdjustPolicy.AdjustIgnored)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumHeight(320)
+        if zoomable:
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
 
     def set_image(self, path: str | Path | None):
         if not path:
@@ -563,6 +596,9 @@ class ImageView(QGraphicsView):
         self._pixmap_cache[key] = pix
         while len(self._pixmap_cache) > self._pixmap_cache_limit:
             self._pixmap_cache.popitem(last=False)
+        if self._zoom_controller is not None:
+            self._zoom_controller.cancel_pending()
+        self._auto_fit = True
         self._scene.clear(); self._item = self._scene.addPixmap(pix)
         self._scene.setSceneRect(self._item.boundingRect())
         self._current_key = key
@@ -591,7 +627,7 @@ class ImageView(QGraphicsView):
 
     def _apply_fit(self):
         self._fit_pending = False
-        if self._item is None or self._fit_in_progress:
+        if self._item is None or self._fit_in_progress or not self._auto_fit:
             return
         if self.viewport().width() < 8 or self.viewport().height() < 8:
             return
@@ -607,7 +643,40 @@ class ImageView(QGraphicsView):
 
     def fit_to_window(self):
         if self._item is not None:
+            self._auto_fit = True
+            if self._zoom_controller is not None:
+                self._zoom_controller.cancel_pending()
             self._schedule_fit()
+
+    def actual_size(self):
+        if self._item is not None:
+            self._auto_fit = False
+            if self._zoom_controller is not None:
+                self._zoom_controller.cancel_pending()
+            self.resetTransform()
+
+    def zoom_by(self, factor):
+        if self._item is not None and self._zoom_controller is not None:
+            self._zoom_controller.zoom_now(float(factor))
+
+    def wheelEvent(self, event):
+        if self._item is not None and self._zoom_controller is not None:
+            self._zoom_controller.handle_wheel(event)
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def event(self, event):
+        controller = getattr(self, '_zoom_controller', None)
+        if controller is not None and controller.handle_native_event(event):
+            return True
+        return super().event(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if self._zoom_controller is not None:
+            self.fit_to_window(); event.accept()
+        else:
+            super().mouseDoubleClickEvent(event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -768,4 +837,4 @@ class ZoomPreviewView(QGraphicsView):
     def mouseDoubleClickEvent(self, event):
         self.fit_to_window(); event.accept()
 
-__all__ = ['StableThumbnailList', 'ImageView', 'Card', 'PageHero', 'OptionRow', 'PathRow', 'ZoomPreviewView', 'StableComboBox', 'StableSpinBox', 'StableDoubleSpinBox', 'StableSlider', '_fit_scene_rect', '_configure_responsive_dialog']
+__all__ = ['PageNumberControl', 'StableThumbnailList', 'ImageView', 'Card', 'PageHero', 'OptionRow', 'PathRow', 'ZoomPreviewView', 'StableComboBox', 'StableSpinBox', 'StableDoubleSpinBox', 'StableSlider', '_fit_scene_rect', '_configure_responsive_dialog']

@@ -344,7 +344,34 @@ def verify_registered_page_pair(
     # Geometric mean penalizes a catastrophic disagreement in any one dimension.
     confidence = float(np.clip((max(structure, 1e-6) ** 0.50) * (max(edge, 1e-6) ** 0.30) * (max(reg, 1e-6) ** 0.20), 0.0, 1.0))
     same = bool(confidence >= float(min_confidence) and structure >= 0.58 and edge >= 0.34)
+    # Colour editions can change large flat areas and caption decoration while
+    # preserving hundreds of independently matched artwork features. Confirm
+    # those correspondences across the page instead of trusting the registration
+    # confidence alone (a repeated panel can also produce a good transform).
+    feature_confirmation = False
+    if (not same and structure >= 0.58 and edge >= 0.34
+            and reg >= 0.88 and registration.num_matches >= 100
+            and registration.inlier_ratio >= 0.80
+            and registration.spatial_coverage >= 0.45
+            and registration.reprojection_error <= 1.0):
+        try:
+            sp = np.asarray(registration.diagnostics.get('sample_source_points', []), dtype=np.float32).reshape(-1, 2)
+            tp = np.asarray(registration.diagnostics.get('sample_target_points', []), dtype=np.float32).reshape(-1, 2)
+            if len(sp) >= 40 and sp.shape == tp.shape and np.isfinite(sp).all() and np.isfinite(tp).all():
+                size = np.asarray(registration.source_size, dtype=float)
+                span = np.ptp(sp, axis=0) / size
+                cells = np.clip((sp / size * 3).astype(int), 0, 2)
+                occupied = len(set(map(tuple, cells)))
+                projected = cv2.perspectiveTransform(sp[:, None, :], H)[:, 0, :]
+                residual = float(np.median(np.linalg.norm(projected - tp, axis=1)))
+                feature_confirmation = bool(np.all(span >= 0.55) and occupied >= 6 and residual <= 1.5)
+        except (ValueError, TypeError, cv2.error):
+            feature_confirmation = False
+        if feature_confirmation:
+            same = True
+            confidence = max(confidence, min(0.95, reg))
     return PagePairingCheck(same, confidence, structure, edge, reg, {
+        "distributed_feature_confirmation": feature_confirmation,
         "valid_ratio": valid_ratio,
         "max_side": int(max_side),
         "downscale": float(scale),

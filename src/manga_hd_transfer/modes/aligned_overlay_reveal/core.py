@@ -714,26 +714,44 @@ def execute_aligned_overlay(
     cfg: AlignedOverlayRevealConfig,
 ) -> AlignedOverlayResult:
     del source  # SOURCE pixels are already aligned/frozen inside the plan.
+    # A saved/manual plan can outlive the registration that produced it.  Never
+    # erase or reveal pixels where warped SOURCE has no image support.
+    shape = target.shape[:2]
+    if plan.valid_mask.shape != shape:
+        raise ValueError("aligned_overlay valid_mask shape does not match TARGET; rebuild registration")
+    if plan.aligned_source.shape != target.shape:
+        raise ValueError("aligned_overlay aligned_source shape does not match TARGET; rebuild registration")
+    for name in ("erase_mask", "source_ink_mask", "full_raster_mask"):
+        if getattr(plan, name).shape != shape:
+            raise ValueError(f"aligned_overlay {name} shape does not match TARGET")
+    valid = plan.valid_mask > 0
+    safe_erase = np.where(valid, plan.erase_mask, 0).astype(np.uint8)
     rendered = target.copy()
-    if plan.accepted and cv2.countNonZero(plan.erase_mask) > 0:
+    if plan.accepted and cv2.countNonZero(safe_erase) > 0:
         # Telea is deterministic, local and keeps TARGET colour/texture authority.
         # White-bubble text normally becomes a near-white fill; coloured regions
         # remain gated to REVIEW/REJECT and never receive SOURCE background RGB.
         rendered = cv2.inpaint(
             rendered,
-            (plan.erase_mask > 0).astype(np.uint8) * 255,
+            (safe_erase > 0).astype(np.uint8) * 255,
             max(0.5, float(cfg.inpaint_radius)),
             cv2.INPAINT_TELEA,
         )
 
         for region in plan.applied_regions:
             if region.composite_mode == "full_raster_white" and cv2.countNonZero(region.full_raster_mask) > 0:
-                sel = region.full_raster_mask > 0
+                # Both the individual region and the committed page plan must
+                # authorize a write. Editing a region without rebuilding the
+                # aggregate masks is not permission to paint outside the plan.
+                sel = (region.full_raster_mask > 0) & (plan.full_raster_mask > 0) & valid
                 rendered[sel] = plan.aligned_source[sel]
             else:
-                sel = region.source_ink_mask > 0
+                sel = (region.source_ink_mask > 0) & (plan.source_ink_mask > 0) & valid
                 rendered[sel] = plan.aligned_source[sel]
 
+    # Defence in depth: inpainting must not change a warp-invalid pixel, even
+    # if a future OpenCV backend returns differences outside its input mask.
+    rendered[~valid] = target[~valid]
     changed = np.any(rendered != target, axis=2)
     layer = np.zeros((target.shape[0], target.shape[1], 4), dtype=np.uint8)
     # export.write_rgba expects RGBA channel order.
@@ -749,6 +767,8 @@ def execute_aligned_overlay(
         "reason": plan.reason,
         "applied_count": len(plan.applied_regions),
         "changed_pixels": changed_pixels,
+        "warp_invalid_erase_pixels_rejected": int(np.count_nonzero((plan.erase_mask > 0) & ~valid)),
+        "warp_support_enforced": True,
         "nearly_unchanged": nearly_unchanged,
         "result_hint": "accepted_but_almost_no_visible_change" if nearly_unchanged else "ok",
         "source_background_authority": False,
@@ -757,8 +777,8 @@ def execute_aligned_overlay(
     return AlignedOverlayResult(
         image=rendered,
         layer_rgba=layer,
-        erase_mask=plan.erase_mask.copy(),
-        source_ink_mask=plan.source_ink_mask.copy(),
+        erase_mask=safe_erase,
+        source_ink_mask=np.where(valid, plan.source_ink_mask, 0).astype(np.uint8),
         regions_overlay=_regions_overlay(target, plan.regions),
         plan=plan,
         diagnostics=diagnostics,

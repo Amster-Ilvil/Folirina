@@ -13,6 +13,7 @@ import numpy as np
 from .config import PipelineConfig
 from .inpainting import inpaint_image
 from .io_utils import load_json, read_image, save_json, write_image
+from .storage_clone import write_workspace_png
 from .manual_effect import (
     build_manual_effect_masks, estimate_source_background, composite_source_text_delta,
     strip_border_ring_components, clean_manual_target_text,
@@ -533,7 +534,7 @@ def apply_manual_force_transfer_review(page_dir: str | Path, config: PipelineCon
         page_dir, rendered, target, refresh_base=True
     )
     final_path = page_dir / "final_reviewed.png"
-    write_image(final_path, rendered)
+    write_workspace_png(final_path, rendered)
     save_json(page_dir / "manual_force_apply.json", {
         "schema": "manga_hd_translation_transfer.manual_force_apply.v1",
         "baseline": str(baseline_path),
@@ -568,7 +569,7 @@ def reset_manual_force_transfer_review(page_dir: str | Path, config: PipelineCon
         rendered, _ = _apply_target_layer_erase_to_rendered(page_dir, rendered, target, cfg, refresh_base=True)
         rendered, _ = _apply_target_layer_restore_to_rendered(page_dir, rendered, target, refresh_base=True)
     final_path = page_dir / "final_reviewed.png"
-    write_image(final_path, rendered)
+    write_workspace_png(final_path, rendered)
     return commit_reviewed_result(page_dir, final_path)
 
 __all__ = ['manual_force_auto_evidence_masks', '_auto_evidence_touching', '_manual_force_settings', '_manual_force_mask_regions', '_apply_manual_force_transfer_mask', 'apply_manual_force_transfer_review', 'reset_manual_force_transfer_review']

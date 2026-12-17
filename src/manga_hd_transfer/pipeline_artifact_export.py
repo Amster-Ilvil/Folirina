@@ -7,9 +7,7 @@ artifact naming, layer composition, debug/review exports, editable bundles and
 replace-translation sidecars without importing renderer implementations.
 """
 
-import os
 import shutil
-import tempfile
 from pathlib import Path
 
 import cv2
@@ -19,7 +17,7 @@ from .debug import mask_overlay, matching_overlay, registration_overlay, structu
 from .export import export_openraster, export_psd_imagemagick, make_text_layer_rgba, write_rgba
 from .io_utils import atomic_hardlink, save_json, write_image
 from .mask_transfer_audit import manual_reletter_required_rows, transfer_records_to_dict
-from .storage_clone import publish_independent_png
+from .storage_clone import publish_independent_file, publish_independent_png, workspace_png_params, write_workspace_png
 from .transfer_policy import (
     _replace_translation_regions,
     _replace_translation_groups,
@@ -30,38 +28,6 @@ from .transfer_policy import (
 
 def _replace_with_hardlink(alias: Path, target: Path) -> bool:
     return atomic_hardlink(alias, target)
-
-
-def _publish_existing_file(alias: Path, target: Path) -> None:
-    """Publish an already encoded artifact without encoding the pixels again.
-
-    The page-local ``final.png`` is authoritative and has already been written
-    atomically.  Book-level finals used to re-run PNG encoding on the exact same
-    pixels.  Prefer an atomic hard-link replacement; on cross-device filesystems,
-    copy bytes to a sibling temp, fsync that temp, then replace the destination.
-    """
-    alias.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{alias.name}.", suffix=".tmp", dir=str(alias.parent))
-    os.close(fd)
-    tmp = Path(tmp_name)
-    try:
-        tmp.unlink(missing_ok=True)
-        try:
-            os.link(target, tmp)
-        except OSError:
-            with target.open("rb") as src, tmp.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-                dst.flush()
-                try:
-                    os.fsync(dst.fileno())
-                except OSError:
-                    pass
-        os.replace(tmp, alias)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
 
 
 def export_page_artifacts(
@@ -111,7 +77,6 @@ def export_page_artifacts(
     active_mode = str(project.meta.get("transfer_mode", "mask_replace") or "mask_replace").strip().lower()
     active_mask_cfg = (
         config.direct_patch if active_mode == "direct_patch"
-        else config.hybrid.mask if active_mode == "hybrid"
         else config.mask_replace
     )
     source_original_path = page_root / "source_original.png"
@@ -126,12 +91,6 @@ def export_page_artifacts(
     text_layer_path = page_root / "text_layer.png"
     transfer_layer_path = page_root / "mask_transfer_layer.png"
     direct_layer_path = page_root / "direct_patch_layer.png"
-    hybrid_transfer_layer_path = page_root / "hybrid_transfer_layer.png"
-    hybrid_transfer_mask_path = page_root / "hybrid_transfer_mask.png"
-    hybrid_text_layer_path = page_root / "hybrid_text_layer.png"
-    reletter_text_layer_path = page_root / "reletter_text_layer.png"
-    hybrid_transfer_json_path = page_root / "hybrid_transfer.json"
-    reletter_json_path = page_root / "reletter.json"
     chinese_layer_path = page_root / "chinese_transfer_layer.png"
     transfer_mask_path = page_root / "mask_transfer_mask.png"
     direct_region_path = page_root / "direct_patch_regions.png"
@@ -139,14 +98,13 @@ def export_page_artifacts(
 
     persistent_level = int(max(0, min(9, getattr(config.export, "persistent_png_compression", 4))))
     sparse_level = int(max(0, min(9, getattr(config.export, "sparse_png_compression", 9))))
-    persistent_png = [cv2.IMWRITE_PNG_COMPRESSION, persistent_level]
-    sparse_png = [cv2.IMWRITE_PNG_COMPRESSION, sparse_level]
+    sparse_png = workspace_png_params(sparse_level)
 
     source_publish = None
     if bool(getattr(config.export, "prefer_input_reflink", True)):
         source_publish = publish_independent_png(source_path_local, source_original_path)
     if source_publish is None:
-        write_image(source_original_path, source, params=persistent_png)
+        write_workspace_png(source_original_path, source, level=persistent_level)
         source_publish = "encoded"
     # The primary/authority source equals the selected source on the common path.
     # Do not store the same lossless page twice. Secondary-source arbitration
@@ -157,7 +115,7 @@ def export_page_artifacts(
         if bool(getattr(config.export, "prefer_input_reflink", True)):
             authority_publish = publish_independent_png(authority_source_path, authority_source_path_artifact)
         if authority_publish is None:
-            write_image(authority_source_path_artifact, authority_source, params=persistent_png)
+            write_workspace_png(authority_source_path_artifact, authority_source, level=persistent_level)
     else:
         if not _replace_with_hardlink(authority_source_path_artifact, source_original_path):
             authority_artifact_path = source_original_path
@@ -166,9 +124,27 @@ def export_page_artifacts(
     if bool(getattr(config.export, "prefer_input_reflink", True)):
         target_publish = publish_independent_png(target_path_local, original_path)
     if target_publish is None:
-        write_image(original_path, target, params=persistent_png)
+        write_workspace_png(original_path, target, level=persistent_level)
         target_publish = "encoded"
-    write_image(final_local, rendered, params=persistent_png)
+    # Export after every late repair and colour-restoration pass. The clean
+    # base must be the same raster used for the editable layers, not an early
+    # target-first snapshot. Preserve the renderer's final pixels.
+    if active_mode == "direct_patch" and mask_transfer is not None:
+        from .direct_layer_contract import finalize_direct_layers
+        text_preview = make_text_layer_rgba(target.shape[:2], lettering_masks, color=config.lettering.fill)
+        transfer_rgba, contract = finalize_direct_layers(
+            target, inpaint_result.image, rendered, transfer_rgba,
+            mask_transfer.composite_mask, text_preview,
+        )
+        mask_transfer.layer_rgba = transfer_rgba
+        project.meta["direct_layer_contract"] = contract
+        write_workspace_png(page_root / "target_clean_base.png", inpaint_result.image, level=persistent_level)
+        project.artifacts["target_clean_base"] = str(page_root / "target_clean_base.png")
+    elif (project.meta.get("target_first_colour") or {}).get("applied", 0):
+        # Preserve Mask/Auto's existing clean-base artifact contract as well.
+        write_workspace_png(page_root / "target_clean_base.png", inpaint_result.image, level=persistent_level)
+        project.artifacts["target_clean_base"] = str(page_root / "target_clean_base.png")
+    write_workspace_png(final_local, rendered, level=persistent_level)
     project.meta["workspace_storage"] = {
         "source_original": source_publish,
         "target_original": target_publish,
@@ -190,17 +166,16 @@ def export_page_artifacts(
         if mask_transfer is not None and mask_transfer.clear_mask is not None
         else mask_result.mask
     )
-    write_review_preview = bool(review_queue_for_preview) or bool(getattr(config.export, "save_review_preview_always", False))
-    if write_review_preview:
+    if review_queue_for_preview:
         write_image(
             review_preview_path,
-            _review_candidate_overlay(rendered, review_queue_for_preview, effective_mask=review_effective_mask) if review_queue_for_preview else rendered,
+            _review_candidate_overlay(rendered, review_queue_for_preview, effective_mask=review_effective_mask),
+            params=workspace_png_params(persistent_level),
         )
+    elif config.export.save_review_preview_always:
+        publish_independent_file(final_local, review_preview_path)
     else:
-        # Preserve the long-standing review_preview artifact without another
-        # full-resolution copy. It is exactly final when there is no queue.
-        if not _replace_with_hardlink(review_preview_path, final_local):
-            review_preview_path.unlink(missing_ok=True)
+        review_preview_path.unlink(missing_ok=True)
 
     exact_clear = review_effective_mask
     write_image(target_clear_mask_path, exact_clear, params=sparse_png)
@@ -213,12 +188,15 @@ def export_page_artifacts(
     save_json(transfer_audit_path, transfer_audit)
 
     if config.export.save_inpainted:
-        write_image(inpainted_path, inpaint_result.image)
+        write_workspace_png(inpainted_path, inpaint_result.image, level=persistent_level)
     elif inpainted_path.exists():
         inpainted_path.unlink(missing_ok=True)
 
     if config.export.save_masks:
-        write_image(clear_mask_path, mask_result.mask, params=sparse_png)
+        if mask_result.mask is exact_clear or np.array_equal(mask_result.mask, exact_clear):
+            publish_independent_file(target_clear_mask_path, clear_mask_path)
+        else:
+            write_image(clear_mask_path, mask_result.mask, params=sparse_png)
         if bool(getattr(config.export, "save_component_masks", False)):
             for unit_id, mask in mask_result.per_unit.items():
                 write_image(page_root / "masks" / f"{unit_id}.png", mask, params=sparse_png)
@@ -239,43 +217,34 @@ def export_page_artifacts(
     write_rgba(text_layer_path, text_rgba, params=sparse_png)
     # Mode-owned aliases make restore/review/export decisions independent. The
     # generic text_layer remains the final-composition interchange artifact.
-    if active_mode == "hybrid":
-        if not _replace_with_hardlink(hybrid_text_layer_path, text_layer_path):
-            write_rgba(hybrid_text_layer_path, text_rgba, params=sparse_png)
-    elif active_mode == "reletter":
-        if not _replace_with_hardlink(reletter_text_layer_path, text_layer_path):
-            write_rgba(reletter_text_layer_path, text_rgba, params=sparse_png)
-    chinese_rgba = np.zeros_like(text_rgba)
+    active_transfer_layer_path = direct_layer_path if active_mode == "direct_patch" else transfer_layer_path
     if mask_transfer is not None:
+        write_rgba(active_transfer_layer_path, transfer_rgba, params=sparse_png)
         if active_mode == "direct_patch":
             # Direct has its own artifacts even when only bounded Koharu semantic
             # completion ran after the whole-container plan was rejected.
-            write_rgba(direct_layer_path, transfer_rgba, params=sparse_png)
             write_image(direct_region_path, mask_transfer.composite_mask, params=sparse_png)
-        elif active_mode == "hybrid":
-            write_rgba(hybrid_transfer_layer_path, transfer_rgba, params=sparse_png)
-            write_image(hybrid_transfer_mask_path, mask_transfer.composite_mask, params=sparse_png)
         else:
-            write_rgba(transfer_layer_path, transfer_rgba, params=sparse_png)
             write_image(transfer_mask_path, mask_transfer.composite_mask, params=sparse_png)
-        chinese_rgba = transfer_rgba.copy()
-    text_use = text_rgba[..., 3] > 0
-    chinese_rgba[text_use, :3] = text_rgba[text_use, :3]
-    chinese_rgba[..., 3] = np.maximum(chinese_rgba[..., 3], text_rgba[..., 3])
-    write_rgba(chinese_layer_path, chinese_rgba, params=sparse_png)
+    if mask_transfer is None:
+        publish_independent_file(text_layer_path, chinese_layer_path)
+    else:
+        text_use = text_rgba[..., 3] > 0
+        if np.any(text_use):
+            chinese_rgba = transfer_rgba.copy()
+            chinese_rgba[text_use, :3] = text_rgba[text_use, :3]
+            chinese_rgba[..., 3] = np.maximum(chinese_rgba[..., 3], text_rgba[..., 3])
+            write_rgba(chinese_layer_path, chinese_rgba, params=sparse_png)
+        else:
+            publish_independent_file(active_transfer_layer_path, chinese_layer_path)
 
     if config.export.layer_bundle:
         ora_path = page_root / "editable.ora"
         export_openraster(ora_path, target, inpaint_result.image, text_rgba, transfer_rgba if mask_transfer is not None else None)
         psd_path = page_root / "editable.psd"
-        active_transfer_layer_path = (
-            direct_layer_path if active_mode == "direct_patch"
-            else hybrid_transfer_layer_path if active_mode == "hybrid"
-            else transfer_layer_path
-        )
         # PSD needs an on-disk inpainted base; create it lazily only for bundles.
         if not inpainted_path.exists():
-            write_image(inpainted_path, inpaint_result.image)
+            write_workspace_png(inpainted_path, inpaint_result.image, level=persistent_level)
         psd_ok = export_psd_imagemagick(
             psd_path, original_path, inpainted_path, text_layer_path,
             active_transfer_layer_path if mask_transfer is not None and active_transfer_layer_path.exists() else None,
@@ -295,7 +264,6 @@ def export_page_artifacts(
         if mask_transfer is not None:
             debug_name = (
                 "debug_direct_patch.png" if active_mode == "direct_patch"
-                else "debug_hybrid.png" if active_mode == "hybrid"
                 else "debug_mask_replace.png"
             )
             write_image(page_root / debug_name, mask_overlay(target, mask_transfer.composite_mask))
@@ -307,12 +275,12 @@ def export_page_artifacts(
         for stale in page_root.glob("debug_*.png"):
             stale.unlink(missing_ok=True)
 
-    if mask_transfer is not None and active_mode in {"mask_replace", "hybrid"} and bool(getattr(active_mask_cfg, "save_patch_artifacts", True)):
-        transfer_json_path = hybrid_transfer_json_path if active_mode == "hybrid" else (page_root / "mask_transfer.json")
+    if mask_transfer is not None and active_mode == "mask_replace" and bool(getattr(active_mask_cfg, "save_patch_artifacts", True)):
+        transfer_json_path = page_root / "mask_transfer.json"
         save_json(
             transfer_json_path,
             {
-                "schema": "folirina.hybrid_transfer.v1" if active_mode == "hybrid" else "folirina.mask_transfer.v1",
+                "schema": "folirina.mask_transfer.v1",
                 "mode": active_mode,
                 "applied_count": mask_transfer.applied_count,
                 "matches": [m.to_dict() for m in mask_transfer.matches],
@@ -320,17 +288,6 @@ def export_page_artifacts(
                 "manual_reletter_required": manual_reletter_required_rows(mask_transfer.records),
             },
         )
-    if active_mode == "reletter":
-        save_json(
-            reletter_json_path,
-            {
-                "schema": "folirina.reletter.v1",
-                "mode": "reletter",
-                "successful_regions": int(sum(1 for x in lettering_masks if x is not None)),
-                "text_layer": reletter_text_layer_path.name if reletter_text_layer_path.exists() else "",
-            },
-        )
-
     if active_mode == "direct_patch" and mask_transfer is not None:
         save_json(
             page_root / "direct_patch.json",
@@ -348,7 +305,7 @@ def export_page_artifacts(
 
     if final_path is not None:
         final_book = Path(final_path)
-        _publish_existing_file(final_book, final_local)
+        publish_independent_file(final_local, final_book)
         project.artifacts["book_final"] = str(final_book)
     project.artifacts.update(
         {
@@ -368,12 +325,6 @@ def export_page_artifacts(
             "mask_transfer_layer": str(transfer_layer_path) if transfer_layer_path.exists() else "",
             "mask_transfer_mask": str(transfer_mask_path) if transfer_mask_path.exists() else "",
             "mask_transfer_json": str(page_root / "mask_transfer.json") if (page_root / "mask_transfer.json").exists() else "",
-            "hybrid_transfer_layer": str(hybrid_transfer_layer_path) if hybrid_transfer_layer_path.exists() else "",
-            "hybrid_transfer_mask": str(hybrid_transfer_mask_path) if hybrid_transfer_mask_path.exists() else "",
-            "hybrid_transfer_json": str(hybrid_transfer_json_path) if hybrid_transfer_json_path.exists() else "",
-            "hybrid_text_layer": str(hybrid_text_layer_path) if hybrid_text_layer_path.exists() else "",
-            "reletter_text_layer": str(reletter_text_layer_path) if reletter_text_layer_path.exists() else "",
-            "reletter_json": str(reletter_json_path) if reletter_json_path.exists() else "",
             "direct_patch_layer": str(direct_layer_path) if direct_layer_path.exists() else "",
             "direct_patch_regions": str(direct_region_path) if direct_region_path.exists() else "",
             "direct_patch_json": str(page_root / "direct_patch.json") if (page_root / "direct_patch.json").exists() else "",
@@ -383,7 +334,7 @@ def export_page_artifacts(
     )
 
     manual_queue = []
-    if not direct_container_fast and active_mode in {"mask_replace", "hybrid"}:
+    if not direct_container_fast and active_mode == "mask_replace":
         route_meta = project.meta.get(active_mode, {}) if isinstance(project.meta.get(active_mode), dict) else {}
         manual_queue = list(route_meta.get("manual_reletter_required", []) or [])
     if manual_queue:

@@ -17,6 +17,7 @@ ROUTES: tuple[StudioRoute, ...] = (
     StudioRoute("project", "页面管理", "PAGE MANAGER"),
     StudioRoute("models", "识别与配准", "DETECT & ALIGN"),
     StudioRoute("workbench", "替换工作台", "TRANSFER DESK"),
+    StudioRoute("roundtrip", "提取与回贴", "TEXT ROUNDTRIP"),
     StudioRoute("export", "出版输出", "EXPORT"),
     StudioRoute("settings", "设置", "SETTINGS"),
 )

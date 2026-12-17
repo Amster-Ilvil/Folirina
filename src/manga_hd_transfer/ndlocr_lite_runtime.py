@@ -23,6 +23,7 @@ from typing import Any, Callable
 import xml.etree.ElementTree as ET
 
 from .storage_paths import model_home
+from .novel_ocr_runtime import NDL_SOURCE, SHARED_PYTHON, shared_ndl_ready
 from .ocr_base import OCRBackend
 from .tls_support import apply_runtime_tls_environment
 
@@ -86,6 +87,8 @@ def venv_dir() -> Path:
 
 
 def venv_python() -> Path:
+    if shared_ndl_ready():
+        return SHARED_PYTHON
     return venv_dir() / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
@@ -98,8 +101,13 @@ def _emit(cb: ProgressFn | None, msg: str) -> None:
         cb(str(msg))
 
 
-def _env() -> dict[str, str]:
+def _env(*, offline: bool = False) -> dict[str, str]:
     env = os.environ.copy()
+    if offline:
+        env.pop("PYTHONHOME", None)
+        env.pop("PYTHONPATH", None)
+        env.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", PYTHONDONTWRITEBYTECODE="1")
+        return env
     proxy = str(env.get("MHD_MODEL_PROXY", "") or "").strip()
     if proxy:
         env.update({"HTTP_PROXY": proxy, "HTTPS_PROXY": proxy, "http_proxy": proxy, "https_proxy": proxy})
@@ -130,8 +138,10 @@ def _run(cmd: list[str], *, progress: ProgressFn | None = None, timeout: float =
 
 
 def _source_path(py: Path) -> Path | None:
+    if py == SHARED_PYTHON and shared_ndl_ready():
+        return NDL_SOURCE
     try:
-        proc = subprocess.run([str(py), "-c", source_probe_script()], capture_output=True, text=True, encoding="utf-8", errors="replace", env=_env(), timeout=30)
+        proc = subprocess.run([str(py), "-c", source_probe_script()], capture_output=True, text=True, encoding="utf-8", errors="replace", env=_env(offline=True), timeout=30)
     except Exception:
         return None
     if proc.returncode != 0:
@@ -150,10 +160,15 @@ def runtime_status() -> NDLOCRLiteRuntimeStatus:
         return NDLOCRLiteRuntimeStatus(False, str(py), None, "NDLOCR-Lite 已有 venv，但无法导入 ocr 模块。")
     coreml = False
     try:
-        probe = subprocess.run([str(py), "-c", "import onnxruntime as o; print('CoreMLExecutionProvider' in o.get_available_providers())"], capture_output=True, text=True, env=_env(), timeout=30)
+        probe = subprocess.run([str(py), "-c", "import onnxruntime as o; print('CoreMLExecutionProvider' in o.get_available_providers())"], capture_output=True, text=True, env=_env(offline=True), timeout=30)
         coreml = probe.returncode == 0 and probe.stdout.strip().lower() == "true"
     except Exception:
         pass
+    if py == SHARED_PYTHON:
+        return NDLOCRLiteRuntimeStatus(
+            True, str(py), str(source), f"复用 Novel Formatter 的 NDLkotenOCR-Lite：{source}",
+            coreml_available=False, version="2.0.0",
+        )
     return NDLOCRLiteRuntimeStatus(True, str(py), str(source), f"NDLOCR-Lite v{NDL_VERSION} 已就绪：{py} · source={source}", coreml_available=coreml)
 
 
@@ -191,7 +206,7 @@ def _write_ndl_wrapper(path: Path) -> None:
 
 def _cli_args(py: Path) -> str:
     try:
-        proc = subprocess.run([str(py), "-c", "import ocr,inspect; import pathlib; print(pathlib.Path(ocr.__file__).resolve())"], capture_output=True, text=True, env=_env(), timeout=30)
+        proc = subprocess.run([str(py), "-c", "import ocr,inspect; import pathlib; print(pathlib.Path(ocr.__file__).resolve())"], capture_output=True, text=True, env=_env(offline=True), timeout=30)
         if proc.returncode != 0:
             return ""
         return proc.stdout.strip()
@@ -204,7 +219,7 @@ def _build_cli(py: Path, source: Path, input_path: Path, output_dir: Path, lang:
     # --output.  We inspect --help once per subprocess to keep minor CLI drift
     # across patch releases from breaking the adapter.
     try:
-        help_proc = subprocess.run([str(py), "-m", "ocr", "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(source), env=_env(), timeout=30)
+        help_proc = subprocess.run([str(py), "-m", "ocr", "--help"], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(source), env=_env(offline=True), timeout=30)
         help_text = (help_proc.stdout or "") + "\n" + (help_proc.stderr or "")
     except Exception:
         help_text = ""
@@ -218,6 +233,8 @@ def _build_cli(py: Path, source: Path, input_path: Path, output_dir: Path, lang:
     cmd += ["--output", str(output_dir)]
     if "--langcode" in help_text:
         cmd += ["--langcode", str(lang or "ja")]
+    if py == SHARED_PYTHON and "--json-only" in help_text:
+        return [*cmd, "--json-only"]
     if "--json" in help_text:
         cmd += ["--json"]
     if "--xml" in help_text:
@@ -258,8 +275,13 @@ def _json_rows(obj: Any) -> list[dict[str, Any]]:
     elif isinstance(obj, dict):
         text = obj.get("text") or obj.get("string") or obj.get("transcription")
         poly = _point_list(obj.get("polygon") or obj.get("poly") or obj.get("points")) or _bbox_from_any(obj)
+        if poly is None and (corners := _point_list(obj.get("boundingBox"))):
+            xs, ys = zip(*corners)
+            x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+            if x1 > x0 and y1 > y0:
+                poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
         if text is not None and poly:
-            rows.append({"text": str(text), "polygon": poly, "confidence": obj.get("confidence", obj.get("score", 1.0)), "order": obj.get("reading_order", obj.get("order", len(rows))), "raw": obj})
+            rows.append({"text": str(text), "polygon": poly, "confidence": obj.get("confidence", obj.get("score", 1.0)), "order": obj.get("reading_order", obj.get("order", obj.get("id", len(rows)))), "raw": obj})
         for key, value in obj.items():
             if key not in {"text","string","transcription","polygon","poly","points","bbox","box","rect"}:
                 rows.extend(_json_rows(value))
@@ -324,6 +346,8 @@ def _parse_outputs(out: Path) -> list[dict[str, Any]]:
 
 def recognize_file(image_path: str | Path, *, lang: str = "ja", runtime_path: str | Path | None = None, coreml: bool = False, coreml_compute_units: str = "ane", timeout: int = 300, assumed_confidence: float = 0.72) -> dict[str, Any]:
     py = Path(runtime_path).expanduser() / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python") if runtime_path else venv_python()
+    if py == SHARED_PYTHON:
+        coreml = False
     source = _source_path(py)
     if not py.is_file() or source is None:
         raise RuntimeError("NDLOCR-Lite 独立运行时尚未就绪。请在模型中心安装 NDLOCR-Lite 依赖。")
@@ -333,7 +357,7 @@ def recognize_file(image_path: str | Path, *, lang: str = "ja", runtime_path: st
     with tempfile.TemporaryDirectory(prefix="folirina-ndl-") as td:
         root = Path(td); out = root / "output"; out.mkdir()
         wrapper = root / "entry.py"; _write_ndl_wrapper(wrapper)
-        env = _env(); env["MHD_NDL_SOURCE"] = str(source); env["MHD_NDL_COREML"] = "1" if coreml else "0"; env["MHD_NDL_COREML_UNITS"] = str(coreml_compute_units or "ane")
+        env = _env(offline=True); env["MHD_NDL_SOURCE"] = str(source); env["MHD_NDL_COREML"] = "1" if coreml else "0"; env["MHD_NDL_COREML_UNITS"] = str(coreml_compute_units or "ane")
         cmd = _build_cli(py, source, src, out, lang)
         # Run through the wrapper so provider patching happens before NDL imports\n        # DEIM/PARSeq modules and constructs ONNXRuntime sessions.\n        cmd = [str(py), str(wrapper), *cmd[3:]]
         proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(source), env=env, timeout=max(30,int(timeout)))
@@ -371,7 +395,6 @@ class NDLOCRLiteBackend(OCRBackend):
         from .models import TextBlock
         payload = recognize_file(
             path, lang=self.lang,
-            runtime_path=str(Path(self.runtime_python).resolve().parent.parent.parent),
             coreml=bool(getattr(self._config, "ndlocr_lite_coreml_auto", True) and self._status.coreml_available and platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}),
             coreml_compute_units=str(getattr(self._config, "ndlocr_lite_coreml_compute_units", "ane") or "ane"),
             timeout=int(getattr(self._config, "ndlocr_lite_timeout_seconds", 300)),

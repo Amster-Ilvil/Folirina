@@ -97,11 +97,6 @@ MODULE_CONTRACTS: tuple[ModuleContract, ...] = (
         "Thin dispatcher only: routes each active mode into its private pixel_stage without owning renderer sequencing",
     ),
     ModuleContract(
-        "pipeline_ocr_cleanup", "application-ocr-cleanup",
-        ("pipeline", "gui_qt", "review_apply", "direct_containers", "mask_transfer", "pipeline_pixel_transfer_stage", "qa"),
-        "OCR-only paper-first background cleanup that cannot call pixel renderers or final QA",
-    ),
-    ModuleContract(
         "pipeline_transfer_authority", "application-evidence-boundary",
         ("pipeline", "gui_qt", "review_apply", "mask_transfer", "direct_containers", "pipeline_transfer_execution"),
         "Read-only semantic authority collection/classification for destructive completion decisions",
@@ -170,11 +165,6 @@ MODULE_CONTRACTS: tuple[ModuleContract, ...] = (
         "layout_evidence", "application-service",
         ("pipeline", "gui_qt", "review_apply", "mask_transfer", "direct_containers", "reletter_executor"),
         "Shared Koharu Layout evidence normalization plus canonical SOURCE/TARGET memory/disk cache for all modes",
-    ),
-    ModuleContract(
-        "koharu_flow_cells", "domain-service",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer", "lettering", "reletter_executor"),
-        "Optional Reletter-only non-overlapping joined-balloon flow-cell partition with topology-gated neck recovery",
     ),
     ModuleContract(
         "pipeline_ocr_service", "application-service",
@@ -337,24 +327,9 @@ MODULE_CONTRACTS: tuple[ModuleContract, ...] = (
         "Renderer-independent mask route/candidate eligibility decisions",
     ),
     ModuleContract(
-        "reletter_executor", "application-service",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer"),
-        "Reletter-only OCR execution over already-paired SOURCE/TARGET regions",
-    ),
-    ModuleContract(
         "gui_workers", "ui-worker",
         ("gui_qt", "pipeline", "review_apply", "mask_transfer"),
         "Qt background workers for page actions, probes, downloads and runtime preparation",
-    ),
-    ModuleContract(
-        "reletter_binding", "domain",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer"),
-        "SOURCE/TARGET bubble identity, subregion binding and Region OCR normalization",
-    ),
-    ModuleContract(
-        "reletter_layout", "domain",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer"),
-        "Reletter layout hints and source-layout projection",
     ),
     ModuleContract(
         "transfer_completion", "domain",

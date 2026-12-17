@@ -33,6 +33,7 @@ from .text_transfer import (
     target_white_container_text_mask,
 )
 from .overlay import compose_direct_overlay
+from .ink_integrity import restore_source_backed_pinholes
 from .content_audit import _evaluate_content_completeness
 
 
@@ -250,6 +251,36 @@ def _semantic_supported_content_audit_mask(
     diag["used"] = True
     diag["reason"] = "koharu_semantic_text_supported_literal_ink"
     return supported, diag
+
+
+
+def _literal_dark_core_audit_mask(source_gate, source_raster, clarity_diag, cfg):
+    """Use actual source luminance for dark-ink QA; never grant write authority.
+
+    Restricted to the clean, fidelity-locked white raster branch. A filled
+    detector polygon is not an ink mask. On shadowed paper or incomplete
+    evidence the original conservative audit remains in force.
+    """
+    d = {"used": False, "reason": "not_clean_white_fidelity", "threshold": 220}
+    if source_gate is None or not isinstance(source_raster, np.ndarray):
+        return source_gate, d
+    if source_raster.ndim != 3 or source_raster.shape[:2] != source_gate.shape:
+        d["reason"] = "shape_mismatch"
+        return source_gate, d
+    if not (clarity_diag.get("applied") and clarity_diag.get("source_raster_fidelity_lock")
+            and float(clarity_diag.get("paper_gray", 0)) >= 250
+            and not clarity_diag.get("scan_shadow_filter_applied", True)):
+        return source_gate, d
+    gray = cv2.cvtColor(source_raster, cv2.COLOR_BGR2GRAY)
+    gate = source_gate > 0
+    core = gate & (gray <= 220)
+    d.update(gate_pixels=int(gate.sum()), literal_dark_pixels=int(core.sum()),
+             light_or_paper_pixels=int((gate & ~core).sum()))
+    if d["literal_dark_pixels"] < max(18, int(getattr(cfg, "content_completeness_min_ink_pixels", 18))):
+        d["reason"] = "insufficient_literal_dark_ink"
+        return source_gate, d
+    d.update(used=True, reason="actual_source_dark_ink_not_filled_polygon")
+    return core.astype(np.uint8) * 255, d
 
 
 def _mapped_bbox(coord_space: SourceCoordinateSpace, bbox: tuple[int, int, int, int], target_shape: tuple[int, int], pad: int = 6) -> list[int]:
@@ -1267,6 +1298,54 @@ def _refine_direct_source_hint_mask(
     return mask_refiner(source_gray,filled,inset,cfg)
 
 
+def _same_native_ink_veto(source_gray, target_gray, homography, origin, authority):
+    """Test for positive evidence of an unnecessary paper wipe, not for text.
+
+    The local bubble fit is the proposal, not an independent reference. Use the
+    saved full-page registration to ask whether even one dark source pixel has
+    no nearby ink on TARGET. A single novel mark keeps the usual review path.
+    """
+    height, width = authority.shape
+    x, y = origin
+    crop = np.array([[1., 0., -x], [0., 1., -y], [0., 0., 1.]]) @ homography
+    source = cv2.warpPerspective(source_gray, crop, (width, height), borderValue=255)
+    native = target_gray[y:y + height, x:x + width]
+    mask = authority > 0
+    source_core = (source < 155) & mask
+    target_core = (native < 155) & mask
+    if min(np.count_nonzero(source_core), np.count_nonzero(target_core)) < 128:
+        return False
+    kernel = np.ones((5, 5), np.uint8)
+    if np.any(source_core & (cv2.erode(native, kernel) > 160)):
+        return False
+    # A large amount of TARGET-only lettering also warrants keeping the proposal.
+    return bool(np.mean(cv2.erode(source, kernel)[target_core] <= 160) >= .80)
+
+
+def _unverified_container_artwork_risk(
+    *, page_size, rect_size, region_pixels, write_pixels, source_ink_pixels,
+    spread, exact_white_clear, source_semantic_pixels, target_semantic_pixels,
+):
+    """Reject panel-scale or washed-out white guesses before any raster write.
+
+    Connected low-saturation paper is not in itself evidence of a speech
+    balloon: pale faces, hair, and the panel background join to that region.
+    A rejected candidate remains available for human Review; no fallback may
+    mistake this decision for an accepted whole-container patch.
+    """
+    w, h = page_size
+    rw, rh = rect_size
+    area = max(1, int(region_pixels))
+    bilateral_text = min(source_semantic_pixels, target_semantic_pixels) >= 75
+    if not bilateral_text and rw >= .44*w and rh >= .125*h and area >= .037*w*h:
+        return "unverified_panel_sized_container"
+    if (not bilateral_text and exact_white_clear and area >= .007*w*h
+            and spread >= 9 and write_pixels >= .55*area
+            and source_ink_pixels <= .18*area):
+        return "sparse_ink_large_paper_wash"
+    return ""
+
+
 def build_source_direct_container_plan(
     source: np.ndarray,
     target: np.ndarray,
@@ -2065,6 +2144,7 @@ def build_source_direct_container_plan(
                 white_source_clarity_black_boost=int(getattr(cfg, "direct_white_clarity_black_boost", 0)),
                 white_source_clarity_pure_white_floor=int(getattr(cfg, "direct_white_clarity_pure_white_floor", 248)),
                 white_source_clarity_min_text_pixels=int(getattr(cfg, "direct_white_clarity_min_text_pixels", 18)),
+                direct_source_ink_pinholes_repair_enabled=bool(getattr(cfg, "direct_source_ink_pinholes_repair_enabled", True)),
                 post_structural_restore_enabled=bool(getattr(cfg, "direct_post_structural_restore_enabled", True)),
                 post_structural_restore_target_dark_max=int(getattr(cfg, "direct_post_structural_restore_target_dark_max", 205)),
                 post_structural_restore_min_lighten=int(getattr(cfg, "direct_post_structural_restore_min_lighten", 18)),
@@ -2160,6 +2240,20 @@ def build_source_direct_container_plan(
             "changed_after_restore": int(changed_after_restore),
             "post_structural_restore": post_structural_restore_diag,
         })
+        # The legacy non-borderless Direct path does not go through the white
+        # overlay's integrity guard. Apply the same SOURCE-only pinhole check
+        # before finalizing the write mask. Never run on coloured or mask modes.
+        if white_mode and complete_white_ink and not bool(getattr(cfg, "direct_borderless_overlay_enabled", False)):
+            candidate_region, pinhole_diag = restore_source_backed_pinholes(
+                candidate_region, local_src, local_source_text_mask, local_mask_u8,
+                protected=local_target_border_protected,
+                enabled=bool(getattr(cfg, "direct_source_ink_pinholes_repair_enabled", True)),
+            )
+            colored_transfer_diag["source_ink_pinholes"] = pinhole_diag
+            local_write_mask = cv2.bitwise_or(
+                local_write_mask,
+                np.any(candidate_region != target_region_before, axis=2).astype(np.uint8) * 255,
+            )
         # A flattened result can reuse an identical TARGET pixel, but its
         # editable Chinese foreground cannot omit that pixel. Blank-first
         # composition clears TARGET later; a difference-only layer would then
@@ -2209,6 +2303,39 @@ def build_source_direct_container_plan(
                 compact_components=compact,
                 compact_ratio=compact_ratio,
                 spiky=spiky,
+            )
+            rejected_by_artwork += 1
+            continue
+        artwork_risk = _unverified_container_artwork_risk(
+            page_size=(tw, th), rect_size=(int(tx1-tx0), int(ty1-ty0)),
+            region_pixels=int(np.count_nonzero(region_u8)),
+            write_pixels=write_pixels, source_ink_pixels=ink_pixels,
+            spread=float((colored_transfer_diag.get("target_white_flatness") or {}).get("robust_spread", 0.0) or 0.0),
+            exact_white_clear=bool(colored_transfer_diag.get("white_full_clear_applied", False)),
+            source_semantic_pixels=int(cv2.countNonZero(forced_source_text)),
+            target_semantic_pixels=int(cv2.countNonZero(forced_target_text)),
+        )
+        # Raster-derived pseudo text hints may enclose a face, garment or
+        # panel, with no independent lettering detections in either edition.
+        # A local fit can shift that common drawing and manufacture "different
+        # ink". Refuse a wide paper wipe only when the original registration
+        # proves that all source ink already lies on TARGET, and the renderer
+        # can identify almost no changed target text. This gate never
+        # authorizes a write or overrides semantic evidence.
+        if (not artwork_risk and hint_backend == "pseudo_text_barrier" and white_mode
+                and colored_transfer_diag.get("white_full_clear_applied", False)
+                and not cv2.countNonZero(forced_source_text) and not cv2.countNonZero(forced_target_text)
+                and evidence_target_pixels <= .001 * region_pixels
+                and write_pixels >= .12 * region_pixels
+                and _same_native_ink_veto(source_gray, target_gray, H, (tx0, ty0), region_u8)):
+            artwork_risk = "registered_source_ink_already_on_target_no_bilateral_text"
+        if artwork_risk:
+            _append_manual_effect_candidate(
+                manual_effect_candidates,
+                source_bbox=(x, y, x + bw, y + bh),
+                target_bbox=[int(tx0), int(ty0), int(tx1), int(ty1)],
+                reason=artwork_risk, hint_backend=hint_backend, source_hint=is_source_hint,
+                compact_components=compact, compact_ratio=compact_ratio, spiky=spiky,
             )
             rejected_by_artwork += 1
             continue
@@ -2374,6 +2501,26 @@ def build_source_direct_container_plan(
                 forced_source_text,
                 cfg,
             )
+        # The Koharu polygon is a spatial gate, not literal dark ink.  On a
+        # proven clean white SOURCE, its filled interior can include large
+        # areas of unchanged white paper.  Compare dark source cores against
+        # the same <=220 raster criterion used by the independent final audit.
+        # Keep the original gate and its raw coverage in the diagnostic; do
+        # not change any rendering, target residual check, or QA threshold.
+        raw_source_audit_mask = source_audit_mask
+        source_audit_mask, literal_diag = _literal_dark_core_audit_mask(
+            source_audit_mask, local_src, clarity_audit_diag, cfg,
+        )
+        if literal_diag["used"]:
+            raw_rec = MaskTransferRecord(sid, tid, conf, True, "raw_source_gate_audit")
+            _evaluate_content_completeness(
+                raw_rec, raw_source_audit_mask, target_audit_mask, dst_region, cfg,
+                tolerance_px=max(2, int(getattr(cfg, "content_completeness_tolerance_px", 2))),
+                min_source_coverage=audit_min_source_coverage,
+                max_target_residual=min(0.06, float(getattr(cfg, "content_completeness_max_target_residual", 0.10))),
+                target_invalidation_mask=local_write_mask,
+            )
+            literal_diag["original_gate_coverage"] = float(raw_rec.source_ink_coverage)
         _evaluate_content_completeness(
             rec, source_audit_mask, target_audit_mask, dst_region, cfg,
             tolerance_px=max(2, int(getattr(cfg, "content_completeness_tolerance_px", 2))),
@@ -2384,10 +2531,14 @@ def build_source_direct_container_plan(
         rec.meta["content_audit_min_source_coverage"] = float(audit_min_source_coverage)
         rec.meta["source_raster_fidelity_audit"] = bool(source_fidelity_audit)
         rec.meta["content_audit_semantic_source_support"] = dict(semantic_audit_diag)
+        rec.meta["content_audit_literal_dark_core"] = literal_diag
         rec.meta["content_audit_source_basis"] = (
-            "koharu_semantic_supported_literal_ink"
-            if bool(semantic_audit_diag.get("used"))
-            else "renderer_compact_source_ink"
+            "literal_source_dark_core_within_authority"
+            if literal_diag["used"] else (
+                "koharu_semantic_supported_literal_ink"
+                if bool(semantic_audit_diag.get("used"))
+                else "renderer_compact_source_ink"
+            )
         )
         if not bool(rec.content_complete):
             rec.review_required = True

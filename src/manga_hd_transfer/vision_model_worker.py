@@ -383,14 +383,27 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
     """
     from PIL import Image
     root = Path(req["model_dir"]).expanduser().resolve()
+    config_path = root / "inference_config.json"
+    native_resolution = int(json.loads(config_path.read_text()).get("resolution", 1152))
+    expected_variant = "highres" if native_resolution == 1920 else "1152"
+    variant = req.get("variant") or expected_variant
+    if variant != expected_variant:
+        raise ValueError(f"Koharu variant {variant} does not match checkpoint configuration {expected_variant}")
+    req = dict(req, variant=variant)
+    if variant == "highres":
+        req["shape"] = 1920
     loader_path = root / "load_model.py"
     weights = root / "model.safetensors"
     if not loader_path.is_file() or not weights.is_file():
         raise FileNotFoundError("Koharu Layout model directory is incomplete")
     effective_device = _select_device(str(req.get("device", "auto")))
     precision = resolve_precision(effective_device, req.get("precision", env_precision()))
-    optimize_weights_fp16 = bool(req.get("optimize_weights_fp16", False)) and effective_device == "mps" and precision == "fp16"
-    st = weights.stat(); key = ("koharu-layout", str(root), int(st.st_size), int(st.st_mtime_ns), effective_device, precision, optimize_weights_fp16)
+    optimize_weights_fp16 = bool(req.get("optimize_weights_fp16", False)) and req.get("variant") != "highres" and effective_device == "mps" and precision == "fp16"
+    checkpoint_state = []
+    for artifact in (weights, config_path, loader_path):
+        st = artifact.stat()
+        checkpoint_state.append((artifact.name, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    key = ("koharu-layout", str(root), variant, tuple(checkpoint_state), effective_device, precision, optimize_weights_fp16)
     model = _MODEL_CACHE.get(key)
     model_cache_hit = model is not None
     model_load_seconds = 0.0
@@ -426,6 +439,23 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
     if model_context is not None and hasattr(model_context, "device"):
         model_context.device = torch.device(effective_device)
 
+    variant = str(req.get("variant", "1152"))
+    if variant == "highres":
+        try:
+            from .koharu_highres import predict_highres
+        except ImportError:
+            from koharu_highres import predict_highres
+        started = time.perf_counter()
+        result = predict_highres(model, image, effective_device, precision, {
+            "text": float(req.get("text_threshold", .25)),
+            "onomatopoeia": float(req.get("sfx_threshold", .30)),
+            "bubble": float(req.get("bubble_threshold", .50)),
+            "panel": float(req.get("panel_threshold", .40)),
+        })
+        result.update(model_cache_hit=model_cache_hit, model_load_seconds=model_load_seconds,
+                      predict_seconds=round(time.perf_counter()-started,4), isolated_runtime=True,
+                      requested_device=str(req.get("device", "auto")))
+        return result
     orig_h, orig_w = image.shape[:2]
     model_shape = max(512, int(req.get("shape", 1152)))
     # RF-DETR already performs its network inference at ``model_shape``.  There
@@ -464,12 +494,18 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
         network = (getattr(model_context, "inference_model", None)
                    if getattr(model, "_is_optimized_for_inference", False)
                    else getattr(model_context, "model", None))
+        # A retry must not inherit the receipt from a failed forward.
+        observed_devices.clear()
         def capture_device(module, args):
             parameter = next(module.parameters(), None)
             if parameter is not None:
                 observed_devices["model_device"] = str(parameter.device)
-            if args and isinstance(args[0], torch.Tensor):
-                observed_devices["input_device"] = str(args[0].device)
+            value = args[0] if args else None
+            tensor = value if isinstance(value, torch.Tensor) else getattr(value, "tensors", None)
+            if isinstance(tensor, torch.Tensor):
+                observed_devices["input_device"] = str(tensor.device)
+                if tensor.ndim >= 3:
+                    observed_devices["network_shape"] = [int(n) for n in tensor.shape[-2:]]
         hook = network.register_forward_pre_hook(capture_device) if network is not None else None
         try:
             return model.predict(pil, **kwargs)
@@ -568,6 +604,9 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
         "requested_device": str(req.get("device", "auto")),
         "model_device": observed_devices.get("model_device", "unknown"),
         "input_device": observed_devices.get("input_device", "unknown"),
+        "model_variant": variant,
+        "network_shape": observed_devices.get("network_shape"),
+        "requested_network_shape": [model_shape, model_shape],
         "fallback_reason": fallback_reason,
         "precision": precision,
         "isolated_runtime":True,

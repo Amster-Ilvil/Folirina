@@ -48,3 +48,33 @@ def source_text_render(source: np.ndarray, source_mask: np.ndarray) -> tuple[np.
 
 
 __all__ = ["source_text_render"]
+
+
+def mono_paper_black_ink(source: np.ndarray, source_mask: np.ndarray):
+    """Extract opacity from flat monochrome paper without treating the semantic mask as ink.
+
+    Return None for reverse/texture/colour or insufficient paper evidence.
+    The caller owns the TARGET container and the approved mask.
+    """
+    use = source_mask > 0
+    if not use.any() or source.ndim != 3:
+        return None
+    x,y,w,h = cv2.boundingRect(source_mask.astype(np.uint8))
+    s=np.s_[max(0,y-6):min(source.shape[0],y+h+6),max(0,x-6):min(source.shape[1],x+w+6)]
+    roi=source[s]; u=use[s]; g=_gray(roi).astype(np.float32)
+    if np.mean(np.ptp(roi,axis=2)>12)>.002:
+        return None
+    ring=(cv2.dilate(u.astype(np.uint8),cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9)))>0)&~u
+    if ring.sum()<100:
+        return None
+    rv=g[ring]; paper=float(np.percentile(rv,75)); dark=float(np.percentile(g[u],10))
+    if paper<180 or dark>paper-90 or np.mean(np.abs(rv-paper)<=22)<.75:
+        return None
+    alpha=np.zeros(source_mask.shape,np.float32)
+    a=np.clip((paper-g)/max(paper-dark,90),0,1)
+    a[(g>=paper-5)|~u]=0
+    if np.count_nonzero(a>=.5)<25:
+        return None
+    alpha[s]=a
+    tone=np.full(source_mask.shape,max(0,min(32,dark)),np.float32)
+    return alpha,tone

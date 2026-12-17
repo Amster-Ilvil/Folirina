@@ -19,12 +19,15 @@ from .region_selection import selection_mask_from_row, bbox_from_mask
 from . import manual_effect as legacy_ops
 from .modes.mask_replace import open_text_manual as mask_ops
 from .modes.mask_replace import transfer_ops as mask_transfer_ops
-from .modes.hybrid import open_text_manual as hybrid_mask_ops
-from .modes.hybrid import transfer_ops as hybrid_transfer_ops
-from .modes.hybrid.lettering_ops import fit_text, composite_text
+from .lettering import fit_text, composite_text
 from .review_artifacts import safe_page_artifact_path
 from .text_only_transfer import target_text_mask_in_container
 from .region_alignment import aligned_source_roi as _aligned_source_roi
+from .region_alignment import (
+    aligned_source_coverage_roi,
+    feather_matched_hole_background,
+    feather_review_hole_background,
+)
 
 REGION_MODES = {
     "region_direct_patch",
@@ -34,6 +37,7 @@ REGION_MODES = {
     "region_white_bubble",
     "region_ocr",
     "region_brush_reveal",
+    "region_lama_repair",
 }
 
 
@@ -50,13 +54,11 @@ def _precise_region_engine(project: dict[str, Any], cfg: Any):
     automatic modes had been synchronized.  Direct/Reveal/Reletter pages still
     use Mask as the standalone manual Precise engine.
     """
-    if _project_mode(project) == "hybrid":
-        return hybrid_transfer_ops._transfer_open_complex_text_region, getattr(getattr(cfg, "hybrid", None), "mask", cfg), "hybrid"
     return mask_transfer_ops._transfer_open_complex_text_region_full, getattr(cfg, "mask_replace", cfg), "mask_replace"
 
 
 def _transparent_region_ops(project: dict[str, Any]):
-    return hybrid_mask_ops if _project_mode(project) == "hybrid" else mask_ops
+    return mask_ops
 
 
 def is_region_mode(mode: str) -> bool:
@@ -593,7 +595,7 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
     # Brush reveal commits are sparse exact-preview patches.  They deliberately
     # do not require a rectangle selection: the painted alpha itself is the
     # authority mask and may span arbitrary disconnected parts of the page.
-    if mode == "region_brush_reveal":
+    if mode in {"region_brush_reveal", "region_lama_repair"}:
         root = Path(page_dir) if page_dir is not None else None
         name = str(row.get("reveal_patch_file") or "").strip()
         box = [int(v) for v in list(row.get("reveal_patch_bbox") or row.get("target_bbox") or [])]
@@ -646,7 +648,14 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
             "hole_pixels": int(row.get("hole_pixels", 0) or 0),
             "restore_pixels": int(row.get("restore_pixels", 0) or 0),
             "preview_patch_replayed": True,
-            "diagnostics": {"sparse_patch": True, "patch_shape": [int(y1-y0), int(x1-x0)]},
+            "diagnostics": {
+                "sparse_patch": True,
+                "patch_shape": [int(y1-y0), int(x1-x0)],
+                **({
+                    "transparent_policy": "cn_glyph_only",
+                    "source_paper_or_background_revealed": False,
+                } if row.get("transparent_policy") == "cn_glyph_only" else {}),
+            },
         }
         return out, layer, clear, rec
 
@@ -656,6 +665,33 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
         raise ValueError("区域工具没有有效选区")
     bbox = bbox_from_mask(selection)
     diag: dict[str, Any] = {"selection_pixels": selected_px, "selection_bbox": bbox}
+
+    if mode == "region_transparent" and row.get("transparent_policy") == "cn_glyph_only":
+        from .transparent_bubble_reveal import execute_transparent_bubble
+        from .transparent_glyph_reveal import build_cn_glyph_only_plan, clip_cn_glyph_plan
+        plan, policy = build_cn_glyph_only_plan(
+            source, target, project, cfg, page_dir=page_dir,
+            source_offset_x=int(row.get("source_offset_x", 0)),
+            source_offset_y=int(row.get("source_offset_y", 0)),
+        )
+        if not plan.accepted:
+            raise ValueError(f"中文字形透明处理未取得可信蒙版：{plan.reason}")
+        glyph_pixels = clip_cn_glyph_plan(plan, selection)
+        result = execute_transparent_bubble(plan, source, current, policy)
+        alpha = 255 - result.jp_layer_rgba[:, :, 3]
+        out = result.image_rgb
+        layer[:, :, :3] = plan.aligned_source
+        layer[:, :, 3] = alpha
+        changed = np.any(out != current, axis=2)
+        return out, layer, clear, {
+            "id": str(row.get("id") or ""), "mode": mode, "success": True,
+            "target_bbox": bbox, "selection_kind": str((row.get("selection_spec") or {}).get("kind", "rect")),
+            "changed_pixels": int(np.count_nonzero(changed)), "pixel_changed": bool(np.any(changed)),
+            "authority_pixels": int(np.count_nonzero(alpha)), "target_clear_pixels": 0,
+            "outside_selection_changed_pixels": int(np.count_nonzero(changed & (selection == 0))),
+            "diagnostics": {**diag, **result.diagnostics, "transparent_policy": "cn_glyph_only",
+                            "selected_glyph_pixels": glyph_pixels, "ocr_used": False},
+        }
 
     # Every raster review tool uses the same deterministic erase-before-write
     # rule for a proven white speech balloon. The selection chooses the balloon;
@@ -701,7 +737,32 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
             if inset:
                 k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (inset * 2 + 1, inset * 2 + 1))
                 effective = cv2.erode(effective, k, iterations=1)
-        alpha_crop = _feather(effective, int(row.get("feather_px", 0 if mode == "region_direct_patch" else 1) or 0))
+        feather_px = int(row.get("feather_px", 0 if mode == "region_direct_patch" else 1) or 0)
+        blend_policy = row.get("feather_matched_background")
+        local_background_blend = mode == "region_hole_reveal" and blend_policy == "screen_tone_v3"
+        alpha_crop = effective if local_background_blend else _feather(effective, feather_px)
+        target_crop = target[ya:yb, xa:xb]
+        if mode == "region_hole_reveal":
+            valid = aligned_source_coverage_roi(
+                source.shape[:2], target.shape[:2], project, roi,
+                source_offset_x=int(row.get("source_offset_x", 0) or 0),
+                source_offset_y=int(row.get("source_offset_y", 0) or 0),
+            )
+            if local_background_blend:
+                alpha_crop = feather_review_hole_background(aligned_crop, target_crop, effective, valid, feather_px)
+                diag["feathered_background_pixels"] = int(
+                    np.count_nonzero((effective > 0) & (valid > 0) & (alpha_crop < 255))
+                )
+                diag["outside_source_clipped_pixels"] = int(np.count_nonzero((effective > 0) & (valid == 0)))
+            else:
+                if feather_px > 0 and blend_policy:
+                    alpha_crop = feather_matched_hole_background(
+                        aligned_crop, target_crop, effective, alpha_crop, feather_px + 3,
+                        screen_tone_aware=(blend_policy == "screen_tone_v2"),
+                    )
+                outside_source = (alpha_crop > 0) & (valid == 0)
+                alpha_crop[outside_source] = 0
+                diag["outside_source_clipped_pixels"] = int(np.count_nonzero(outside_source))
         current_crop = out[ya:yb, xa:xb].copy()
         out[ya:yb, xa:xb] = _alpha_composite(current_crop, aligned_crop, alpha_crop)
         layer_crop = _layer_from_rgb(aligned_crop, alpha_crop); layer[ya:yb, xa:xb] = layer_crop
@@ -1146,7 +1207,7 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
             "target_clear_pixels": int(cv2.countNonZero(clear)),
             "target_clear_base_pixels": int(cv2.countNonZero(clear_base)),
             "ocr_used": False,
-            "renderer_owner": "hybrid" if local_ops is hybrid_mask_ops else "mask_replace",
+            "renderer_owner": "mask_replace",
         })
 
     elif mode == "region_ocr":

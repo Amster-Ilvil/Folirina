@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import cv2
 from pathlib import Path
 
 import numpy as np
 
 from .cache import page_job_fingerprint
 from .config import PipelineConfig
-from .storage_clone import publish_independent_png
-from .io_utils import atomic_hardlink, read_image, save_json, stem_id, write_image
+from .storage_clone import publish_independent_file, publish_independent_png, write_workspace_png
+from .io_utils import atomic_hardlink, read_image, save_json, stem_id
 from .mode_contracts import get_mode_contract, mode_artifact_violations
 from .models import PagePair, PageProject, QAItem, RegistrationResult
 from .page_management import PageMark
@@ -64,11 +63,10 @@ def emit_passthrough_page(
     book_final = Path(final_path) if final_path is not None else page_final
     page_final.parent.mkdir(parents=True, exist_ok=True)
     book_final.parent.mkdir(parents=True, exist_ok=True)
-    write_image(page_final, target)
+    persistent_level = config.export.persistent_png_compression
+    write_workspace_png(page_final, target, level=persistent_level)
     if book_final != page_final:
-        cloned = publish_independent_png(page_final, book_final)
-        if cloned is None:
-            write_image(book_final, target)
+        publish_independent_file(page_final, book_final)
     # A passthrough content page can still need manual omission repair later.
     # Preserve the pair inside the page workspace when SOURCE pixels are
     # available so Codex/CLI results can be restored in the GUI without
@@ -79,14 +77,12 @@ def emit_passthrough_page(
         source_original = page_root / "source_original.png"
         source_authority_original = page_root / "source_authority_original.png"
         target_original = page_root / "target_original.png"
-        persistent_level = int(max(0, min(9, getattr(config.export, "persistent_png_compression", 4))))
-        persistent_png = [cv2.IMWRITE_PNG_COMPRESSION, persistent_level]
         source_method = publish_independent_png(pair.source_path, source_original) if bool(getattr(config.export, "prefer_input_reflink", True)) else None
         target_method = publish_independent_png(pair.target_path, target_original) if bool(getattr(config.export, "prefer_input_reflink", True)) else None
         if source_method is None:
-            write_image(source_original, source, params=persistent_png)
+            write_workspace_png(source_original, source, level=persistent_level)
         if target_method is None:
-            write_image(target_original, target, params=persistent_png)
+            publish_independent_file(page_final, target_original)
         if not _replace_with_hardlink(source_authority_original, source_original):
             source_authority_original = source_original
         passthrough_artifacts.update({

@@ -8,7 +8,7 @@ import numpy as np
 
 from ...config import AlignedOverlayRevealConfig, BubbleConfig
 from ...models import RegistrationResult
-from .hole_renderer import AlignedOverlayResult, build_production_aligned_hole_result
+from .hole_renderer import AlignedOverlayResult, _empty_production_result, build_production_aligned_hole_result
 
 MODE_KEY = "aligned_overlay_reveal"
 
@@ -39,15 +39,9 @@ def execute_isolated_hole_route(
         )
     stats = cache_stats if cache_stats is not None else {}
     if not bool(same_page):
-        result = build_production_aligned_hole_result(
-            source, target, registration, config, bubble_config,
-            stage_cache=stage_cache, cache_stats=stats, source_path=source_path,
-            target_path=target_path, target_bubbles=[], inpaint_callback=inpaint_callback,
-        )
-        result.plan.accepted = False
-        result.plan.reason = "rejected_page_pair_verification"
-        result.diagnostics["reason"] = "rejected_page_pair_verification"
-        return result
+        # An empty bubble list still permits supplemental regions in the renderer.
+        # Never enter that path for a rejected pair, even to construct metadata.
+        return _empty_production_result(source, target, registration, "rejected_page_pair_verification")
     return build_production_aligned_hole_result(
         source, target, registration, config, bubble_config, stage_cache=stage_cache,
         cache_stats=stats, source_path=source_path, target_path=target_path,

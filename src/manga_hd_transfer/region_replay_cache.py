@@ -25,6 +25,9 @@ def replay_transparent(action,current,target,source,project,row,cfg,*,page_dir,r
     for field in ('delivery_export','review_sync'):
         identity.get('meta',{}).pop(field,None)
     digest.update(json.dumps([str(page_dir),identity,row,config],sort_keys=True,default=str).encode())
+    if row.get('transparent_policy') == 'cn_glyph_only':
+        from .layout_evidence import _model_revision_token
+        digest.update(_model_revision_token(cfg.bubbles).encode())
     key=digest.digest()
     with _lock:
         hit=_entries.get(key)
