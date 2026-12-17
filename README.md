@@ -42,20 +42,7 @@
 
 网页版是**轻量工作台，不是桌面版全部功能的在线复制**。大批高清图片的速度和稳定性受各用户设备内存、浏览器限制；多人可各自在本地独立处理，但网站的访问量仍受 [GitHub Pages 托管限制](https://docs.github.com/en/pages/getting-started-with-github-pages/github-pages-limits)约束。请勿将网页上的“配准成功”视为成品已自动通过画质复核。
 
-**匿名使用统计（可选）**：网页版已预留访问量、独立访客、漫画导入及成品导出事件统计。默认不发送任何统计请求；仓库维护者需配置 Umami Cloud 的公开 Website ID 后才能启用。不会上传漫画、文件名或编辑内容。具体步骤见 [网页版统计启用指南](docs/ANALYTICS_SETUP.md)。
 
-## 下载
-
-[**前往 GitHub Releases 下载最新版**](https://github.com/Amster-Ilvil/Folirina/releases)
-
-| 平台 | 下载文件 |
-| --- | --- |
-| macOS Apple Silicon（M 系列） | `.dmg` / `.app.zip`（arm64） |
-| macOS Intel | `.dmg` / `.app.zip`（x86_64） |
-| Windows x64 | 便携 `.zip` |
-| Linux x64 | `.tar.gz` |
-
-安装包不预装大型检测 / OCR / Inpainting 模型；需在模型中心按需配置。macOS 公共版未经 Apple 公证，首次打开可能需要在「隐私与安全性」允许启动。以 Release 页面实际列出的文件为准。
 
 ## 核心功能
 
@@ -63,7 +50,7 @@
 - **六种处理模式**：Direct Patch、精准蒙版、对齐挖孔 Reveal、透明 Reveal、Hybrid（蒙版 + OCR）、OCR 重排。
 - **高清画面保护**：文字区域差异处理、遮罩和配准，减少对线稿、网点及背景的破坏。
 - **人工复核与补漏**：区域复合、日文层擦除 / 恢复、画笔 Reveal、可编辑 OCR 排版、撤销与恢复。
-- **可选模型与加速**：Koharu 等版面检测、OCR / Inpainting、Apple Silicon MPS、NVIDIA CUDA 或 CPU（取决于运行时和模型支持）。
+- **可选模型与加速**：版面检测、OCR / Inpainting、Apple Silicon MPS、NVIDIA CUDA 或 CPU（取决于运行时和模型支持）。
 - **独立工作区**：按项目保存中间状态、最终图、人工修改和诊断信息。
 
 ## 使用流程
