@@ -20,6 +20,13 @@ def image_files(folder):
     return sorted((p for p in Path(folder).iterdir() if p.is_file() and p.suffix.lower() in SUFFIXES),key=lambda p:p.name.casefold())
 
 
+def exact_return_name(returned, original):
+    """Match before copying into the workspace (which renames files)."""
+    from unicodedata import normalize
+    key=lambda f: normalize('NFC',Path(f).stem).casefold()
+    return bool(key(returned)) and key(returned)==key(original)
+
+
 def matches(paths, originals):
     """Match canonical names first, then only unambiguous download aliases.
 
@@ -167,14 +174,34 @@ def save_document(path,data):
 
 
 def workspace_path(root, relative):
+    from .roundtrip_workspace import artifact_relative
     root=Path(root).resolve()
     candidate=Path(relative)
-    if candidate.is_absolute() or '..' in candidate.parts:
+    if candidate.is_absolute() or '..' in candidate.parts or not candidate.parts:
         raise ValueError('工作区仅接受目录内的相对路径。')
-    result=(root/candidate).resolve()
-    if not result.is_relative_to(root) or result==root:
-        raise ValueError('工作区路径超出目录。')
-    return result
+    mapped=artifact_relative(root,candidate)
+
+    def safe(path):
+        chain=(path,*path.parents)
+        if any((root/part).is_symlink() for part in chain if part.parts):
+            raise ValueError('工作区文件或目录不能使用符号链接。')
+        result=(root/path).resolve()
+        if not result.is_relative_to(root) or result==root:
+            raise ValueError('工作区路径超出目录。')
+        return result
+
+    return safe(mapped)
+
+
+def workspace_sidecar(root, image, suffix='.json'):
+    """Find the matching record even if image and metadata live in separate trees."""
+    from .roundtrip_workspace import IMAGE_DIR
+    root=Path(root).resolve()
+    image=Path(image)
+    relative=image.resolve().relative_to(root).with_suffix(suffix)
+    if relative.parts[0] == IMAGE_DIR:
+        relative=Path(*relative.parts[1:])
+    return workspace_path(root,relative)
 
 
 def store_workspace_image(root, section, source, *, stem=None):
@@ -189,6 +216,15 @@ def store_workspace_image(root, section, source, *, stem=None):
     if dst==source:return dst
     dst.parent.mkdir(parents=True,exist_ok=True)
     source_hash=sha(source)
+    if section=='02_导入回传':
+        page=stem or source.stem
+        size=source.stat().st_size
+        for stem_variant in (page,f'{page}-{source_hash[:16]}'):
+            for suffix in sorted(SUFFIXES):
+                existing=dst.parent/(stem_variant+suffix)
+                if (not existing.is_symlink() and existing.is_file()
+                        and existing.stat().st_size==size and sha(existing)==source_hash):
+                    return existing
     if dst.exists():
         if dst.is_file() and sha(dst)==source_hash:return dst
         if section!='02_导入回传':
@@ -205,6 +241,34 @@ def store_workspace_image(root, section, source, *, stem=None):
     finally:
         tmp.unlink(missing_ok=True)
     return dst
+
+
+def retire_previous_returns(root, stem, keep):
+    """Keep only the active return for a page after the replacement succeeds."""
+    from . import roundtrip_workspace as ws
+
+    root = Path(root).resolve()
+    folder = ws.artifact_directory(root, '02_导入回传')
+    keep = Path(keep).resolve()
+    if keep.parent != folder or not keep.is_file():
+        raise ValueError('新译图不在当前工作区，无法替换旧译图。')
+    if not folder.is_dir() or folder.is_symlink():
+        return 0
+    key = ws.stem_key(Path(stem))
+    old = []
+    for path in image_files(folder):
+        name_key = ws.stem_key(path)
+        if (path.resolve() != keep and not path.is_symlink()
+                and (name_key == key
+                     or (name_key.startswith(key + '-')
+                         and len(name_key) == len(key) + 17
+                         and all(c in '0123456789abcdef' for c in name_key[-16:])))):
+            old.append(path)
+    if not old:
+        return 0
+    for path in old:
+        path.unlink()
+    return len(old)
 
 
 def workspace_originals(root):
@@ -225,7 +289,7 @@ def detect_page(session,p,*,focused=True,include_sfx=True):
 
 def export_page(session,p,out):
     data=detect_page(session,p)
-    dst=out/'01_透明导出'/f'{p.stem}.png'
+    dst=workspace_path(out,Path('01_透明导出')/f'{p.stem}.png')
     if not data['regions']:
         raise ValueError('没找到文字候选。请导入已有清单，或在页面里手动画框后导出。')
     write_export(read(p),data,p,out)
@@ -251,11 +315,11 @@ def write_export(src,data,p,out):
         rgba[b:d,a:c,3][keep]=255
     if data['regions'] and not rgba[:,:,3].any():
         raise ValueError('仅有超大待复核候选，未导出整页画面；请先调整文字框。')
-    dst=out/'01_透明导出'/f'{p.stem}.png'
+    dst=workspace_path(out,Path('01_透明导出')/f'{p.stem}.png')
     if dst.resolve()==p.resolve():raise ValueError('透明导出不能覆盖原图。')
     save_png(dst,rgba)
     record=dict(data,export_sha256=sha(dst))
-    save_document(dst.with_suffix('.json'),record)
+    save_document(workspace_sidecar(out,dst),record)
     return dst
 
 
@@ -273,37 +337,48 @@ def manual_meta(p):
     return {'source_sha256':sha(p),'width':width,'height':height,'regions':[]}
 
 
-def intermediate(src_path,return_path,data,out):
+def intermediate(src_path,return_path,data,out,*,exact_name=False):
     if sha(src_path)!=data['source_sha256']:
         raise ValueError('原图已变化，请重新检测导出。')
     if src_path.resolve()==return_path.resolve():
         raise ValueError('回传图不能是原图本身。')
     from .roundtrip_translation_guide import SECTION
     guide=workspace_path(out,Path(SECTION)/(src_path.stem+'.png'))
-    if guide.is_file() and sha(guide)==sha(return_path):
-        raise ValueError('选到的是未翻译的白底标注图，请选择翻译后的整页回传。')
+    is_guide=guide.is_file() and sha(guide)==sha(return_path)
     src=read(src_path)
     ret=read(return_path)
     from PIL import ImageOps
     with Image.open(return_path) as im:
         oriented=ImageOps.exif_transpose(im)
         returned_alpha=np.array(oriented.convert('RGBA').getchannel('A')) if 'A' in oriented.getbands() or 'transparency' in oriented.info else None
-    confirmed=align_verified_alpha(src,ret,data['regions'],returned_alpha)
-    if confirmed is None and (returned_alpha is None or np.all(returned_alpha==255)):
+    ready=bool(data['regions']) and not is_guide
+    confirmed=align_verified_alpha(src,ret,data['regions'],returned_alpha) if ready else None
+    if ready and confirmed is None and (returned_alpha is None or np.all(returned_alpha==255)):
         from .roundtrip_registration import align_verified_matte, align_verified_white_layer
-        confirmed=align_verified_matte(src,ret,data['regions'])
+        # An actual white text layer can also resemble a flattened stencil.
+        # Prefer independent outline evidence so the selected pipeline pastes
+        # letters rather than copying a white rectangle over the original.
+        confirmed=align_verified_white_layer(src,ret,data['regions'])
         if confirmed is None:
-            confirmed=align_verified_white_layer(src,ret,data['regions'])
+            confirmed=align_verified_matte(src,ret,data['regions'])
     if confirmed is None:
-        try:a,report=align(src,ret,data['regions'])
-        except ValueError as exc:
-            from .roundtrip_translation_guide import suspect_white_return
-            suspect=suspect_white_return(src,ret,data['regions'])
-            note=(f' 白底预查发现 {len(suspect)} 处开放文字疑似被加上气泡框，请去掉新增框、保留斜排及原位置后再导入。'
-                  if suspect else '')
-            raise ValueError('回传图无法与本页可靠对齐。请确认选中同一页的完整画布，保留导出位置和透明或纯色背景。'+note+str(exc)) from exc
+        try:
+            if not ready:raise ValueError('缺少可核验的文字区域，或选到未翻译的标注图。')
+            a,report=align(src,ret,data['regions'])
+            if returned_alpha is None or np.all(returned_alpha==255):
+                from .roundtrip_registration import classify_feature_white_return
+                report=classify_feature_white_return(a,data['regions'],report)
+        except (ValueError,cv.error):
+            h,w=src.shape[:2]
+            rh,rw=ret.shape[:2]
+            if returned_alpha is not None:
+                mat=returned_alpha.astype(np.float32)[...,None]/255
+                ret=np.rint(ret*mat+255*(1-mat)).astype(np.uint8)
+            a=cv.resize(ret,(w,h),interpolation=cv.INTER_AREA if rh>=h and rw>=w else cv.INTER_LINEAR)
+            report=dict(origin='same_name_preview',same_name_paste_flow=1,confidence=0.,scale_preview=[w/rw,h/rh],
+                        reason='未核验配准，仅按画布尺寸对齐。')
     else:a,report=confirmed
-    cache=out/'02_配准预览'/f'{src_path.stem}.png'
+    cache=workspace_path(out,Path('02_配准预览')/f'{src_path.stem}.png')
     if cache.resolve() in {src_path.resolve(),return_path.resolve()}:
         raise ValueError('配准预览不能覆盖输入。')
     save_png(cache,a)
@@ -319,8 +394,8 @@ def compose_page(src_path,return_path,registered,data,reviews,out,*,auto_continu
     is_project=(data.get('workflow')=='unified_lama'
                 or registered.get('metrics',{}).get('origin') in
                 {'imported_project','workspace_cache','reverified_project_pair'})
-    from .roundtrip_registration import LAYERED_RETURN
-    layered = not is_project and registered.get('metrics',{}).get('origin') == LAYERED_RETURN
+    from .roundtrip_registration import white_return_for_paste
+    layered = not is_project and white_return_for_paste(registered.get('metrics'))
     if not is_project:
         from .roundtrip_imported_clean import load as load_imported
         if load_imported(src_path,out):
@@ -377,7 +452,7 @@ def compose_page(src_path,return_path,registered,data,reviews,out,*,auto_continu
         from .roundtrip_white_layer import compose_white_layer
         final, mask, entries, pending = compose_white_layer(
             src, a, coverage, data['regions'], checked,
-            registered['metrics']['bubble_matches'], automatic=auto_continuation,
+            registered['metrics'].get('bubble_matches',{}), automatic=auto_continuation,
             sparse_proof=registered['metrics'].get('proof')=='sparse_balloon_lines')
     elif grouped:
         final,mask,entries=apply_whole_areas(src,a,data['regions'],checked,coverage)
@@ -397,10 +472,99 @@ def compose_page(src_path,return_path,registered,data,reviews,out,*,auto_continu
     if np.any(final[~mask]!=src[~mask]):raise ValueError('框外像素改变，已拒绝输出。')
     if not any(r['changed_px'] for r in entries):
         raise ValueError('未检测到有效字形变化；请检查页面和取样范围。')
-    dst=out/'03_回贴成品'/f'{src_path.stem}.png'
+    dst=workspace_path(out,Path('03_回贴成品')/f'{src_path.stem}.png')
     if dst.resolve() in {src_path.resolve(),return_path.resolve()}:
         raise ValueError('成品目录不能覆盖输入。')
     save_png(dst,final)
-    save_document(dst.with_suffix('.json'),{'regions':entries,**({'pending':pending} if layered else {}),'outside_changed':0,'registration':registered['metrics'],'source_sha256':data['source_sha256'],'return_sha256':registered['return_sha256'],'aligned_sha256':registered['aligned_sha256'],
+    save_document(workspace_sidecar(out,dst),{'regions':entries,**({'pending':pending} if layered else {}),'outside_changed':0,'registration':registered['metrics'],'source_sha256':data['source_sha256'],'return_sha256':registered['return_sha256'],'aligned_sha256':registered['aligned_sha256'],
         'output_sha256':sha(dst),'review_scopes':[{k:r[k] for k in ('id','clear','donor','whole_area','whole_area_scope') if k in r} for r in reviews]})
     return dst
+
+
+def paired_preview(jp, cn, registered, meta, candidates, out, *, stopped=lambda: False):
+    """Render confident proposals in a separate directory; do not approve or alter input rows."""
+    from . import roundtrip_lama as la
+    from .roundtrip_composite import mask_for
+    if (sha(jp)!=meta['source_sha256'] or sha(cn)!=registered['return_sha256']
+            or sha(registered['path'])!=registered['aligned_sha256']):
+        raise ValueError('输入已变化，未生成预览。')
+    origin=registered.get('metrics',{}).get('origin')
+    if origin not in {'imported_project','workspace_cache','reverified_project_pair'}:
+        raise ValueError('一键预览需要已核验的同一页。')
+    src,donor=read(jp),read(registered['path'])
+    if src.shape!=donor.shape:raise ValueError('对齐图与底图尺寸不一致。')
+    h,w=src.shape[:2]
+    checked=[]; pending={}
+    valid_ids={r['id'] for r in meta['regions']}
+    seen=set()
+    for row in candidates:
+        if stopped():return None,pending
+        key=row['id']
+        try:
+            if key in seen or key not in valid_ids or row['kind']!='lama_ink':
+                raise ValueError('请确认区域 ID 和 LaMa 取字方式。')
+            seen.add(key)
+            a,b=(mask_for(src.shape,validate(row[k],w,h))>0 for k in ('clear','donor'))
+            p=la.plan(src,donor,a,b,dict(row,_paired_verified=True))
+            if not row.get('approved') and (p.style not in ('plain','white') or row.get('label')=='sfx'):
+                raise ValueError('复杂描边或跨画线，建议看框后再确认。')
+            checked.append((key,p,cv.boundingRect(np.uint8(a|b))))
+        except ValueError as e:
+            pending[key]=str(e)
+    # A conflict must skip both rather than silently preferring scan order.
+    for i,(key,_,mask) in enumerate(checked):
+        for other,_,omask in checked[i+1:]:
+            x,y,w0,h0=mask; a,b,w1,h1=omask
+            if min(x+w0,a+w1)>max(x,a) and min(y+h0,b+h1)>max(y,b):
+                pending[key]=pending[other]='区域有重叠，调整框后再预览。'
+    plans=[(k,p) for k,p,_ in checked if k not in pending]
+    dst=workspace_path(out,Path('04_一键预览')/f'{Path(jp).stem}.png')
+    if dst.resolve() in {Path(jp).resolve(),Path(cn).resolve()}:
+        raise ValueError('预览目录不能覆盖原图。')
+    if not plans:
+        return None,pending
+    result,auth,entries=la.combine(src,plans)
+    if stopped():return None,pending
+    if (np.any(result[~auth]!=src[~auth]) or len(entries)!=len(plans)
+            or not all(e.get('real_inference') for e in entries)):
+        raise RuntimeError('一键预览没有通过蒙版或 LaMa 核验。')
+    if (sha(jp)!=meta['source_sha256'] or sha(cn)!=registered['return_sha256']
+            or sha(registered['path'])!=registered['aligned_sha256']):
+        raise ValueError('处理期间输入已变化，未写入预览。')
+    save_png(dst,result)
+    save_document(workspace_sidecar(out,dst),dict(approved_for_publication=False,regions=entries,
+        pending=pending, unmatched=meta.get('paired_detection',{}),outside_changed=0))
+    return dst,pending
+
+def detect_paired(session, jp, aligned_cn):
+    """Suggest only mutually supported regions; isolated text remains a manual review task."""
+    t=detect_page(session,jp,focused=False)
+    c=detect_page(session,aligned_cn,focused=False)
+    w,h=t['width'],t['height']
+    if (w,h)!=(c['width'],c['height']):raise ValueError('中文供图未映射到日文画布。')
+    def proposal(a,b):
+        u,v,r,z=a['bbox_xyxy'];x,y,q,s=b['bbox_xyxy']
+        aa=(r-u)*(z-v);bb=(q-x)*(s-y)
+        overlap=max(0,min(r,q)-max(u,x))*max(0,min(z,s)-max(v,y))
+        if overlap/min(aa,bb)<.25 or min(aa,bb)/max(aa,bb)<.13:return 0
+        return overlap/(aa+bb-overlap)
+    def pad(q):
+        a,b,c,d=q; m=max(3,min(14,round(min(c-a,d-b)*.14)))
+        return [max(0,a-m),max(0,b-m),min(w,c+m),min(h,d+m)]
+    left,right=t['regions'],c['regions']
+    scores=[(proposal(a,b),i,j) for i,a in enumerate(left) for j,b in enumerate(right)]
+    ix=set();jx=set();out=[]
+    for score,i,j in sorted(scores,reverse=True):
+        if score<=0:break
+        if i in ix or j in jx:continue
+        a,b=left[i],right[j]
+        # Ambiguous one-to-many stays manual; don't guess which text belongs here.
+        if any((p==i or q==j) and (p,q)!=(i,j) and f>=score*.85 for f,p,q in scores):continue
+        ix.add(i);jx.add(j);q=pad(a['bbox_xyxy']);r=pad(b['bbox_xyxy'])
+        x,y,u,v=q
+        out.append(dict(a,id=f'p{i:03d}',bbox_xyxy=q,donor_shape=r,
+                        recommended_mode='lama_ink',
+                        gemini_context_bbox_xyxy=[max(0,min(x,r[0])-30),max(0,min(y,r[1])-30),min(w,max(u,r[2])+30),min(h,max(v,r[3])+30)]))
+    t['regions']=out
+    t['paired_detection']={'jp':len(left),'cn':len(right),'paired':len(out),'unpaired_jp':len(left)-len(ix),'unpaired_cn':len(right)-len(jx)}
+    return t

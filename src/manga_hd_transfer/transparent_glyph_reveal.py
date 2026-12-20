@@ -130,3 +130,4 @@ def render_cn_glyph_only_patch(
     ), 0, 255).astype(np.uint8)
     patch = np.dstack((replacement, alpha))
     return preview, patch
+

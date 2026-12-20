@@ -13,8 +13,13 @@ def mask_for(shape, points):
     m=np.zeros(shape[:2],np.uint8)
     p=np.array(points,dtype=np.int32)
     if p.ndim==1:
-        x,y,r,b=p
-        m[y:b,x:r]=255
+        x,y,r,b=map(int,p)
+        h,w=m.shape
+        x,y,r,b=max(0,x),max(0,y),min(w,r),min(h,b)
+        # NumPy's negative starts refer to the far edge; crop coordinates
+        # need geometric intersection, not Python's negative-index wrap.
+        if x<r and y<b:
+            m[y:b,x:r]=255
     else:
         cv.fillPoly(m,[p],255)
     return m

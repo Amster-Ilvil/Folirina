@@ -19,10 +19,13 @@ def _grow(mask, radius):
     return cv.dilate(mask.astype(np.uint8), kernel) > 0
 
 
+MAX_PASTE_OFFSET = 1_000_000
+
+
 def validated_paste_offset(value):
     if (not isinstance(value, (list, tuple)) or len(value) != 2
-            or any(type(v) is not int or abs(v) > 1024 for v in value)):
-        raise ValueError('译字偏移须为 ±1024 px 内的整数。')
+            or any(type(v) is not int or abs(v) > MAX_PASTE_OFFSET for v in value)):
+        raise ValueError('译字偏移不是有效的页面像素整数。')
     return tuple(value)
 
 
@@ -94,13 +97,17 @@ def _color_plan(source, donor, old, new, support):
     return _grow(seed, 4) & old, colored, color, int(cv.cvtColor(color[None, None], cv.COLOR_RGB2GRAY)[0, 0])
 
 
-def _plan_region(source, donor, coverage, region, review, *, bubble, automatic, guard_out=None, ink_allow=None):
+def _plan_region(source, donor, coverage, region, review, *, bubble, automatic, guard_out=None, ink_allow=None, exact_ink_allow=False):
     original_gray, return_gray = [cv.cvtColor(image, cv.COLOR_RGB2GRAY) for image in (source, donor)]
     h, w = coverage.shape
     if automatic and bubble:
         polygon = mask_for(source.shape, region['export_outline']) > 0
         x, y, u, v = region['bbox_xyxy']
         match = white_layer_bubble(original_gray, return_gray, polygon, ((y+v)//2, (x+u)//2))
+        if match is None:
+            # Re-use the strict broken-contour evidence allowed at import.
+            match = white_layer_bubble(original_gray, return_gray, polygon,
+                                       ((y+v)//2, (x+u)//2), close=23, strict=True)
         if match is None:
             raise ValueError('气泡位置或边框不一致')
         interior, _ = match
@@ -109,9 +116,10 @@ def _plan_region(source, donor, coverage, region, review, *, bubble, automatic, 
         old = mask_for(source.shape, review['clear']) > 0
         new = mask_for(source.shape, review['donor']) > 0
         if not automatic and (np.any(old & ~coverage)
-                              or np.any(new & ~(coverage if ink_allow is None else ink_allow))):
+                              or (not exact_ink_allow and np.any(new & ~(coverage if ink_allow is None else ink_allow)))):
             raise ValueError('手动选区超出授权范围：只能少量扩展译字，不能扩展清字')
         old &= coverage
+        density_scope=new.copy()
         new &= coverage if ink_allow is None else ink_allow
         if automatic:
             if region.get('export_kind') == 'koharu_bubble':
@@ -125,7 +133,8 @@ def _plan_region(source, donor, coverage, region, review, *, bubble, automatic, 
     if min(old.sum(), new.sum()) < 40 or min(h, w) < 8:
         raise ValueError('清字框或取字框缺少导出像素')
 
-    if np.mean(donor.min(axis=2)[new] >= 228) < .48:
+    evidence_scope=density_scope if exact_ink_allow else new
+    if np.mean(donor.min(axis=2)[evidence_scope] >= 228) < .48:
         raise ValueError('回传框内含大面积背景')
     seed = return_gray <= 197
     _, labels, stats, _ = cv.connectedComponentsWithStats(seed.astype(np.uint8))
@@ -139,7 +148,7 @@ def _plan_region(source, donor, coverage, region, review, *, bubble, automatic, 
     if clipped.any():
         raise ValueError('译字被取字框截断，请重画取字框后确认')
     glyphs = _inside_components(seed, new)
-    if glyphs.sum() < 16 or glyphs.sum() > .38*new.sum():
+    if glyphs.sum() < 16 or glyphs.sum() > .38*evidence_scope.sum():
         raise ValueError('回传框内没有可靠译字')
     old_dark = _inside_components(original_gray <= 145, old)
     new_only = glyphs & ~_grow(old_dark, 2)
@@ -215,14 +224,17 @@ def _restore_flat_color(source, repaired, old):
     repaired[replace] = np.rint(tone[replace]).astype(np.uint8)
 
 
-def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, automatic, early=None, imported=None, sparse_proof=False):
+def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, automatic, early=None, imported=None, sparse_proof=False, legacy_white_fill=False, legacy_white_outline=False):
     """Batch real LaMa cleanup and reuse the region editor's glyph compositor."""
     if imported is not None and (imported.shape != source.shape or imported.dtype != source.dtype):
         raise ValueError('手动清底图尺寸或颜色格式不匹配。')
     registry = {r['id']: r for r in regions}
     from .roundtrip_detect_clean import FREE_KEY, FREE_LABEL, NATIVE_ID, NATIVE_LABEL
     native = early is not None and early.get('native') == NATIVE_ID
-    plans, pending, guards, placements, scales = [], {}, {}, {}, {}
+    from .roundtrip_ink_fill import bounded_white_fill, glyph_white_outline, glyph_inner_white_outline, validated_ink_fill, validated_white_outline_px
+    from .roundtrip_ink_fill import (validated_ink_face, white_glyph_face, solid_white_counters,
+                                     effective_white_outline_px, original_ink_keyline)
+    plans, pending, guards, placements, scales, fills, outlines, faces, keylines = [], {}, {}, {}, {}, {}, {}, {}, {}
     used = np.zeros(coverage.shape, bool)
     clear = np.zeros_like(used)
     h, w = coverage.shape
@@ -232,8 +244,19 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
         x, y, u, v = region['bbox_xyxy']
         return (not review.get('approved'), review['id'] not in anchors, -(u-x)*(v-y))
 
-    for row in sorted(reviews, key=priority):
+    from .roundtrip_caption_ownership import caption_owners
+    eligible={r['id'] for r in reviews if r.get('kind')=='layered_ink'
+              and not r.get('whole_area') and (not sparse_proof or r['id'] in anchors or r.get('approved'))}
+    owners=(caption_owners(donor,regions,{r['id']:r for r in reviews},selected=eligible)
+            if imported is not None and not legacy_white_outline else {})
+    independent=[r for r in regions if r['id'] not in owners]
+    applied_owners={}
+    for row in sorted(reviews, key=lambda r:(r['id'] in owners,priority(r))):
         key = row['id']
+        owner=owners.get(key)
+        if owner in placements:
+            applied_owners[key]=owner
+            continue
         region = registry[key]
         shape = region.get('shape', region['bbox_xyxy'])
         use_default = (row.get('origin') == 'koharu'
@@ -243,7 +266,7 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
                 raise ValueError('白底文字图需要分别确认原字和译字')
             if row['kind'] != 'layered_ink':
                 raise ValueError('请选择「原底融合 / 只贴译字」')
-            if automatic and not row.get('approved') and use_default and key not in anchors and _contained(region, regions):
+            if automatic and not row.get('approved') and use_default and key not in anchors and _contained(region, independent):
                 raise ValueError('此框是较大文字框的一部分，请按整组复核')
             if open_region(region):
                 check_box=region['bbox_xyxy'] if use_default else bounds(row['donor'])
@@ -257,10 +280,11 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             # Make the ROI local. Both shapes keep page coordinates in saved reviews.
             boxes = [bounds(row['clear']), bounds(row['donor'])]
             boxes.append(region['gemini_context_bbox_xyxy'])
-            x = max(0, min(box[0] for box in boxes)-10)
-            y = max(0, min(box[1] for box in boxes)-10)
-            u = min(w, max(box[2] for box in boxes)+10)
-            v = min(h, max(box[3] for box in boxes)+10)
+            rim_pad = 10 if legacy_white_outline is True else max(10, validated_white_outline_px(row.get('white_outline_px',0))+2)
+            x = max(0, min(box[0] for box in boxes)-rim_pad)
+            y = max(0, min(box[1] for box in boxes)-rim_pad)
+            u = min(w, max(box[2] for box in boxes)+rim_pad)
+            v = min(h, max(box[3] for box in boxes)+rim_pad)
             if (u-x)*(v-y) > 240000:
                 raise ValueError('请缩小到一个文字组')
             crop = np.s_[y:v, x:u]
@@ -276,7 +300,22 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             ink_allow = None
             requested = mask_for(source[crop].shape,local_review['donor']) > 0
             overspill = requested & ~coverage[crop]
-            if overspill.any() and not use_default:
+            explicit_extension=bool(overspill.any() and row.get('allow_donor_extension') is True)
+            if explicit_extension:
+                if use_default or not row.get('approved') or imported is None or not open_region(region):
+                    raise ValueError('只有手动清底图上已确认的开放文字，可启用扩展取字')
+                from .roundtrip_direct_donor_scope import expanded_direct_donor_scope
+                from .roundtrip_repair_scope import put_mask
+                extension=expanded_direct_donor_scope(source,donor,coverage,region,row,regions,imported=imported)
+                if extension is None:
+                    raise ValueError('取字框不符合开放文字扩展范围')
+                extension_crop,_,allowed=extension
+                ink_allow=put_mask(np.zeros_like(requested),crop,allowed,extension_crop)
+                if not np.any(ink_allow & requested & overspill & (donor[crop].min(2)<225)):
+                    raise ValueError('扩展区没有完整译字，或与相邻区域、底图线条冲突')
+                if np.any(ink_allow & used[crop]):
+                    raise ValueError('扩展译字与其它已选区域冲突')
+            elif overspill.any() and not use_default:
                 if imported is None or not row.get('approved') or not open_region(region):
                     raise ValueError('只有手动清底图上的开放文字，重画取字框并复核后，才可扩展译字')
                 own = mask_for(source[crop].shape,local(shape)) > 0
@@ -303,7 +342,8 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
                 ink_allow = coverage[crop] | (overspill & ~blocked)
             old, glyphs, new, color, low, halo, style = _plan_region(
                 source[crop], donor[crop], coverage[crop], local_region, local_review,
-                bubble=key in anchors, automatic=use_default, guard_out=guard, ink_allow=ink_allow)
+                bubble=key in anchors, automatic=use_default, guard_out=guard, ink_allow=ink_allow,
+                exact_ink_allow=explicit_extension)
             # A separately movable destination is authorized only inside its
             # own original export footprint, never another region's stencil.
             from .roundtrip_focus import focus_alpha
@@ -316,7 +356,7 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
                 placement &= ~_grow(~(mask_for(source[crop].shape,local_region['export_outline'])>0),3)
             offset = validated_paste_offset(row.get('paste_offset',(0,0)))
             scale=validated_paste_scale(row.get('paste_scale',100))
-            if ink_allow is not None and (offset != (0,0) or scale != 100):
+            if ink_allow is not None and imported is None and (offset != (0,0) or scale != 100):
                 raise ValueError("扩展取字前请先恢复译字原位和 100% 大小")
             if native:
                 labels=early['early_labels'][crop]
@@ -326,7 +366,32 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
                 if (support&old).sum()<max(1,.35*old.sum()):
                     raise ValueError('已选区域缺少足够 Koharu 原生清底证据，请先用原生笔刷补修')
                 old=support & guard['repair'] & coverage[crop]
-            scope = old | (_grow(glyphs, 3+halo) & new)
+            mode=validated_ink_fill(row.get('ink_fill','auto'))
+            if mode=='white':
+                fill=bounded_white_fill(donor,crop,new,glyphs=_grow(glyphs,2),legacy=legacy_white_fill)
+            elif mode=='solid_white':
+                fill=solid_white_counters(donor[crop],new,_grow(glyphs,2)&new)
+            else:
+                fill=np.zeros_like(new)
+            face_style=validated_ink_face(row.get('ink_face','original'))
+            face=white_glyph_face(donor[crop],_grow(glyphs,2)&new) if face_style!='original' else None
+            own=np.s_[ay:by,ax:bx]
+            width=effective_white_outline_px(row,region.get('export_kind'),source[own],coverage[own],legacy=legacy_white_outline)
+            authority=new|placement
+            if width and face is not None and legacy_white_outline is not True:
+                # Join face and outline as one white mask before composing.
+                # Interior counters still classified by the accepted glyph.
+                face[face>0]=1.
+                outline_seed=face>0
+            else:
+                outline_seed=glyphs&authority if legacy_white_outline is True else glyphs
+            outline=glyph_white_outline(outline_seed,authority,width)
+            if width and not legacy_white_outline and face_style=='original' and region.get('export_kind')=='tight_sfx' and open_region(region):
+                # Use donor paper as counter support, not as a source of ink.
+                counter_scope=authority & (donor[crop].min(axis=2)>=219)
+                outline=np.maximum(outline,glyph_inner_white_outline(outline_seed,counter_scope,width))
+            scope = old | (_grow(glyphs, 3+halo) & new) | fill | (outline>0)
+            if face is not None:scope |= face>0
             if np.any(used[crop] & scope):
                 raise ValueError('与已选原字或译字范围重叠')
         except RedrawnOutline as exc:
@@ -342,6 +407,11 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
         guards[key] = (crop, guard['repair'])
         placements[key] = (placement, offset)
         scales[key]=scale
+        if fill.any():fills[key]=fill
+        if outline.any():outlines[key]=outline
+        if face is not None and face.any():
+            faces[key]=face
+            if face_style=='white_rim':keylines[key]=original_ink_keyline(donor[crop],face)
         plans.append((key, crop, old, glyphs, new, color, low, halo, style))
 
     if not plans:
@@ -351,10 +421,10 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
         # This whole plate was explicitly chosen by the user. Glyph locations
         # still come from the original and the registered return, not the plate.
         changed=np.any(imported!=source,axis=2)
-        return {'cleaned':imported.copy(),'clear':changed,'plans':plans,'pending':pending,
-                'guards':guards,'placements':placements,'scales':scales,'toned':dict.fromkeys((p[0] for p in plans),0),
+        return {'cleaned':imported.copy(),'clear':changed,'plans':plans,'pending':pending,'caption_owners':applied_owners,
+                'guards':guards,'placements':placements,'scales':scales,'fills':fills,'outlines':outlines,'faces':faces,'face_keylines':keylines,'toned':dict.fromkeys((p[0] for p in plans),0),
                 'inference':{'real_inference':False,'backend':'manual-clean-plate'},
-                'proof_coverage':coverage.copy(),
+                'proof_coverage':coverage.copy(),'free_placement':True,
                 'fixes':[],'detection_reused_pixels':0,'detection_fix_actions':[],
                 'fix_mask':np.zeros_like(clear)}
     reused = np.zeros_like(clear)
@@ -400,20 +470,66 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             count += restore_colored_plane(source[crop], cleaned[crop], old)
         toned[key] = count
     return {'cleaned':cleaned, 'clear':clear, 'plans':plans, 'pending':pending,
-            'guards':guards, 'placements':placements, 'scales':scales, 'toned':toned, 'inference':inference, 'fixes':[],
+            'guards':guards, 'placements':placements, 'scales':scales,'fills':fills,'outlines':outlines,'faces':faces,'face_keylines':keylines, 'toned':toned, 'inference':inference, 'fixes':[],
             'detection_reused_pixels':int(reused.sum()),'detection_fix_actions':reused_actions,
             'fix_mask':np.zeros_like(clear)}
 
 
+def _plate_move_windows(prepared):
+    """Extend only the render window, never the approved donor or erase mask."""
+    if not prepared.get('free_placement'):
+        return prepared
+    h,w=prepared['cleaned'].shape[:2]
+    p=dict(prepared,plans=[], placements=dict(prepared.get('placements',{})))
+    for name in ('fills','outlines','faces','face_keylines'):
+        p[name]=dict(prepared.get(name,{}))
+    for key,crop,old,glyphs,new,color,low,halo,style in prepared['plans']:
+        _,offset=p['placements'].get(key,(new,(0,0)))
+        scale=prepared.get('scales',{}).get(key,100)
+        if offset==(0,0) and scale==100:
+            p['plans'].append((key,crop,old,glyphs,new,color,low,halo,style))
+            continue
+        y,x=crop[0].start,crop[1].start
+        xx,yy,uu,vv=_mask_bounds(glyphs)
+        ink=_grow(glyphs,3+halo)&new
+        for name in ('fills','outlines','faces'):
+            if key in p[name]:ink |= p[name][key]>0
+        a,b,c,d=_mask_bounds(ink)
+        l,t,r,v=scaled_box((a+x,b+y,c+x,d+y),((xx+uu)/2+x,(yy+vv)/2+y),offset,scale)
+        if not (0<=l<r<=w and 0<=t<v<=h):
+            raise ValueError(f'{key}：译字会超出页面，请移回或缩小。')
+        l,t,r,v=min(l,x),min(t,y),max(r,crop[1].stop),max(v,crop[0].stop)
+        win=np.s_[t:v,l:r]
+        dest=np.s_[y-t:crop[0].stop-t,x-l:crop[1].stop-l]
+        def lift(mask):
+            out=np.zeros((v-t,r-l),mask.dtype);out[dest]=mask
+            return out
+        for name in ('fills','outlines','faces','face_keylines'):
+            if key in p[name]:
+                value=p[name][key]
+                p[name][key]=(lift(value[0]), value[1]) if name=='face_keylines' else lift(value)
+        p['plans'].append((key,win,lift(old),lift(glyphs),lift(new),color,low,halo,style))
+        p['placements'][key]=(np.ones((v-t,r-l),bool),offset)
+    return p
+
+
 def render_white_layer(source, donor, prepared):
     """Apply only verified per-region ink; geometry never re-erases the backing image."""
+    prepared=_plate_move_windows(prepared)
     final=prepared['cleaned'].copy()
     write=(prepared['clear'] | prepared['fix_mask']).copy()
     touched=np.zeros_like(write)
     entries=[]; jobs=[]
     altered=False
     for key,crop,old,glyphs,new,color,low,halo,style in prepared['plans']:
-        ink=_grow(glyphs,3+halo)&new
+        fill=prepared.get('fills',{}).get(key,np.zeros_like(new))
+        outline=prepared.get('outlines',{}).get(key)
+        face=prepared.get('faces',{}).get(key)
+        ink=(_grow(glyphs,3+halo)&new)|fill
+        if face is not None:
+            ink |= face>0
+        if outline is not None:
+            ink |= outline>0
         use=_grow(glyphs,2)&new
         allowed,offset=prepared.get('placements',{}).get(key,(new,(0,0)))
         scale=validated_paste_scale(prepared.get('scales',{}).get(key,100))
@@ -422,7 +538,7 @@ def render_white_layer(source, donor, prepared):
         mapping=None
         if transformed:
             altered=True
-            if 'proof_coverage' in prepared and np.any(new & ~prepared['proof_coverage'][crop]):
+            if not prepared.get('free_placement') and 'proof_coverage' in prepared and np.any(new & ~prepared['proof_coverage'][crop]):
                 raise ValueError('已扩展的取字框不能同时移动或缩放，请先缩回取字框。')
             if scale==100:
                 safe=_shift(ink,offset,False)
@@ -445,14 +561,53 @@ def render_white_layer(source, donor, prepared):
         jobs.append((key,crop,old,glyphs,new,color,low,halo,style,ink,use,safe,mapping,offset,scale))
     if altered:
         for key,crop,old,_,_,_,_,_,_,_,_,safe,_,_,_ in jobs:
-            scope=old|safe
+            scope=safe if prepared.get('free_placement') else old|safe
             if np.any(touched[crop]&scope):
                 raise ValueError(f'{key}：译字与其它复核区重叠，请往回移或缩小。')
             touched[crop]|=scope
     for key,crop,old,glyphs,new,color,low,halo,style,ink,use,safe,mapping,offset,scale in jobs:
         sampled=donor[crop]
         before=np.ascontiguousarray(final[crop][:,:,::-1])
-        if mapping is None:
+        outline=prepared.get('outlines',{}).get(key)
+        outlined=None
+        if outline is not None:
+            if mapping is None:
+                outlined=_shift(outline,offset,0.)
+            else:
+                box,destination,target=mapping
+                outlined=np.zeros_like(outline)
+                outlined[destination]=_resize_patch(outline[box],target,scale)
+            outlined=np.where(safe,outlined,0)
+        face=prepared.get('faces',{}).get(key)
+        white_face_pixels=0
+        if face is not None:
+            if mapping is None:
+                pigment=_shift(face,offset,0.)
+            else:
+                box,destination,target=mapping
+                pigment=np.zeros_like(face)
+                pigment[destination]=_resize_patch(face[box],target,scale)
+            pigment=np.where(safe,np.clip(pigment,0.,1.),0.)
+            white_face_pixels=int(np.count_nonzero(pigment))
+            shades=pigment if outlined is None else pigment+outlined*(1.-pigment)
+            pasted=(shades>0)&safe
+            weight=shades[pasted,None]
+            pix=final[crop][pasted]*(1.-weight)+255.*weight
+            if key in prepared.get('face_keylines',{}):
+                keyline,tint=prepared['face_keylines'][key]
+                if mapping is None:
+                    line=_shift(keyline,offset,0.)
+                else:
+                    box,destination,target=mapping
+                    line=np.zeros_like(face)
+                    line[destination]=_resize_patch(keyline[box],target,scale)
+                pix-=pigment[pasted,None]*np.clip(line[pasted,None],0.,1.)*(255.-tint)
+            final[crop][pasted]=np.rint(np.clip(pix,0,255)).astype(np.uint8)
+        elif mapping is None:
+            if outlined is not None:
+                edge=outlined>0
+                shade=outlined[edge,None]
+                before[edge]=np.rint(before[edge]*(1-shade)+255*shade).astype(np.uint8)
             if offset!=(0,0):
                 sampled=_shift(sampled,offset,255)
                 use=_shift(use,offset,False)
@@ -487,6 +642,9 @@ def render_white_layer(source, donor, prepared):
             if not pasted.any() or np.any(pasted & ~safe):
                 raise ValueError(f'{key}：缩放后的实际笔画越界或为空。')
             base=final[crop][destination].astype(np.float32)
+            if outlined is not None:
+                shade=outlined[destination][...,None]
+                base=base*(1-shade)+255*shade
             result=(base*(1-h)+255*h)*(1-a)+color*a
             if 'proof_coverage' in prepared and style=='outline':
                 sat=np.ptp(sampled,axis=2)
@@ -496,11 +654,27 @@ def render_white_layer(source, donor, prepared):
                 premult=_resize_patch((sampled*chroma[:,:,None])[box],target,scale)
                 result=result*(1-weight)+premult
             final[crop][destination]=np.rint(np.clip(result,0,255)).astype(np.uint8)
+        fill=prepared.get('fills',{}).get(key)
+        white_pixels=0
+        if fill is not None:
+            if mapping is None:
+                filled=_shift(fill,offset,False)
+            else:
+                box,destination,target=mapping
+                filled=np.zeros_like(fill)
+                filled[destination]=_resize_patch(fill[box].astype(np.float32),target,scale)>.75
+            filled &= safe
+            final[crop][filled]=255
+            pasted |= filled
+            white_pixels=int(filled.sum())
+        if outlined is not None:
+            pasted |= outlined>0
         write[crop]|=pasted
         changed=np.any(final[crop]!=source[crop],axis=2)&(old|pasted)
         entries.append(dict(id=key,mode='layered_ink',style=style,paste_offset=list(offset),paste_scale=scale,
                             changed_px=int(changed.sum()),old_mask_pixels=int(old.sum()),
-                            donor_ink_pixels=int(pasted.sum()),
+                            donor_ink_pixels=int(pasted.sum()),white_fill_pixels=white_pixels,
+                            white_outline_pixels=0 if outlined is None else int(np.count_nonzero(outlined)),white_face_pixels=white_face_pixels,
                             ink_beyond_export=int((pasted&~prepared['proof_coverage'][crop]).sum()) if 'proof_coverage' in prepared else 0,
                             verified_tone_pixels=prepared['toned'][key],
                             real_inference=bool(prepared['inference'].get('real_inference')),backend=prepared['inference'].get('backend')))

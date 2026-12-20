@@ -64,7 +64,62 @@ def apply_focus(rows,bubbles,w,h):
                 continue
         r.update(export_kind='tight_text' if r['label']=='text' else 'tight_sfx',export_margin=margin,
                  gemini_context_bbox_xyxy=pad(box,w,h,margin))
-    return rows
+    return merge_same_balloon(rows,w,h)
+
+def merge_same_balloon(rows,w,h):
+    """Merge automatic text fragments that have the same detected balloon."""
+    from .koharu_mask_codec import decode_mask, encode_mask
+
+    owners={}
+    for i,r in enumerate(rows):
+        if (r.get('origin')=='koharu' and r.get('label')=='text'
+                and r.get('export_kind')=='koharu_bubble' and r.get('export_outline')):
+            owners.setdefault(tuple(map(tuple,r['export_outline'])),[]).append(i)
+    kept=list(rows)
+    for outline,indices in owners.items():
+        if len(indices)<2:
+            continue
+        group=[rows[i] for i in indices]
+        boxes=[r['bbox_xyxy'] for r in group]
+        a=min(t[0] for t in boxes); b=min(t[1] for t in boxes)
+        c=max(t[2] for t in boxes); d=max(t[3] for t in boxes)
+        if not 0<=a<c<=w or not 0<=b<d<=h or (c-a)*(d-b)>.15*w*h:
+            continue
+        support=np.zeros((d-b,c-a),np.uint8)
+        cv.fillPoly(support,[np.asarray(outline,np.int32)-[a,b]],1)
+        if support.mean()<.94:
+            continue
+        try:
+            native=[r.get('cleanup_glyph_mask') for r in group]
+            if any(payload is None for payload in native):
+                continue
+            canvas=tuple(native[0]['canvas'])
+            if any(tuple(payload['canvas'])!=canvas for payload in native):
+                continue
+            mask=decode_mask(native[0],canvas)
+            for payload in native[1:]:
+                mask |= decode_mask(payload,canvas)
+            evidence=encode_mask(mask)
+        except (KeyError,TypeError,ValueError,cv.error):
+            continue
+        if evidence is None:
+            continue
+        ctx=[r['gemini_context_bbox_xyxy'] for r in group]
+        merged=dict(group[0],bbox_xyxy=[a,b,c,d],
+                    gemini_context_bbox_xyxy=[min(t[0] for t in ctx),min(t[1] for t in ctx),
+                                             max(t[2] for t in ctx),max(t[3] for t in ctx)],
+                    cleanup_glyph_mask=evidence,
+                    score=max(r.get('score',0.) for r in group),
+                    balloon_fragment_ids=[r['id'] for r in group])
+        # Detection has no manual shapes; also keep geometry consistent if
+        # caller supplied the default rectangle after loading a fixture.
+        if merged.get('shape')==group[0]['bbox_xyxy']:
+            merged['shape']=[a,b,c,d]
+        kept[indices[0]]=merged
+        for i in indices[1:]:
+            kept[i]=None
+    return [r for r in kept if r is not None]
+
 
 def focus_alpha(region, shape, context, w,h):
     a,b,c,d=context

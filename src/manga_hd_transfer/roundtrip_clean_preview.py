@@ -10,7 +10,7 @@ import numpy as np
 from . import roundtrip_service as service
 from .roundtrip_composite import mask_for, read
 from .roundtrip_geometry import bounds, validate
-from .roundtrip_registration import LAYERED_RETURN
+from .roundtrip_registration import white_return_for_paste
 from .roundtrip_white_layer import (
     prepare_white_layer, render_white_layer, scaled_box, validated_paste_offset,
     validated_paste_scale,
@@ -27,7 +27,13 @@ def ui_signature(row):
     meta=row.get('meta') or {}
     result=(bool(row.get('direct_unchecked')),str(row.get('source')),str(row.get('return')),reg.get('return_sha256'),
             reg.get('aligned_sha256'),meta.get('export_sha256'),
-            [{k:r.get(k) for k in REVIEW_FIELDS} for r in row.get('edits',[])])
+            [{**{k:r.get(k) for k in REVIEW_FIELDS},
+              **({'ink_fill':r['ink_fill']} if r.get('ink_fill','auto')!='auto' else {}),
+              **({'white_outline_px':r['white_outline_px']} if r.get('white_outline_px') is not None else {}),
+              **({'allow_donor_extension':True} if r.get('allow_donor_extension') is True else {}),
+              **({'independent_donor':True} if r.get('independent_donor') is True else {}),
+              **({'ink_face':r['ink_face']} if r.get('ink_face','original')!='original' else {})}
+             for r in row.get('edits',[])])
     if row.get('direct_unchecked') and row.get('direct_excluded'):
         result+= (sorted(row['direct_excluded']),)
     return hashlib.sha256(json.dumps(result,sort_keys=True,ensure_ascii=False).encode()).hexdigest()
@@ -64,6 +70,10 @@ def _write_preview(state, *, stopped=lambda:False):
     path=service.workspace_path(state['root'], Path(SECTION)/f"{state['source'].stem}{'-直接' if state.get('direct') else ''}.png")
     if path in state['files']:raise ValueError('清底预览不能覆盖输入。')
     if stopped():return None
+    imported_path=state.get('imported_clean_path')
+    if (imported_path is not None
+            and np.array_equal(state['prepared']['cleaned'],read(imported_path))):
+        return dict(state,path=imported_path,preview_sha256=state['imported_clean_sha256'])
     service.save_png(path,state['prepared']['cleaned'])
     return dict(state,path=path,preview_sha256=service.sha(path))
 
@@ -72,8 +82,8 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
     from .roundtrip_auto import layered_candidates
     src,returned,root=map(Path,(src,returned,root))
     metrics=registered.get('metrics',{})
-    if metrics.get('origin') != LAYERED_RETURN or data.get('workflow')=='unified_lama':
-        raise ValueError('清底预览需要通过配准核验的白底文字回传。')
+    if not white_return_for_paste(metrics) or data.get('workflow')=='unified_lama':
+        raise ValueError('清底预览需要先导入白底文字回传。')
     rows=[e for e in edits if not selected_only or e.get('approved')]
     _reviewed,candidates=layered_candidates(rows,data['regions'])
     if not direct and not candidates:raise ValueError('没有选中可回贴的框。请勾选右侧想导入的区域。')
@@ -96,11 +106,12 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
                                  imported=read(imported['path']) if imported else None)
         state=dict(source=src,return_path=returned,root=root,registered=registered,files=files,
                    reviews=edits,prepared=prepared,selected_only=False,undo=[],direct=True,
-                   imported_clean_sha256=imported['sha256'] if imported else None)
+                   imported_clean_sha256=imported['sha256'] if imported else None,
+                   imported_clean_path=imported['path'] if imported else None)
         _check(state)
         return _write_preview(state,stopped=stopped)
     prepared=prepare_white_layer(original,donor,coverage,data['regions'],candidates,
-                                 metrics['bubble_matches'],automatic=True,early=early,
+                                 metrics.get('bubble_matches',{}),automatic=True,early=early,
                                  imported=read(imported['path']) if imported else None,
                                  sparse_proof=metrics.get('proof')=='sparse_balloon_lines')
     from .roundtrip_repair_scope import manual_guard
@@ -119,7 +130,8 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
         if guard is not None:prepared['expand_guards'][key]=guard
     state=dict(source=src,return_path=returned,root=root,registered=registered,files=files,
                reviews=candidates,prepared=prepared,selected_only=selected_only,undo=[],
-               imported_clean_sha256=imported['sha256'] if imported else None)
+               imported_clean_sha256=imported['sha256'] if imported else None,
+                   imported_clean_path=imported['path'] if imported else None)
     _check(state)
     return _write_preview(state,stopped=stopped)
 
@@ -328,8 +340,10 @@ def finish(state, *, stopped=lambda:False):
         final,mask,entries,pending=render_white_layer(original,donor,prepared)
         for entry in entries:
             entry['layout_xyxy']=position_box(state,entry['id'],entry['paste_offset'],entry['paste_scale'])
-    if np.any(final[~mask]!=original[~mask]) or (not entries and not state.get('direct')):
+    if np.any(final[~mask]!=original[~mask]):
         raise RuntimeError('发现清底范围外修改，已拒绝写入。')
+    if not entries:
+        raise ValueError('没有提取到可实际贴入的译字，未写成品；请核对回传与勾选框。')
     _check(state)
     if stopped():return None
     stem=state['source'].stem
@@ -337,16 +351,25 @@ def finish(state, *, stopped=lambda:False):
     if dst in state['files']:raise ValueError('成品不能覆盖输入。')
     service.save_png(dst,final)
     reg=state['registered']
-    service.save_document(dst.with_suffix('.json'),dict(
+    service.save_document(service.workspace_sidecar(state['root'],dst),dict(
         regions=entries,pending=pending,outside_changed=0,registration=reg['metrics'],
         skipped_region_checks=bool(state.get('direct')),
+        complete_color_lettering=prepared.get('direct_color_ids',[]),
+        bubble_text_fit=prepared.get('direct_bubble_layout',{}),
+        duplicate_caption_layers=prepared.get('caption_owners',{}),
+        whole_open_text_layers=prepared.get('whole_open_text_layers',{}),
         excluded_regions=prepared.get('direct_excluded',[]),
+        white_fill_unavailable=[entry['id'] for entry in entries
+            if entry.get('white_fill_pixels',0)==0 and any(
+                row['id']==entry['id'] and row.get('ink_fill') in ('white','solid_white') for row in state['reviews'])],
         no_visible_return=prepared.get('direct_blank',[]),no_erase_mask=prepared.get('direct_no_erase',[]),
         source_sha256=state['files'][state['source']],return_sha256=reg['return_sha256'],
         aligned_sha256=reg['aligned_sha256'],output_sha256=service.sha(dst),
-        clean_preview_sha256=state['preview_sha256'],clean_fix_actions=prepared['fixes'],
+        clean_preview_sha256=state['preview_sha256'],
+        clean_preview_rel=state['path'].relative_to(Path(state['root']).resolve()).as_posix(),
+        clean_fix_actions=prepared['fixes'],
         imported_clean_sha256=state.get('imported_clean_sha256'),
         detection_reused_pixels=prepared['detection_reused_pixels'],
         detection_fix_actions=prepared['detection_fix_actions'],
-        review_scopes=[{k:r[k] for k in ('id','clear','donor','paste_offset','paste_scale') if k in r} for r in state['reviews']]))
+        review_scopes=[{k:r[k] for k in ('id','clear','donor','paste_offset','paste_scale','ink_fill','white_outline_px','allow_donor_extension','ink_face') if k in r} for r in state['reviews']]))
     return dst

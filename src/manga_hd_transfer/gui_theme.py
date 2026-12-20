@@ -260,6 +260,18 @@ QFrame#selectionPanel {{
 }}
 QComboBox#routeSelector {{ font-weight:650; min-height:34px; }}
 QComboBox QAbstractItemView::item {{ min-height:26px; padding:4px 8px; }}
+QComboBox#roundtripCombo {{ combobox-popup:0; }}
+QMenu#roundtripMenu {{
+    background:{CARD_BLUE}; color:{TEXT}; border:1px solid {BORDER}; padding:5px;
+}}
+QMenu#roundtripMenu::item {{
+    padding:5px 20px 5px 13px; min-height:20px; border:1px solid transparent;
+}}
+QMenu#roundtripMenu::item:selected {{
+    background:{BLUE_SOFT}; color:{TEXT}; border:1px solid {BORDER};
+}}
+QMenu#roundtripMenu::separator {{ height:1px; background:{BORDER}; margin:3px 6px; }}
+
 QPushButton#segmented {{
     border:1px solid transparent;
     border-radius:7px;
@@ -512,6 +524,36 @@ QLabel#confirmIconDanger {{ background:{RED_SOFT}; color:{RED}; border-radius:21
 QLabel#confirmIconInfo {{ background:{BLUE_SOFT}; color:{ACCENT_HOVER}; border-radius:21px; font-size:20px; font-weight:800; }}
 QDialog#confirmDialog QPushButton {{ min-width:88px; min-height:34px; }}
 QLabel#shortcutKey {{ background:{TONAL}; border:1px solid {BORDER}; border-radius:6px; padding:2px 8px; font-weight:650; color:{TEXT}; }}
+QLabel#roundtripSection {{ color:{TEXT}; font-size:12px; font-weight:750; padding:2px 1px; }}
+QLabel#roundtripFlowStep {{
+    color:{MUTED}; background:{TONAL}; border:1px solid {BORDER};
+    border-radius:8px; min-height:32px; font-size:10px; font-weight:750;
+}}
+QLabel#roundtripFlowStep[flowState="current"] {{
+    color:white; background:{ACCENT}; border-color:{ACCENT};
+}}
+QLabel#roundtripFlowStep[flowState="done"] {{
+    color:{GREEN_TEXT}; background:{GREEN_SOFT}; border-color:#CBEBDD;
+}}
+QPushButton#roundtripStepAction {{
+    color:{TEXT}; background:{CARD}; border:1px solid {BORDER_STRONG};
+    min-height:34px; text-align:left; padding:0 12px; font-weight:650;
+}}
+QPushButton#roundtripStepAction:hover {{ background:{TONAL}; border-color:{ACCENT}; }}
+QPushButton#roundtripStepAction[flowState="current"] {{
+    color:{ACCENT_HOVER}; background:{BLUE_SOFT}; border-color:#CBDBF6; font-weight:750;
+}}
+QPushButton#roundtripStepAction:disabled {{ color:{MUTED_2}; background:{TONAL}; border-color:{BORDER}; }}
+QLabel#roundtripFlowHint {{
+    color:{MUTED}; background:{TONAL}; border:1px solid {BORDER};
+    border-radius:8px; padding:7px 8px; font-size:11px;
+}}
+QFrame#roundtripNavigation {{
+    background:{CARD}; border:1px solid {BORDER}; border-radius:10px;
+}}
+QFrame#roundtripNavigation QPushButton {{
+    text-align:center; min-width:0; padding:0 1px; line-height:1.0;
+}}
 """
 
 LIGHT_STYLE = STYLE

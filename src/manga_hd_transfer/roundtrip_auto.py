@@ -229,7 +229,7 @@ def plan_auto(edits, data, source, returned, coverage):
 def run_auto_roundtrip(src, returned, registered, data, edits, root, *, stopped=lambda: False, preview_first=False):
     from . import roundtrip_service as service
     from .roundtrip_whole_area import verify_export
-    from .roundtrip_registration import LAYERED_RETURN
+    from .roundtrip_registration import LAYERED_RETURN, SAME_NAME_RETURN
     src,returned,root=Path(src),Path(returned),Path(root)
     if service.sha(src)!=data.get('source_sha256'):
         raise ValueError('原图已变化，请重新导出。')
@@ -245,6 +245,13 @@ def run_auto_roundtrip(src, returned, registered, data, edits, root, *, stopped=
     source,aligned=read(src),read(registered['path'])
     if source.shape!=aligned.shape:
         raise ValueError('配准预览尺寸不匹配。')
+    if registered['metrics'].get('origin') == SAME_NAME_RETURN:
+        from .roundtrip_clean_preview import prepare,finish
+        state=prepare(src,returned,registered,data,edits,root,direct=True,stopped=stopped)
+        if not state:return None
+        if preview_first:return {'clean_state':state,'registered':registered,'return':returned}
+        output=finish(state,stopped=stopped)
+        return {'edits':edits,'output':output,'return':returned,'registered':registered} if output else None
     if registered['metrics'].get('origin') == LAYERED_RETURN:
         if preview_first:
             from .roundtrip_clean_preview import prepare

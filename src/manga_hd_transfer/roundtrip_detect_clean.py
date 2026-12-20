@@ -58,7 +58,7 @@ def start_manual(src, data, root):
 
 def paths(root,src):
     p=service.workspace_path(root,Path(SECTION)/f'{src.stem}-检测清底.png')
-    return p,p.with_name(p.stem+'-范围.png'),p.with_suffix('.json')
+    return p,p.with_name(p.stem+'-范围.png'),service.workspace_sidecar(root,p)
 
 
 def region_key(r):

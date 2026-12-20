@@ -72,6 +72,7 @@ def import_page(src, chosen, root, *, stopped=lambda:False):
         if plate.resolve() in {src.resolve(),chosen.resolve()}:
             if not plate.is_file() or service.sha(plate)!=digest:raise ValueError('不能覆盖输入文件。')
         elif not plate.exists():
+            plate.parent.mkdir(parents=True,exist_ok=True)
             os.replace(staged,plate)
         elif service.sha(plate)!=digest:
             raise ValueError('工作区同名清底图的内容已变化，不能覆盖。')
@@ -90,8 +91,62 @@ def clear(src,root):
 def output_matches(src,root,output):
     try:
         plate=load(src,root)
-        receipt=Path(output).with_suffix('.json')
+        receipt=service.workspace_sidecar(root,output)
         recorded=json.loads(receipt.read_text(encoding='utf-8')).get('imported_clean_sha256') if receipt.is_file() else None
         return recorded==(plate['sha256'] if plate else None)
     except (OSError,ValueError,TypeError,AttributeError):
         return False
+
+
+def match_batch(sources, selected):
+    """Plan independent imports in queue order; never pair by file order or size."""
+    from collections import defaultdict
+    from unicodedata import normalize
+
+    def key(stem):
+        return normalize('NFC', stem).casefold()
+
+    suffixes={'.png','.jpg','.jpeg','.webp','.tif','.tiff'}
+    # Some exporters retain the input extension or append a named variant.
+    # Strip at most these known suffixes, never normalize page numbers.
+    variant=re.compile(r'[ _.-]+(?:clean(?:ed|[-_ ]?plate)?|inpainted|清底图?|修复图?)$')
+    by_stem=defaultdict(list)
+    for page, src in sources.items():
+        by_stem[key(Path(src).stem)].append(page)
+    by_page=defaultdict(list)
+    issues=[]
+    seen=set()
+    for choice in selected:
+        p=Path(choice)
+        identity=p.resolve()
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if p.name.startswith('._') or p.suffix.casefold() not in suffixes or not p.is_file():
+            issues.append(f'{p.name}：不是可导入的清底图文件。')
+            continue
+        name=key(p.stem)
+        targets=by_stem.get(name)
+        if not targets:
+            # Prefer an exact original basename to any variant.
+            base=variant.sub('',name)
+            ext=Path(base).suffix
+            candidates={base,base[:-len(ext)]} if ext in suffixes else {base}
+            targets=[page for candidate in candidates for page in by_stem.get(candidate,())]
+        if not targets:
+            issues.append(f'{p.name}：找不到同名原图。')
+        elif len(targets)!=1:
+            issues.append(f'{p.name}：能匹配多个原图，未导入。')
+        elif Path(sources[targets[0]]).resolve()==identity:
+            issues.append(f'{p.name}：这是原图，请选择另存的清底图。')
+        else:
+            by_page[targets[0]].append(p)
+    jobs=[]
+    for page,src in sources.items():
+        copies=by_page.get(page,())
+        if len(copies)==1:
+            jobs.append((page,(src,copies[0])))
+        elif copies:
+            names='、'.join(p.name for p in copies)
+            issues.append(f'{Path(src).name}：收到多张对应清底图（{names}），本页未导入。')
+    return jobs,issues

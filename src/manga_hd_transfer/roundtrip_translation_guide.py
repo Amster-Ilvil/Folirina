@@ -135,7 +135,7 @@ def render_guide(src, coverage, regions, *, marked_only=None):
     return canvas, marked, skipped
 
 
-def export_guide(source, data, root, *, marked_only=None):
+def export_guide(source, data, root, *, marked_only=None, overwrite=True):
     from . import roundtrip_service as service
     from .roundtrip_whole_area import verify_export
     source=Path(source)
@@ -143,7 +143,7 @@ def export_guide(source, data, root, *, marked_only=None):
         raise ValueError('原图已改变，请先重新导出透明图。')
     src=service.read(source)
     base=service.workspace_path(root,Path('01_透明导出')/(source.stem+'.png'))
-    manifest=service.workspace_path(root,base.with_suffix('.json').relative_to(Path(root).resolve()))
+    manifest=service.workspace_sidecar(root,base)
     coverage, png_hash, manifest_hash=verify_export(src,data,base,manifest)
     if marked_only is not None:
         marked_only=set(marked_only)
@@ -168,13 +168,15 @@ def export_guide(source, data, root, *, marked_only=None):
         locations=[f"横向 {(r['bbox_xyxy'][0]+r['bbox_xyxy'][2])*50/w:.0f}%，纵向 {(r['bbox_xyxy'][1]+r['bbox_xyxy'][3])*50/h:.0f}%"
                    for r in selected]
         detail+='\n重点核对红色角标处的开放文字：'+'；'.join(locations)+'（位置从画布左上角算起）。这些位置必须保留原来的斜排、方向和位置，完全不加框。\n'
-    folder=Path(root).resolve()/SECTION
-    dest=folder/(source.stem+'.png')
-    notes=folder/(source.stem+'-翻译说明.txt')
+    dest=service.workspace_path(root,Path(SECTION)/(source.stem+'.png'))
+    notes=service.workspace_path(root,Path(SECTION)/(source.stem+'-翻译说明.txt'))
+    folder=dest.parent
     if any(p.is_symlink() for p in (folder,dest,notes)):
         raise ValueError('白底参考目录及文件不能用链接代替。')
     if dest.resolve() in {base,source.resolve()} or notes.resolve() in {base,manifest,source.resolve()}:
         raise ValueError('白底参考不能覆盖原件。')
+    if not overwrite and (dest.exists() or notes.exists()):
+        raise FileExistsError('已有白底图或翻译说明，未覆盖。')
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.guide-',dir=dest.parent) as cache:
         out=Path(cache)/'page.png'; instruction=Path(cache)/'prompt.txt'
@@ -183,6 +185,9 @@ def export_guide(source, data, root, *, marked_only=None):
         if (service.sha(source)!=data['source_sha256'] or service.sha(base)!=png_hash
                 or service.sha(manifest)!=manifest_hash):
             raise ValueError('处理时原图或透明导出已改变，未保存。')
+        if not overwrite and (dest.exists() or notes.exists()):
+            raise FileExistsError('已有白底图或翻译说明，未覆盖。')
+        notes.parent.mkdir(parents=True,exist_ok=True)
         out.replace(dest);instruction.replace(notes)
     return {'guide_path':dest,'guide_prompt':notes,'guide_marked':marked,'guide_skipped':skipped,'guide_type_counts':dict(types)}
 

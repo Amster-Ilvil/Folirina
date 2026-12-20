@@ -18,15 +18,53 @@ FEATHER_PX = 3.0
 TOKEN_FORMAT = re.compile(r'[0-9a-f]{32}')
 
 
+def _export_stencil(regions):
+    """Project review-enriched regions onto the fields that define PNG alpha."""
+    result=[]
+    for region in regions:
+        shape=region.get('shape') or region.get('bbox_xyxy')
+        item={
+            'id':region.get('id'),
+            'focus_review':bool(region.get('focus_review')),
+            'bbox_xyxy':region.get('bbox_xyxy'),
+            'gemini_context_bbox_xyxy':region.get('gemini_context_bbox_xyxy'),
+            'shape':shape,
+            'export_kind':region.get('export_kind'),
+        }
+        if region.get('export_kind'):
+            item['export_outline']=region.get('export_outline')
+            item['export_margin']=region.get('export_margin',4)
+        result.append(item)
+    return result
+
+
 def verify_export(src, data, export_file, manifest_file):
     """Read and verify the original stencil contract; never infer alpha from RGB."""
     height, width = src.shape[:2]
     try:
         raw = manifest_file.read_bytes()
         meta = json.loads(raw)
+        source_regions=meta.get('regions',[])
+        review_regions=list(data['regions'])
+        if any(r.get('split_parent') for r in review_regions):
+            # Split geometry is a review-only refinement, not proof of a larger
+            # stencil. Collapse it against the immutable original export.
+            parents={r['id']:r for r in source_regions}
+            verified=[]; seen=set()
+            for r in review_regions:
+                parent=r.get('split_parent')
+                if not parent:
+                    if r['id'] in seen:raise ValueError('导出区域重复。')
+                    seen.add(r['id']);verified.append(r);continue
+                prior=parents.get(parent)
+                if not prior or not scope_contains(prior.get('shape') or prior['bbox_xyxy'],r['shape']):
+                    raise ValueError('拆分范围不能超出原始检测框。')
+                if parent not in seen:
+                    seen.add(parent);verified.append(prior)
+            review_regions=verified
         if (meta.get('source_sha256') != data['source_sha256']
                 or meta.get('width') != width or meta.get('height') != height
-                or meta.get('regions') != data['regions']):
+                or _export_stencil(meta.get('regions',[])) != _export_stencil(review_regions)):
             raise ValueError('透明导出清单已经变化，请打开原导出清单并重新配准。')
         with export_file.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()

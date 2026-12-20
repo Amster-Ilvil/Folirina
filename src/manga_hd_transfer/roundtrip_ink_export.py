@@ -11,7 +11,7 @@ from .roundtrip_composite import read, mask_for
 from .roundtrip_geometry import validate
 from .roundtrip_native_texture import _glyphs, _expand
 from .roundtrip_seam import verified_return
-from .roundtrip_service import save_document, save_png, sha, workspace_path
+from .roundtrip_service import save_document, save_png, sha, workspace_path, workspace_sidecar
 from .roundtrip_whole_area import verify_export
 
 _PAIR = {'imported_project','workspace_cache','reverified_project_pair'}
@@ -181,7 +181,7 @@ def extract_page(src, donor, registered, meta, edits, root, *, stopped=lambda:Fa
         raise ValueError('原导出文件已变化，未写入字层。')
     version=_hash_text([list(hashes),edits,proof[2] if proof else None,'ink-preview-v2'])[:16]
     png=workspace_path(root,Path('06_透明字层')/f'{src.stem}-{version}.png')
-    doc=png.with_suffix('.json')
+    doc=workspace_sidecar(root,png)
     stats={k:sum(r['status']==k for r in reports) for k in ('extracted','review','skipped')}
     if (rgba[:,:,3]>0).sum()!=sum(r.get('ink_pixels',0) for r in reports):
         raise RuntimeError('字层统计与透明图不一致。')
