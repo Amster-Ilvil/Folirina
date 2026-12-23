@@ -155,3 +155,62 @@ def prune_stage_cache(page_dir: str | Path, *, preserve_review_pages: bool = Tru
         return {'pruned': True, 'bytes_freed': total, 'files_removed': count}
     except OSError:
         return {'pruned': False, 'bytes_freed': 0, 'files_removed': 0}
+
+
+def retain_project_registration(project_dir: str | Path, *, dry_run: bool = False) -> dict:
+    """Keep project input images, pair mapping and registration; discard results.
+
+    Validate every pair before deleting anything. Symlinks are never followed for
+    deletion and input images must be owned by this project, so an external source
+    cannot silently become the only surviving copy.
+    """
+    root = Path(project_dir).resolve()
+    marker = root / '.folirina-project.json'
+    session_path = root / 'metadata/session.json'
+    if not marker.is_file() or not session_path.is_file():
+        raise ValueError('缺少项目标记或配对信息，不能清理为配准图片')
+    if marker.is_symlink() or session_path.is_symlink():
+        raise ValueError('项目元数据是外部链接，不能自动清理')
+    from .workspace_guard import _is_stale, _load_lock, _DEFAULT_STALE_SECONDS
+    for lock in (root / 'output/pages').glob('*/.page_processing.lock'):
+        if not _is_stale(lock, _load_lock(lock), _DEFAULT_STALE_SECONDS):
+            raise ValueError('项目正在处理页面，请等待任务结束后清理')
+    for name in ('inputs', 'metadata', 'output'):
+        if (root / name).is_symlink():
+            raise ValueError(f'项目 {name} 是外部链接，不能自动清理')
+    session = load_json(session_path)
+    pairs = session.get('pairs', [])
+    if not pairs:
+        raise ValueError('没有已保存的配对信息，不能清理为配准图片')
+    for row in pairs:
+        for key in ('source_path', 'target_path'):
+            value = row.get(key)
+            if isinstance(value, dict):
+                image = root / value['relative'] if value.get('relative') else Path(value.get('external') or value.get('absolute') or '')
+            else:
+                image = Path(value or '')
+                if not image.is_absolute(): image = root / image
+            if not image.is_file() or not image.resolve().is_relative_to(root / 'inputs'):
+                raise ValueError(f'配对图片缺失或在项目输入目录之外：{image}')
+    image_exts = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff', '.avif'}
+    keep = {marker, session_path}
+    keep.update(p for p in (root / 'inputs').rglob('*') if p.is_file() and p.suffix.lower() in image_exts)
+    keep.update(p for p in (root / 'output/pages').glob('*/.cache/registration.json') if p.is_file() and not p.is_symlink())
+    paths = [p for p in root.rglob('*') if p.is_file() or p.is_symlink()]
+    remove = [p for p in paths if p not in keep]
+    freed = sum(p.lstat().st_size for p in remove)
+    report = {'project': str(root), 'pair_count': len(pairs), 'images_kept': sum(p.suffix.lower() in image_exts for p in keep),
+              'registrations_kept': sum(p.name == 'registration.json' for p in keep),
+              'files_removed': len(remove), 'bytes_freed': freed}
+    if dry_run:
+        return report
+    # Clear stale processing/review state before removal; pairing order survives.
+    session['page_marks'] = {}
+    session['restored_processed_only'] = False
+    session['book_pairing_ready'] = True
+    save_json(session_path, session)
+    for p in remove:
+        p.unlink()
+    for p in sorted((p for p in root.rglob('*') if p.is_dir() and not p.is_symlink()), key=lambda p: len(p.parts), reverse=True):
+        if not any(p.iterdir()): p.rmdir()
+    return report

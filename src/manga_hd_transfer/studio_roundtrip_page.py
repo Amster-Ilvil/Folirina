@@ -1179,7 +1179,6 @@ class RoundtripPage(QWidget):
         model_menu.addAction('选择现有 Koharu 1152 ONNX 文件',self.pick_model)
         self.model_btn.setMenu(model_menu)
         self.reopen_btn=self._button('重读清单',self.read_exports,setup_files)
-        self.import_project_btn=self._button('打开已配准工程',self.pick_paired_project,setup_files)
         self.leave_project_btn=self._button('返回回传图',self.detach_project_pairs,setup_files)
         self.setup_label=QPushButton('工作区目录')
         self.setup_label.setObjectName('compactAction')
@@ -2056,7 +2055,7 @@ class RoundtripPage(QWidget):
         self.single_swap_btn.setEnabled(not busy and bool(project and row and row.get('registered') and self.active_edit()))
         self.lama_locked.setVisible(project)
         self.table.horizontalHeaderItem(2).setText('中文取字方式' if project else '回贴方式')
-        for b in (self.upload_btn,self.output_btn,self.export_btn,self.return_btn,self.batch_export_btn,self.add_export_btn,self.import_project_btn,self.remove_btn):
+        for b in (self.upload_btn,self.output_btn,self.export_btn,self.return_btn,self.batch_export_btn,self.add_export_btn,self.remove_btn):
             b.setVisible(not project)
         self.leave_project_btn.setVisible(project);self.leave_project_btn.setEnabled(not busy)
         self.prepare_batch_btn.setVisible(project);self.prepare_batch_btn.setEnabled(not busy)
@@ -2329,47 +2328,6 @@ class RoundtripPage(QWidget):
             button.setText({6:'清底',2:'中文图' if project else '译图'}.get(i,self.view.itemText(i)))
         self._workspace_caption()
 
-    def open_project_pairs(self,pairs,root,*,focus_target=None,registrations=None):
-        if self._task is not None:raise ValueError('当前任务还在处理，请先停止或等待。')
-        root=Path(root).resolve()
-        jobs=[]; seen=set()
-        for pair in pairs:
-            jp=Path(pair.target_path).resolve();cn=Path(pair.source_path).resolve();key=jp.stem.casefold()
-            if jp==cn or not jp.is_file() or not cn.is_file():continue
-            if key in seen:raise ValueError('日文底图文件名重复，无法安全区分成品，请先调整配页。')
-            seen.add(key);jobs.append((key,jp,cn,pair))
-        if not jobs:raise ValueError('没有可用的中日文件，请先完成工作区配页。')
-        if self._project_context is None:
-            self._standalone=(self.dest,self.pages,self.book.currentRow())
-        same_root=self._project_context==root
-        prev=self.pages if same_root else {}
-        new=dict(prev) if same_root else {}
-        for key,jp,cn,pair in jobs:
-            previous=new.get(key)
-            if previous and (previous['source']!=jp or previous['project_donor']!=cn):
-                # Different input paths must never silently share reviewed output state.
-                new.pop(key)
-            row=new.setdefault(key,{'source':jp,'edits':[],'message':'待核验 · 中文供图已配对','project_donor':cn})
-            record=(registrations or {}).get(jp,row.get('project_registration'))
-            if record!=row.get('project_registration'):
-                for field in ('registered','return','output','quick_output'):row.pop(field,None)
-                for e in row['edits']:e['approved']=False
-            row.update(project_pair=pair,project_registration=record)
-            self._migrate_project_edits(row)
-        self._project_context=root;self.dest=root;self.pages=new
-        self._rebuild_queue()
-        if focus_target is not None:
-            focus=Path(focus_target).resolve()
-            k=focus.stem.casefold()
-            if k in self.pages and self.pages[k]['source']==focus:self.book.setCurrentItem(self.pages[k]['item'])
-        self._set_project_ui()
-        if not same_root:
-            self.read_project_reviews()
-        row=self.current()
-        self.view.setCurrentIndex(2 if row and row.get('registered') else 0)
-        self.page_changed();self.say(f'工作区已加入 {len(jobs)} 对中日页；原图不会覆盖。')
-        return True
-
     def detach_project_pairs(self, *_):
         if self._project_context is None:return True
         if self._task is not None:return False
@@ -2379,14 +2337,6 @@ class RoundtripPage(QWidget):
         if 0<=index<self.book.count():self.book.setCurrentRow(index)
         self._set_project_ui();self.view.setCurrentIndex(0);self.page_changed()
         return True
-
-    def pick_paired_project(self):
-        folder=QFileDialog.getExistingDirectory(self,'选择已解压的 Folirina 配准工程',str(self.dest or ''))
-        if not folder:return
-        try:
-            pairs,regs=roundtrip_project.local_web_project(folder)
-            self.open_project_pairs(pairs,Path(folder)/'output'/'text_layer_replace',registrations=regs)
-        except (ValueError,OSError,KeyError,TypeError) as exc:self.say(str(exc))
 
     def read_project_reviews(self):
         for row in self.pages.values():
@@ -3632,7 +3582,7 @@ class RoundtripPage(QWidget):
         self.clean_repair_label.setText(('自由修补中 · ' if free else '修复中 · ')+tag+(f' · 第 {self.table.currentRow()+1} 框' if not free and self.active_edit() else ''))
         self.clean_repair_btn.setEnabled(not busy)
         for b in (self.upload_btn,self.add_action,self.folder_action,self.new_workspace_btn,
-                  self.import_project_btn,self.remove_btn,self.focus_btn,
+                  self.remove_btn,self.focus_btn,
                   self.reset_page_btn,self.undo_reset_page_btn,
                   self.reopen_btn,self.detect_btn,self.batch_detect_btn,self.detect_clean_checkbox,self.manual_clean_btn,self.batch_clean_btn,
                   self.export_btn,self.batch_export_btn,self.add_export_btn,self.single_return_btn,
@@ -4961,17 +4911,7 @@ class RoundtripPage(QWidget):
         row=self.current()
         if not row or not self.dest:return
         source=Path(row['source'])
-        if self._project_context is not None:
-            # Managed CN/JP review uses the same cursor as the page manager.
-            manager=getattr(self.studio,'project_workspace_manager',None)
-            if manager and manager.active_project and manager.output_dir:
-                from .studio_state import TEXT_LAYER_REPLACE
-                if self._project_context==(manager.output_dir/TEXT_LAYER_REPLACE).resolve():
-                    for i,pair in enumerate(self.studio.state.pairs):
-                        if Path(pair.target_path).resolve()==source.resolve():
-                            self.studio.remember_selected_page(i)
-                            break
-            return
+        if self._project_context is not None or not (Path(self.dest)/ws.MARKER).is_file():return
         cursor=(self.dest,source,self.book.currentRow())
         if cursor==self._saved_page_cursor:return
         try:

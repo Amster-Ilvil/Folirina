@@ -64,6 +64,10 @@
   → 导出最终页面
 ```
 
+## 下载与安装
+
+在 [GitHub Releases](https://github.com/Amster-Ilvil/Folirina/releases) 下载适合你的平台的安装包：macOS Apple Silicon / Intel、Windows x64、Linux x64。
+
 ## 从源码运行
 
 需要 Python 3.11+，在 macOS / Linux 终端执行：

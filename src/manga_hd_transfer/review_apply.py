@@ -632,6 +632,225 @@ def _apply_mask_replace_review(page_dir: Path, project: dict, cfg: PipelineConfi
 
 
 
+def _apply_reletter_review(page_dir: Path, project: dict, overrides: dict, cfg: PipelineConfig) -> Path:
+    """Apply manual edits to stable TARGET-driven reletter regions only.
+
+    The automatic reletter result remains the pixel authority everywhere outside
+    the edited region envelopes.  Each edited region is locally rebuilt from the
+    pristine TARGET page, its Japanese text is cleared again, and only then is the
+    user-supplied Chinese text rendered with per-region typography overrides.
+    Detector/OCR/matching are never rerun here.
+    """
+    target = read_image(page_dir / "target_original.png")
+    # Freeze the pre-review automatic result once. commit_reviewed_result mirrors
+    # reviewed pixels to final.png for compatibility, so using final.png directly
+    # on a second edit/reset would stack edits and make “恢复自动重排” impossible.
+    automatic_path = ensure_manual_baseline(page_dir, preferred_source=page_dir / "final.png")
+    if not automatic_path.exists():
+        raise FileNotFoundError("automatic reletter baseline is missing")
+    automatic = read_image(automatic_path)
+    if automatic.shape != target.shape:
+        raise ValueError("automatic final size mismatch")
+
+    meta = _dict_or_empty(project.get("meta"))
+    rmeta = _dict_or_empty(meta.get("reletter"))
+    editable = _dict_rows(rmeta.get("editable_regions"))
+    by_region = {str(x.get("target_region_id") or x.get("target_unit_id") or ""): x for x in editable}
+    by_unit_region = {str(x.get("target_unit_id") or ""): x for x in editable if x.get("target_unit_id")}
+
+    rows = [x for x in _dict_rows(overrides.get("manual_reletter")) if str(x.get("text", "")).strip()]
+    target_units = [_text_unit(x) for x in project.get("target_units", [])]
+    target_blocks = [_text_block(x) for x in project.get("target_blocks", [])]
+    target_bubbles = _load_target_bubbles(page_dir, project.get("target_bubbles", []))
+    target_by_id = {u.id: u for u in target_units}
+    bubbles_by_id = {b.id: b for b in target_bubbles}
+
+    out = automatic.copy()
+    manual_masks: list[np.ndarray] = []
+    applied: list[dict] = []
+    failed: list[dict] = []
+    changed_mask = np.zeros(target.shape[:2], np.uint8)
+
+    for index, row in enumerate(rows):
+        region_key = str(row.get("target_region_id") or row.get("target_unit_id") or row.get("target_bubble_id") or "")
+        region = by_region.get(region_key) or by_unit_region.get(str(row.get("target_unit_id") or ""))
+        if not region:
+            failed.append({"target_region_id": region_key, "reason": "unknown_reletter_region"})
+            continue
+        unit_id = str(region.get("target_unit_id") or row.get("target_unit_id") or "")
+        dst = target_by_id.get(unit_id)
+        if dst is None:
+            failed.append({"target_region_id": region_key, "reason": "missing_target_unit"})
+            continue
+
+        bubble = bubbles_by_id.get(str(dst.bubble_id or ""))
+        bubble_safe = None
+        if bubble is not None:
+            bubble_safe = bubble.safe_mask if bubble.safe_mask is not None and cv2.countNonZero(bubble.safe_mask) > 0 else bubble.mask
+        region_limit = rasterize_polygon(dst.polygon, target.shape[:2])
+        rb = dst.bbox
+        pad = max(3, int(round(min(max(1.0, rb[2]-rb[0]), max(1.0, rb[3]-rb[1])) * 0.18)))
+        if cv2.countNonZero(region_limit) > 0 and pad > 0:
+            k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+            region_limit = cv2.dilate(region_limit, k, iterations=1)
+        if bubble_safe is not None and cv2.countNonZero(bubble_safe) > 0:
+            base_safe = cv2.bitwise_and((bubble_safe > 0).astype(np.uint8) * 255, region_limit)
+        else:
+            base_safe = region_limit
+        if cv2.countNonZero(base_safe) == 0:
+            base_safe = polygon_safe_mask(dst, target.shape[:2], margin=2)
+        if cv2.countNonZero(base_safe) == 0:
+            failed.append({"target_region_id": region_key, "reason": "empty_region_safe_mask"})
+            continue
+
+        clear_result = build_clear_mask(
+            target.shape[:2], target_blocks, target_units, target_bubbles,
+            [UnitMatch("manual-source", dst.id, 1.0, 0.0, "one_to_one", ["manual_reletter_region"])],
+            cfg.masking, min_match_confidence=0.0, allow_relations={"one_to_one"}, target_image=target,
+        )
+        clear = clear_result.per_unit.get(dst.id)
+        if clear is None or cv2.countNonZero(clear) == 0:
+            clear = rasterize_polygon(dst.polygon, target.shape[:2])
+            clear = cv2.bitwise_and(clear, base_safe)
+
+        orientation = str(row.get("orientation") or region.get("auto_orientation") or "auto")
+        safe = textbox_safe_mask(base_safe, clear, orientation=orientation)
+        if safe is None or cv2.countNonZero(safe) == 0:
+            safe = base_safe
+
+        text_value = str(row.get("text", "")).strip()
+        lcfg = cfg.lettering.model_copy(deep=True) if hasattr(cfg.lettering, "model_copy") else cfg.lettering.copy(deep=True)
+        lcfg.orientation = orientation
+        font_path = str(row.get("font_path") or "").strip()
+        if font_path:
+            lcfg.font_path = font_path
+        font_size = int(row.get("font_size") or 0)
+        if font_size > 0:
+            # A positive manual size is an explicit user choice, not a hint.
+            lcfg.min_font_size = font_size
+            lcfg.max_font_size = font_size
+            lcfg.preferred_font_size = font_size
+        else:
+            # “自动” in the Region editor means re-fit around the automatic
+            # typography, not restart from the global maximum size.
+            auto_size = int(region.get("auto_font_size") or 0)
+            if auto_size > 0:
+                lcfg.preferred_font_size = auto_size
+                lcfg.preferred_font_tolerance_ratio = max(0.12, min(0.30, float(getattr(lcfg, "preferred_font_tolerance_ratio", 0.22))))
+        columns = int(row.get("columns") or 0)
+        if columns > 0:
+            lcfg.preferred_columns = columns
+        elif int(region.get("columns") or 0) > 0:
+            lcfg.preferred_columns = int(region.get("columns") or 0)
+        line_break_mode = str(row.get("line_break_mode") or "").strip().lower()
+        if line_break_mode in {"smart", "balanced", "source"}:
+            lcfg.line_break_mode = line_break_mode
+        layout_mode = str(row.get("layout_mode") or "").strip().lower()
+        if layout_mode in {"strict", "smart_scaling", "balloon_fill"}:
+            lcfg.layout_mode = layout_mode
+        manual_spacing = row.get("line_spacing_ratio")
+        if manual_spacing is not None:
+            try: lcfg.line_spacing_ratio = float(np.clip(float(manual_spacing), 0.0, 0.6))
+            except Exception: pass
+        # Keep manual edits anchored to the original automatic TARGET text island.
+        sb = cv2.boundingRect((safe > 0).astype(np.uint8))
+        sx, sy, sw, sh = sb
+        if sw > 0 and sh > 0:
+            dx0, dy0, dx1, dy1 = dst.bbox
+            lcfg.anchor_x_ratio = float(np.clip((((dx0+dx1)*0.5)-sx)/sw, 0.05, 0.95))
+            lcfg.anchor_y_ratio = float(np.clip((((dy0+dy1)*0.5)-sy)/sh, 0.05, 0.95))
+            lcfg.preferred_bbox_width_ratio = float(np.clip((dx1-dx0)/max(1.0,sw), 0.08, 1.0))
+            lcfg.preferred_bbox_height_ratio = float(np.clip((dy1-dy0)/max(1.0,sh), 0.08, 1.0))
+
+        edit_unit = TextUnit(
+            id=dst.id,
+            polygon=list(dst.polygon),
+            block_ids=list(dst.block_ids),
+            text=text_value,
+            confidence=1.0,
+            kind=dst.kind,
+            reading_order=dst.reading_order,
+            bubble_id=dst.bubble_id,
+            meta={**dict(dst.meta or {}), "review_manual_reletter": True},
+        )
+        lr = fit_text(target.shape[:2], safe, edit_unit, text_value, lcfg)
+        if not lr.success or lr.text_mask is None:
+            # Keep the automatic region intact if a requested manual typography
+            # setting cannot fit. Never replace a good automatic result with blank.
+            failed.append({
+                "target_region_id": str(region.get("target_region_id") or region_key),
+                "target_unit_id": dst.id,
+                "text": text_value,
+                "reason": str(lr.reason or "manual_layout_failed"),
+            })
+            continue
+
+        # Rebuild just this region from TARGET so old automatic Chinese glyphs do
+        # not ghost underneath the edited text. Outside base_safe remains bit-exact.
+        local_clean = inpaint_image(target, clear, cfg.inpainting).image
+        use = base_safe > 0
+        out[use] = target[use]
+        cuse = clear > 0
+        out[cuse] = local_clean[cuse]
+        out = composite_text(out, lr, lcfg)
+        changed_mask[use] = 255
+        manual_masks.append(lr.text_mask)
+        applied.append({
+            "target_region_id": str(region.get("target_region_id") or region_key),
+            "target_unit_id": dst.id,
+            "target_bubble_id": str(dst.bubble_id or ""),
+            "text": text_value,
+            "orientation": lr.orientation,
+            "font_path": lr.font_path,
+            "font_size": int(lr.font_size),
+            "columns": int(columns),
+            "line_break_mode": str(getattr(lcfg, "line_break_mode", "smart")),
+            "layout_mode": str(getattr(lcfg, "layout_mode", "smart_scaling")),
+            "line_spacing_ratio": float(getattr(lcfg, "line_spacing_ratio", 0.16)),
+            "lines": list(lr.lines),
+            "bbox": list(lr.bbox),
+            "coverage_inside_safe": float(lr.coverage_inside_safe),
+        })
+
+    # Preserve the rest of the review toolchain without involving another transfer
+    # mode. These are additive/local review operations only.
+    out, effect_layer, effect_clear_mask, effect_applied = _apply_manual_effect_regions(out, target, page_dir, project, overrides, cfg)
+    out, force_layer, force_clear_mask, force_diag = _apply_manual_force_transfer_mask(page_dir, out, target, project, cfg)
+    protect = list(manual_masks)
+    if effect_layer is not None and effect_layer.ndim == 3 and effect_layer.shape[2] >= 4:
+        protect.append(effect_layer[:, :, 3])
+    if force_layer is not None and force_layer.ndim == 3 and force_layer.shape[2] >= 4:
+        protect.append(force_layer[:, :, 3])
+    out, target_erase_diag = _apply_target_layer_erase_to_rendered(page_dir, out, target, cfg, refresh_base=True, extra_protect_masks=protect)
+    out, target_restore_diag = _apply_target_layer_restore_to_rendered(page_dir, out, target, refresh_base=True)
+
+    final_path = page_dir / "final_reviewed.png"
+    write_image(final_path, out)
+    if manual_masks:
+        text_rgba = make_text_layer_rgba(target.shape[:2], manual_masks, color=cfg.lettering.fill)
+        write_rgba(page_dir / "text_layer_reviewed.png", text_rgba)
+
+    save_json(page_dir / "review_applied.json", {
+        "mode": "reletter_region_review",
+        "status": overrides.get("status", "reviewed_with_manual_reletter"),
+        "manual_reletter_applied": applied,
+        "manual_reletter_failed": failed,
+        "edited_region_count": len(applied),
+        "edited_region_ids": [x["target_region_id"] for x in applied],
+        "changed_region_pixels": int(cv2.countNonZero(changed_mask)),
+        "automatic_final_preserved_outside_review": True,
+        "manual_effect_applied": effect_applied,
+        "manual_effect_clear_pixels": int(cv2.countNonZero(effect_clear_mask)),
+        "manual_force_transfer": force_diag,
+        "manual_force_clear_pixels": int(cv2.countNonZero(force_clear_mask)),
+        "target_layer_erase": target_erase_diag,
+        "target_layer_restore": target_restore_diag,
+        "final": str(final_path),
+    })
+    return final_path
+
+
+@guarded_page_write("force_rerun")
 def rerun_page_with_force(page_dir: str | Path, mode: str, config: PipelineConfig | None = None) -> Path:
     """Re-run one page through an explicitly selected Direct/Mask route."""
     page_dir = Path(page_dir)
@@ -702,6 +921,15 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
     # already visible.  OCR owns its own exact pre-OCR base.
     if (manual_effect_rows or manual_force_present) and not ocr_active_for_page:
         _ensure_manual_effect_stable_base(page_dir)
+    # Reletter has its own stable Region editor. It must never be hijacked by a
+    # leftover standalone manual-force mask before the reletter dispatcher runs.
+    if project_mode == "reletter":
+        unit_actions_probe = {str(k): str(v) for k, v in dict(overrides.get("unit_actions", {}) or {}).items()}
+        reletter_unit_override = bool(dict(overrides.get("text_overrides", {}) or {})) or bool(dict(overrides.get("match_overrides", {}) or {})) or bool(list(overrides.get("accepted_source_units", []) or [])) or any(
+            action in {"force_match", "skip_unit"} for action in unit_actions_probe.values()
+        )
+        if not reletter_unit_override:
+            return _commit_reviewed_result(page_dir, _apply_reletter_review(page_dir, project, overrides, cfg))
     if manual_force_present and project_mode in {"auto", "direct_patch", "mask_replace"} and not ((page_dir / "direct_patch_layer.png").exists() or (page_dir / "mask_transfer_layer.png").exists()  ):
         return apply_manual_force_transfer_review(page_dir, cfg)
     # Manual omission repair is an additive overlay.  When it is the only
@@ -878,6 +1106,14 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
 
 def _ocr_replay_modules(mode: str):
     key = str(mode or "").strip().lower()
+    if key == "hybrid":
+        from .modes.hybrid import ocr_edit_blocks as blocks
+        from .modes.hybrid import ocr_edit_render as renderer
+        return blocks, renderer
+    if key == "reletter":
+        from .modes.reletter import ocr_edit_blocks as blocks
+        from .modes.reletter import ocr_edit_render as renderer
+        return blocks, renderer
     from . import ocr_edit_blocks as shared_blocks
     if shared_blocks.is_ocr_edit_mode(key):
         from . import ocr_edit_render as shared_renderer

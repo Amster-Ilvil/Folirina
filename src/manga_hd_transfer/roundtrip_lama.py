@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 
-from .structured_background_guard import conservative_outline_mask, exact_gray
+from .review_outline_guard import conservative_outline_mask, exact_gray
 from .roundtrip_flat_lettering import base_and_clear, lifted_alpha
 
 

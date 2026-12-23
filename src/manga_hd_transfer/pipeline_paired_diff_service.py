@@ -391,7 +391,7 @@ def run_paired_diff_stage(
     use_paired_diff = False
     eligible = bool(
         not direct_container_fast
-        and mode in {"auto", "mask_replace"}
+        and mode in {"auto", "mask_replace", "hybrid", "reletter"}
         and cfg.paired_diff_enabled
         and registration.confidence >= paired_gate
     )
@@ -410,7 +410,7 @@ def run_paired_diff_stage(
             except Exception as exc:
                 stats["paired_diff"] = "failed"
                 logger.warning(
-                    "Paired-difference bubble extraction failed; falling back to visual bubble geometry: %s",
+                    "Paired-difference bubble extraction failed; falling back to OCR/bubble pipeline: %s",
                     exc,
                 )
     if paired_diff is not None:

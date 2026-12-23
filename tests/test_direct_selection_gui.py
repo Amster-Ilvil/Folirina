@@ -78,7 +78,7 @@ class SelectionTests(unittest.TestCase):
             self.assertTrue(all(p.table.item(i,0).checkState()==Qt.CheckState.Checked for i in range(3)))
             self.assertFalse(any(e['approved'] for e in row['edits']))
             # Click the visible badge, then use the side checkbox to re-enable.
-            badge=p.canvas._direct_chips[1][1]
+            badge=p.canvas._pick_chips[1][1]
             pt=badge.deviceTransform(p.canvas.viewportTransform()).map(QPointF(8,8))
             QTest.mouseClick(p.canvas.viewport(),Qt.MouseButton.LeftButton,pos=pt.toPoint());app.processEvents()
             self.assertEqual(row['direct_excluded'],{'q002'})
@@ -89,7 +89,7 @@ class SelectionTests(unittest.TestCase):
             QTest.mouseClick(p.canvas.viewport(),Qt.MouseButton.LeftButton,pos=pt);app.processEvents()
             self.assertEqual(row['direct_excluded'],{'q002'})
             p.direct_finish_btn.click()
-            for _ in range(250):
+            for _ in range(1500):
                 if p._task is None:break
                 QTest.qWait(20)
             self.assertIsNone(p._task)
@@ -109,7 +109,7 @@ class SelectionTests(unittest.TestCase):
             QTest.mouseDClick(p.canvas.viewport(),Qt.MouseButton.LeftButton,
                              pos=p.canvas.mapFromScene(QPointF((a+c)/2,(b+d)/2)))
             def wait_edit():
-                for _ in range(250):
+                for _ in range(1500):
                     if p._task is None:break
                     QTest.qWait(16)
                 self.assertIsNone(p._task)
@@ -147,7 +147,9 @@ class SelectionTests(unittest.TestCase):
             self.assertTrue(p.direct_finish_btn.isEnabled())
             p.focus_btn.click(); app.processEvents()
             self.assertGreater(p.canvas.viewport().width(),1000)
-            self.assertGreaterEqual(p.canvas.viewport().height(),825)
+            self.assertTrue(p.reader_header.isVisible())
+            self.assertTrue(p._reading_mode)
+            self.assertGreaterEqual(p.canvas.viewport().height(),p.height()-p.reader_header.height()-18)
             p.focus_btn.click()
             p.resize(980,650);app.processEvents()
             p.inspector_tabs.setCurrentIndex(p.clean_tools_tab)

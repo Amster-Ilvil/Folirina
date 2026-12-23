@@ -3,7 +3,7 @@ from __future__ import annotations
 """Thin dispatcher for mode-private pixel stages.
 
 v2.3.35 removes active pixel sequencing from this shared module. Direct,
-Precise Mask each own a complete stage implementation
+Precise Mask, Hybrid and Reletter each own a complete stage implementation
 under ``modes/<mode>/pixel_stage.py``. The shared file performs routing only.
 """
 
@@ -21,7 +21,7 @@ def _active_mask_config(config: Any, mode: str):
 
     Active runtime dispatch no longer uses this shared resolver.
     """
-    return config.mask_replace
+    return config.hybrid.mask if str(mode or "").strip().lower() == "hybrid" else config.mask_replace
 
 
 def _resolve_private_pixel_stage(*, mode: str, direct_container_fast: bool):
@@ -33,6 +33,12 @@ def _resolve_private_pixel_stage(*, mode: str, direct_container_fast: bool):
     if key == "direct_patch" or (key == "auto" and direct_container_fast):
         from .modes.direct_patch import pixel_stage
         return "direct_patch", pixel_stage
+    if key == "hybrid":
+        from .modes.hybrid import pixel_stage
+        return "hybrid", pixel_stage
+    if key == "reletter":
+        from .modes.reletter import pixel_stage
+        return "reletter", pixel_stage
     if key in {"mask_replace", "auto"}:
         from .modes.mask_replace import pixel_stage
         return "mask_replace", pixel_stage

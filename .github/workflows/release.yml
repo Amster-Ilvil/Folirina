@@ -32,7 +32,7 @@ jobs:
     env:
       QT_QPA_PLATFORM: offscreen
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 1
       - uses: actions/setup-python@v6
@@ -59,7 +59,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: version
         shell: bash
         run: |
@@ -90,7 +90,7 @@ jobs:
     env:
       VERSION: ${{ needs.metadata.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -111,7 +111,7 @@ jobs:
           if ($null -eq $runtimeIcon) { throw 'Packaged runtime ICO missing' }
       - shell: pwsh
         run: Compress-Archive -Path 'dist/Folirina' -DestinationPath "Folirina_${env:VERSION}_Windows_x64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Folirina-Windows-x64
           path: Folirina_${{ env.VERSION }}_Windows_x64.zip
@@ -139,7 +139,7 @@ jobs:
       PRODUCT_NAME: Folirina
       DMG_BASENAME: Folirina_${{ needs.metadata.outputs.version }}_macOS_${{ matrix.label }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - shell: bash
         run: test "$(uname -m)" = "$ARCH"
       - uses: actions/setup-python@v6
@@ -168,7 +168,7 @@ jobs:
           test -f "$APP/Contents/Resources/$ICON_NAME"
       - name: Build and verify DMG
         run: bash scripts/build_macos_dmg.sh --skip-build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Folirina-macOS-${{ matrix.label }}
           path: |
@@ -185,7 +185,7 @@ jobs:
     env:
       VERSION: ${{ needs.metadata.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -200,7 +200,7 @@ jobs:
       - run: python scripts/build_desktop.py --clean
       - run: test -f dist/Folirina/Folirina.desktop && test -f dist/Folirina/folirina.png
       - run: tar -C dist -czf "Folirina_${VERSION}_Linux_x64.tar.gz" Folirina
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Folirina-Linux-x64
           path: Folirina_${{ env.VERSION }}_Linux_x64.tar.gz
@@ -220,8 +220,8 @@ jobs:
       RELEASE_TAG: ${{ needs.metadata.outputs.tag }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           path: downloaded
       - name: Assemble release assets

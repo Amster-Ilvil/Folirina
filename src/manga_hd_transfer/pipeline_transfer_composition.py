@@ -24,6 +24,7 @@ from .qa import qa_summary
 class TransferComposition:
     page_id: str
     transfer_audit: dict[str, Any]
+    reletter_editable_regions: list[dict[str, Any]]
     active_records: list[Any]
     active_matches: list[Any]
     direct_manual_effect_candidates: list[dict[str, Any]]
@@ -128,6 +129,55 @@ def compose_transfer_state(
         "qa": {"summary": qa_summary(qa), "issue_codes": [x.code for x in qa]},
     }
 
+    # Stable Reletter region identity for GUI edits.  This is metadata projection
+    # only; the renderer has already finished by the time this function runs.
+    reletter_editable_regions: list[dict[str, Any]] = []
+    if mode == "reletter" and target_units:
+        source_unit_by_id = {u.id: u for u in source_units}
+        target_block_by_id_edit = {b.id: b for b in target_blocks}
+        match_by_target_edit = {m.target_unit_id: m for m in fallback_matches}
+        lettering_by_target_edit = {x.unit_id: x for x in lettering}
+        for dst in target_units:
+            lr = lettering_by_target_edit.get(dst.id)
+            match = match_by_target_edit.get(dst.id)
+            if lr is None or match is None:
+                continue
+            src = source_unit_by_id.get(match.source_unit_id)
+            if src is None:
+                continue
+            block_meta = {}
+            if dst.block_ids:
+                block = target_block_by_id_edit.get(dst.block_ids[0])
+                if block is not None:
+                    block_meta = dict(block.meta or {})
+            region_id = str((dst.meta or {}).get("reletter_region_id") or block_meta.get("reletter_region_id") or dst.id)
+            reletter_editable_regions.append({
+                "review_kind": "reletter_auto",
+                "target_region_id": region_id,
+                "target_unit_id": dst.id,
+                "source_unit_id": src.id,
+                "target_bubble_id": str(dst.bubble_id or ""),
+                "target_bbox": [float(v) for v in dst.bbox],
+                "target_polygon": [[float(x), float(y)] for x, y in dst.polygon],
+                "text": str(src.text or ""),
+                "auto_text": str(src.text or ""),
+                "orientation": str(getattr(lr, "orientation", "auto") or "auto"),
+                "auto_orientation": str(getattr(lr, "orientation", "auto") or "auto"),
+                "font_path": str(getattr(lr, "font_path", "") or ""),
+                "auto_font_path": str(getattr(lr, "font_path", "") or ""),
+                "font_size": int(getattr(lr, "font_size", 0) or 0),
+                "auto_font_size": int(getattr(lr, "font_size", 0) or 0),
+                "columns": int(len(getattr(lr, "lines", []) or [])) if str(getattr(lr, "orientation", "")) == "vertical" else 0,
+                "line_break_mode": str(getattr(config.lettering, "line_break_mode", "smart")),
+                "layout_mode": str(getattr(config.lettering, "layout_mode", "smart_scaling")),
+                "line_spacing_ratio": float(getattr(config.lettering, "line_spacing_ratio", 0.16)),
+                "auto_lines": list(getattr(lr, "lines", []) or []),
+                "auto_bbox": [int(v) for v in getattr(lr, "bbox", (0, 0, 0, 0))],
+                "success": bool(getattr(lr, "success", False)),
+                "reason": str(getattr(lr, "reason", "") or ""),
+                "region_diagnostics": dict(block_meta.get("region_diagnostics") or {}),
+            })
+
     active_records = list(mask_transfer.records) if mask_transfer is not None else []
     active_matches = list(mask_transfer.matches) if mask_transfer is not None else []
     direct_manual_effect_candidates = list(((direct_container_plan.diagnostics if direct_container_plan is not None else {}) or {}).get("manual_effect_candidates", []) or [])
@@ -181,6 +231,7 @@ def compose_transfer_state(
     return TransferComposition(
         page_id=page_id,
         transfer_audit=transfer_audit,
+        reletter_editable_regions=reletter_editable_regions,
         active_records=active_records,
         active_matches=active_matches,
         direct_manual_effect_candidates=direct_manual_effect_candidates,

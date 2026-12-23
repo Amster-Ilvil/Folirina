@@ -77,6 +77,7 @@ def export_page_artifacts(
     active_mode = str(project.meta.get("transfer_mode", "mask_replace") or "mask_replace").strip().lower()
     active_mask_cfg = (
         config.direct_patch if active_mode == "direct_patch"
+        else config.hybrid.mask if active_mode == "hybrid"
         else config.mask_replace
     )
     source_original_path = page_root / "source_original.png"
@@ -91,6 +92,12 @@ def export_page_artifacts(
     text_layer_path = page_root / "text_layer.png"
     transfer_layer_path = page_root / "mask_transfer_layer.png"
     direct_layer_path = page_root / "direct_patch_layer.png"
+    hybrid_transfer_layer_path = page_root / "hybrid_transfer_layer.png"
+    hybrid_transfer_mask_path = page_root / "hybrid_transfer_mask.png"
+    hybrid_text_layer_path = page_root / "hybrid_text_layer.png"
+    reletter_text_layer_path = page_root / "reletter_text_layer.png"
+    hybrid_transfer_json_path = page_root / "hybrid_transfer.json"
+    reletter_json_path = page_root / "reletter.json"
     chinese_layer_path = page_root / "chinese_transfer_layer.png"
     transfer_mask_path = page_root / "mask_transfer_mask.png"
     direct_region_path = page_root / "direct_patch_regions.png"
@@ -175,7 +182,8 @@ def export_page_artifacts(
     elif config.export.save_review_preview_always:
         publish_independent_file(final_local, review_preview_path)
     else:
-        review_preview_path.unlink(missing_ok=True)
+        if not _replace_with_hardlink(review_preview_path, final_local):
+            publish_independent_file(final_local, review_preview_path)
 
     exact_clear = review_effective_mask
     write_image(target_clear_mask_path, exact_clear, params=sparse_png)
@@ -217,13 +225,21 @@ def export_page_artifacts(
     write_rgba(text_layer_path, text_rgba, params=sparse_png)
     # Mode-owned aliases make restore/review/export decisions independent. The
     # generic text_layer remains the final-composition interchange artifact.
-    active_transfer_layer_path = direct_layer_path if active_mode == "direct_patch" else transfer_layer_path
+    if active_mode == "hybrid":
+        if not _replace_with_hardlink(hybrid_text_layer_path, text_layer_path):
+            write_rgba(hybrid_text_layer_path, text_rgba, params=sparse_png)
+    elif active_mode == "reletter":
+        if not _replace_with_hardlink(reletter_text_layer_path, text_layer_path):
+            write_rgba(reletter_text_layer_path, text_rgba, params=sparse_png)
+    active_transfer_layer_path = (direct_layer_path if active_mode == "direct_patch" else hybrid_transfer_layer_path if active_mode == "hybrid" else transfer_layer_path)
     if mask_transfer is not None:
         write_rgba(active_transfer_layer_path, transfer_rgba, params=sparse_png)
         if active_mode == "direct_patch":
             # Direct has its own artifacts even when only bounded Koharu semantic
             # completion ran after the whole-container plan was rejected.
             write_image(direct_region_path, mask_transfer.composite_mask, params=sparse_png)
+        elif active_mode == "hybrid":
+            write_image(hybrid_transfer_mask_path, mask_transfer.composite_mask, params=sparse_png)
         else:
             write_image(transfer_mask_path, mask_transfer.composite_mask, params=sparse_png)
     if mask_transfer is None:
@@ -264,6 +280,7 @@ def export_page_artifacts(
         if mask_transfer is not None:
             debug_name = (
                 "debug_direct_patch.png" if active_mode == "direct_patch"
+                else "debug_hybrid.png" if active_mode == "hybrid"
                 else "debug_mask_replace.png"
             )
             write_image(page_root / debug_name, mask_overlay(target, mask_transfer.composite_mask))
@@ -275,12 +292,12 @@ def export_page_artifacts(
         for stale in page_root.glob("debug_*.png"):
             stale.unlink(missing_ok=True)
 
-    if mask_transfer is not None and active_mode == "mask_replace" and bool(getattr(active_mask_cfg, "save_patch_artifacts", True)):
-        transfer_json_path = page_root / "mask_transfer.json"
+    if mask_transfer is not None and active_mode in {"mask_replace", "hybrid"} and bool(getattr(active_mask_cfg, "save_patch_artifacts", True)):
+        transfer_json_path = hybrid_transfer_json_path if active_mode == "hybrid" else (page_root / "mask_transfer.json")
         save_json(
             transfer_json_path,
             {
-                "schema": "folirina.mask_transfer.v1",
+                "schema": "folirina.hybrid_transfer.v1" if active_mode == "hybrid" else "folirina.mask_transfer.v1",
                 "mode": active_mode,
                 "applied_count": mask_transfer.applied_count,
                 "matches": [m.to_dict() for m in mask_transfer.matches],
@@ -288,6 +305,17 @@ def export_page_artifacts(
                 "manual_reletter_required": manual_reletter_required_rows(mask_transfer.records),
             },
         )
+    if active_mode == "reletter":
+        save_json(
+            reletter_json_path,
+            {
+                "schema": "folirina.reletter.v1",
+                "mode": "reletter",
+                "successful_regions": int(sum(1 for x in lettering_masks if x is not None)),
+                "text_layer": reletter_text_layer_path.name if reletter_text_layer_path.exists() else "",
+            },
+        )
+
     if active_mode == "direct_patch" and mask_transfer is not None:
         save_json(
             page_root / "direct_patch.json",
@@ -325,6 +353,12 @@ def export_page_artifacts(
             "mask_transfer_layer": str(transfer_layer_path) if transfer_layer_path.exists() else "",
             "mask_transfer_mask": str(transfer_mask_path) if transfer_mask_path.exists() else "",
             "mask_transfer_json": str(page_root / "mask_transfer.json") if (page_root / "mask_transfer.json").exists() else "",
+            "hybrid_transfer_layer": str(hybrid_transfer_layer_path) if hybrid_transfer_layer_path.exists() else "",
+            "hybrid_transfer_mask": str(hybrid_transfer_mask_path) if hybrid_transfer_mask_path.exists() else "",
+            "hybrid_transfer_json": str(hybrid_transfer_json_path) if hybrid_transfer_json_path.exists() else "",
+            "hybrid_text_layer": str(hybrid_text_layer_path) if hybrid_text_layer_path.exists() else "",
+            "reletter_text_layer": str(reletter_text_layer_path) if reletter_text_layer_path.exists() else "",
+            "reletter_json": str(reletter_json_path) if reletter_json_path.exists() else "",
             "direct_patch_layer": str(direct_layer_path) if direct_layer_path.exists() else "",
             "direct_patch_regions": str(direct_region_path) if direct_region_path.exists() else "",
             "direct_patch_json": str(page_root / "direct_patch.json") if (page_root / "direct_patch.json").exists() else "",
@@ -334,7 +368,7 @@ def export_page_artifacts(
     )
 
     manual_queue = []
-    if not direct_container_fast and active_mode == "mask_replace":
+    if not direct_container_fast and active_mode in {"mask_replace", "hybrid"}:
         route_meta = project.meta.get(active_mode, {}) if isinstance(project.meta.get(active_mode), dict) else {}
         manual_queue = list(route_meta.get("manual_reletter_required", []) or [])
     if manual_queue:
