@@ -1,6 +1,7 @@
 """Coalesce detector fragments of the same visible open lettering."""
 from __future__ import annotations
 
+import json
 import numpy as np
 
 
@@ -30,7 +31,7 @@ def coalesce_styles(donor, footprint, active, edits, enabled):
         dark &= canvas
         if dark.sum()>=45:
             eligible[key]=(box,dark,win,ink,reg)
-    appearance=('white_outline_px','ink_face','ink_fill')
+    appearance=('white_outline_px','ink_face','ink_fill','ink_palette')
     group={k:{k} for k in eligible}
     for i,k in enumerate(eligible):
         a,m,*_=eligible[k]
@@ -52,7 +53,7 @@ def coalesce_styles(donor, footprint, active, edits, enabled):
             union=group[k]|group[z]
             # An explicit independent style on any pair is an instruction
             # to keep their layers separate.
-            if any(len({edits[j][style] for j in union if edits.get(j,{}).get(style) is not None})>1
+            if any(len({json.dumps(edits[j][style],sort_keys=True) for j in union if edits.get(j,{}).get(style) not in (None,{})})>1
                    for style in appearance):
                 continue
             for j in union:group[j]=union
@@ -64,7 +65,7 @@ def coalesce_styles(donor, footprint, active, edits, enabled):
         for j in g:
             for field in appearance:
                 value=edits.get(j,{}).get(field)
-                if value is not None:merged[field]=value
+                if value not in (None,{}):merged[field]=value
         edits[o]=merged
         wins=[eligible[j][2] for j in g]
         win=np.s_[min(w[0].start for w in wins):max(w[0].stop for w in wins),

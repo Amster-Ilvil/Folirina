@@ -10,6 +10,103 @@ import numpy as np
 def _morph(mask,n,op):
     return cv.morphologyEx(mask.astype(np.uint8),op,cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*n+1,2*n+1)))>0
 
+def bright_balloon_ink(source, donor, plate, outline, box, anchor, selection=None):
+    """Recognize white lettering on a corroborated black balloon.
+
+    Both original plate and returned design must have independent dark
+    backgrounds. A bright component must be enclosed by the returned balloon
+    and fit entirely on the original dark plate, not be the exterior paper.
+    The positive matte writes glyph luma only, never the returned black body.
+    """
+    x,y,u,v=box
+    outline_mask=np.zeros(donor.shape[:2],np.uint8)
+    cv.fillPoly(outline_mask,[np.asarray(outline,np.int32)-[x,y]],1)
+    if np.count_nonzero(outline_mask)<900:
+        return None
+    interior=_morph(outline_mask>0,6,cv.MORPH_ERODE)
+    if not interior.any():
+        return None
+    gray=lambda value: cv.cvtColor(value,cv.COLOR_RGB2GRAY)
+    backing=gray(plate)
+    old=gray(source)
+    incoming=gray(donor)
+    if (np.mean(backing[interior]<64)<.78 or np.mean(old[interior]<80)<.65
+            or np.mean(incoming[interior]<78)<.65):
+        return None
+    # A gentle closing merely reconnects background for contour evidence.
+    # It never supplies the actual glyph stencil.
+    dark=cv.morphologyEx(np.uint8(incoming<82),cv.MORPH_CLOSE,
+                        cv.getStructuringElement(cv.MORPH_ELLIPSE,(7,7)))
+    contours,_=cv.findContours(dark,cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return np.zeros_like(interior),np.zeros_like(incoming,dtype=np.float32)
+    scores=[]
+    for contour in contours:
+        body=cv.drawContours(np.zeros_like(outline_mask),[contour],0,1,-1)>0
+        scores.append((np.count_nonzero(body & interior),body))
+    seen,body=max(scores,key=lambda v:v[0])
+    if seen<.73*interior.sum() or seen<.66*body.sum():
+        return np.zeros_like(interior),np.zeros_like(incoming,dtype=np.float32)
+    permitted=_morph(body,5,cv.MORPH_ERODE)&interior&(backing<105)
+    weak=incoming>88
+    strong=incoming>=159
+    n,labels,stats,_=cv.connectedComponentsWithStats(np.uint8(weak),connectivity=8)
+    counts=lambda m:np.bincount(labels[m],minlength=n)
+    l,t,w,h,total=stats.T
+    core=counts(strong)
+    sx,sy,su,sv=anchor
+    seed=np.zeros_like(outline_mask,dtype=bool)
+    pad=max(12,round(.16*min(su-sx,sv-sy)))
+    seed[max(0,sy-y-pad):min(v-y,sv-y+pad),max(0,sx-x-pad):min(u-x,su-x+pad)]=True
+    # Explicit automatic donor geometry selects whole components by overlap.
+    # The user may deliberately exclude an entire glyph from this selection.
+    if selection is not None:
+        from .roundtrip_direct_donor_scope import _local_requested
+        request=_local_requested(selection,np.s_[y:v,x:u])
+        permitted &= request
+        seed=request
+    good=(core>=3)&(counts(permitted)==total)
+    good&=(w<.70*(u-x))&(h<.70*(v-y))
+    good&=(l>0)&(t>0)&(l+w<u-x)&(t+h<v-y)
+    good[0]=False
+    # Establish the owner by its old position, then lift the whole positive
+    # body. An additional detached line can legitimately have no old pixels.
+    # The independently proven enclosing black silhouette is its owner.
+    if counts(strong&seed)[good].sum()<max(20,.07*core[good].sum()):
+        good[:]=False
+    ink=good[labels]
+    return ink,np.where(ink,incoming.astype(np.float32)/255,0.)
+
+def _separate_return_border(components, expected_outline, font):
+    """Break text-to-border contacts on a matching closed returned outline."""
+    n,labels,stats,_=cv.connectedComponentsWithStats(np.uint8(components),connectivity=8)
+    crop=components.copy()
+    split=False
+    for i,(x,y,w,h,size) in enumerate(stats[1:],start=1):
+        if min(w,h)<2.0*font or size<font*5:
+            continue
+        local=np.s_[y:y+h,x:x+w]
+        part=labels[local]==i
+        contours,_=cv.findContours(np.uint8(part),cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE)
+        contour=max(contours,key=cv.contourArea,default=None)
+        if contour is None or cv.contourArea(contour)<max(font**2*5,3.3*size):
+            continue
+        body=cv.drawContours(np.zeros_like(part,dtype=np.uint8),[contour],0,1,-1)
+        body_full=np.zeros_like(expected_outline,dtype=bool)
+        body_full[local]=body>0
+        inter=np.count_nonzero(body_full&expected_outline)
+        if inter<.70*np.count_nonzero(body_full|expected_outline):
+            continue
+        deep=cv.distanceTransform(np.pad(body,1),cv.DIST_L2,5)[1:-1,1:-1]>=3.2
+        keep=part&deep
+        if np.count_nonzero(keep)<max(30,font*2):
+            continue
+        # Supply only disconnected components after stripping the verified
+        # frame. A long residual frame is still rejected by normal limits.
+        crop[local][part&~keep]=False
+        split=True
+    return crop,split
+
 def bubble_complete_ink(donor, plate, outline, old_scope, coverage, box, shape):
     """Return (RGB canvas, mask, dx, dy) if a single compact text group fits."""
     if not outline or plate is None:
@@ -132,6 +229,11 @@ def fit_complete_bubble_group(donor, plate, outline, old_scope, coverage, box, s
     # neighboring characters. Recover their antialiased fringe later.
     weak=(dark<241)&(chroma<67)
     components=(dark<232)&(chroma<67)
+    raw_components=components
+    if selection is None:
+        components,separated_border=_separate_return_border(components,own>0,font)
+    else:
+        separated_border=False
     strong=components&(dark<217)
     n,labels,stats,centers=cv.connectedComponentsWithStats(components.astype(np.uint8),connectivity=8)
     count=lambda mask: np.bincount(labels[mask],minlength=n)
@@ -158,6 +260,9 @@ def fit_complete_bubble_group(donor, plate, outline, old_scope, coverage, box, s
     candidate=(totals>=4)&(inside>=selection_overlap*totals)&compact_size
     candidate &= (left>0)&(top>0)&(left+wide<crop.shape[1])&(top+high<crop.shape[0])
     candidate &= ~((np.minimum(wide,high)<=4)&(np.maximum(wide,high)>=max(24,font)))
+    if separated_border:
+        candidate &= ~((np.maximum(wide,high)>=2.3*font) &
+                       (np.maximum(wide,high)>=4.4*np.minimum(wide,high)))
     candidate[0]=False
     # Small components in the top/bottom rim that align with existing
     # plate art are binding rings, border dots, or panel decoration. Leave
@@ -196,10 +301,12 @@ def fit_complete_bubble_group(donor, plate, outline, old_scope, coverage, box, s
             if np.any((delta[:,axis]<=spread)&(delta[:,lead]<=font*2)):
                 group[i]=True
     glyph=group[labels]
-    fringe=_morph(glyph,1,cv.MORPH_DILATE)&weak&~components
+    fringe=_morph(glyph,1,cv.MORPH_DILATE)&weak&~raw_components
     glyph |= fringe
     missed=int(np.count_nonzero(glyph&strong&~old))
-    if missed<max(25,.045*totals[group].sum()) and not removed_ornaments and selection is None:
+    changed_enough=(missed>=max(25,min(90,.045*totals[group].sum())) or
+                   (separated_border and missed>=35))
+    if not changed_enough and not removed_ornaments and selection is None:
         return None
     gy,gx=np.nonzero(glyph)
     ly,lx,ry,rx=gy.min(),gx.min(),gy.max()+1,gx.max()+1
@@ -233,5 +340,5 @@ def fit_complete_bubble_group(donor, plate, outline, old_scope, coverage, box, s
                 continue
             rgb=np.full_like(crop,255); vote=np.zeros_like(safe)
             rgb[section]=res;vote[section]=m
-            return rgb[local],vote[local],int(tx-lx),int(ty-ly),missed,removed_ornaments
+            return rgb[local],vote[local],int(tx-lx),int(ty-ly),missed,removed_ornaments or separated_border
     return None

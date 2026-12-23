@@ -121,7 +121,11 @@ def apply(root, source, output, shape, *, stopped=lambda:False):
     if stopped():
         return None
     before = frame[sl].copy()
-    replacement = original[sl]
+    replacement = original[sl].copy()
+    if receipt.get('result_brush'):
+        from .roundtrip_translation_brush import planes
+        _,paint,rgb=planes(receipt['result_brush'],white_is_erase=False)
+        replacement[paint[sl]]=rgb[sl][paint[sl]]
     changed = int(np.count_nonzero(mask & np.any(before != replacement,axis=2)))
     entries = _history(receipt)
     if not changed:

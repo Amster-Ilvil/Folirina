@@ -38,7 +38,7 @@ def _export_stencil(regions):
     return result
 
 
-def verify_export(src, data, export_file, manifest_file):
+def verify_export(src, data, export_file, manifest_file, *, allow_donor_only=False):
     """Read and verify the original stencil contract; never infer alpha from RGB."""
     height, width = src.shape[:2]
     try:
@@ -46,6 +46,18 @@ def verify_export(src, data, export_file, manifest_file):
         meta = json.loads(raw)
         source_regions=meta.get('regions',[])
         review_regions=list(data['regions'])
+        donor_only=[r for r in review_regions if r.get('donor_only')]
+        if donor_only:
+            source_ids={r['id'] for r in source_regions}
+            ids=[r['id'] for r in review_regions]
+            if (not allow_donor_only or len(set(ids))!=len(ids)
+                    or any(r.get('donor_only') is not True or r['id'] in source_ids
+                           or not re.fullmatch(r'd[1-9][0-9]*',r['id'])
+                           or r.get('split_parent') or r.get('focus_review')
+                           or r.get('export_outline') for r in donor_only)):
+                raise ValueError('纯译字选区仅用于经核验的整页清底回贴。')
+            review_regions=[r for r in review_regions if not r.get('donor_only')]
+
         if any(r.get('split_parent') for r in review_regions):
             # Split geometry is a review-only refinement, not proof of a larger
             # stencil. Collapse it against the immutable original export.

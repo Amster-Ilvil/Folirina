@@ -50,6 +50,8 @@ def colored_sfx_scope(donor, requested, permitted, *, anchor=None, strict=False)
     chosen = chosen[chosen != 0]
     good = 0
     lines = None
+    core_black = (low < 100) & (chroma < 27)
+    dist_to_black = cv.distanceTransform((~core_black).astype(np.uint8), cv.DIST_L2, 5) if core_black.any() else None
     for i in chosen:
         x, y, w, h, size = stats[i]
         lc = np.s_[y:y+h, x:x+w]
@@ -63,6 +65,14 @@ def colored_sfx_scope(donor, requested, permitted, *, anchor=None, strict=False)
             # A neighbouring box or the selection edge would cut into the
             # actual coloured letter. Don't take a truncated colour group.
             continue
+        if dist_to_black is not None and seed_count[i] < .16 * size:
+            # A thin chromatic edge fringe (e.g. JPEG/AI color bleed hugging a
+            # neutral black outline) is not a coloured lettering face. Skipping
+            # it here prevents the rim fallback from slicing off the opposite
+            # side of the glyph outline.
+            black_count = int(np.count_nonzero(component & core_black[lc]))
+            if black_count >= .40 * size and np.percentile(dist_to_black[lc][cs], 95) <= 3.0:
+                continue
         good += int(np.count_nonzero(cs & selection & allowed))
         closed = (x > 0 and y > 0 and x+w < low.shape[1] and y+h < low.shape[0]
                   and np.array_equal(component, component & selection & allowed))

@@ -146,18 +146,48 @@ class RestoreState:
                 if 'shape' in r:geo.validate(r['shape'],w,h)
                 for k in ('bbox_xyxy','gemini_context_bbox_xyxy'):service.rect(r[k],w,h)
             edits=s['edits']
+            donor_ids={r['id'] for r in approved_regions if r.get('donor_only')}
+            if donor_ids or any(r.get('donor_only') for r in edits):
+                if (row.get('project_pair') or not s.get('direct_unchecked')
+                        or not white_return_for_paste(s['metrics'])
+                        or not imported_clean.load(row['source'],self.dest)
+                        or donor_ids!={r['id'] for r in edits if r.get('donor_only')}
+                        or donor_ids & {r['id'] for r in row['meta']['regions']}):
+                    return
+                for r in edits:
+                    if r['id'] in donor_ids and (not r.get('split_ink_mask')
+                            or r.get('independent_donor') is not True or r.get('whole_area')
+                            or not re.fullmatch(r'd[1-9][0-9]*',r['id']) or r['clear']!=r['donor']):
+                        return
+            style_groups={}
             for r in edits:
                 geo.validate(r['clear'],w,h);geo.validate(r['donor'],w,h)
                 if 'paste_offset' in r:clean_preview.validated_paste_offset(r['paste_offset'])
                 if 'paste_scale' in r:clean_preview.validated_paste_scale(r['paste_scale'])
+                if 'ink_palette' in r:
+                    from .roundtrip_ink_palette import validated_palette
+                    validated_palette(r['ink_palette'])
                 if r.get('ink_face','original') not in ('original','white','white_rim'):return
                 if 'allow_donor_extension' in r and type(r['allow_donor_extension']) is not bool:return
                 if 'independent_donor' in r and type(r['independent_donor']) is not bool:return
+                if 'split_ink_mask' in r:
+                    from .roundtrip_split import validate_exact_mask_metadata
+                    validate_exact_mask_metadata(r['split_ink_mask'],h,w)
+                if 'split_anchor_xy' in r:
+                    point=r['split_anchor_xy']
+                    if (not isinstance(point,list) or len(point)!=2 or
+                            any(type(n) not in (int,float) or not 0<=n<=cap
+                                for n,cap in zip(point,(w,h)))):return
                 if r.get('white_outline_px') is not None and (type(r['white_outline_px']) is not int or not 0<=r['white_outline_px']<=16):
                     return
+                if type(r.get('ink_hollow_lock',False)) is not bool:return
                 if 'ink_fill' in r:
                     from .roundtrip_ink_fill import validated_ink_fill
                     validated_ink_fill(r['ink_fill'])
+                if 'ink_style_group' in r:
+                    if not isinstance(r['ink_style_group'],str) or not re.fullmatch('[0-9a-f]{32}',r['ink_style_group']):return
+                    style_groups.setdefault(r['ink_style_group'],[]).append(r['id'])
+                if type(r.get('ink_style_sync',False)) is not bool:return
                 if r['id'] not in allowed or r['kind'] not in {'flat_lettering','paper','paper_ink','color_ink','art','lama_ink','layered_ink'}:return
                 if not isinstance(r.get('layered_issue',''),str):return
                 if len(r['color'])!=3 or any(type(v) is not int or not 0<=v<=255 for v in r['color']):return
@@ -169,6 +199,7 @@ class RestoreState:
                 if 'whole_area_scope' in r and (r['whole_area_scope']!='bubble_outline' or not r.get('whole_area')):return
                 if type(r.get('auto_group',False)) is not bool or (r.get('auto_group') and not r.get('whole_area')):return
                 if r.get('ink_style','auto') not in LAMA_INK_STYLES:return
+            if any(len(members)<2 for members in style_groups.values()):return
             if not row.get('project_pair') and not s['metrics'].get('origin') and s['metrics'].get('inliers'):
                 from .roundtrip_registration import classify_feature_white_return
                 metrics=classify_feature_white_return(service.read(aligned),approved_regions,s['metrics'])
@@ -190,6 +221,12 @@ class RestoreState:
                     row['direct_unchecked']=True
                 else:
                     row['direct_unchecked']=s.get('direct_unchecked') is True
+                from .roundtrip_translation_brush import from_record
+                payload=from_record(s,row['registered'],w,h)
+                if payload and payload['actions']:row['translation_brush']=payload
+                result_brush=from_record(s,row['registered'],w,h,field='result_brush')
+                if result_brush and result_brush['actions']:row['result_brush']=result_brush
+                row['restore_excluded_original']=bool(s.get('restore_excluded_original',False))
                 skipped=s.get('direct_excluded',[])
                 if isinstance(skipped,list):
                     row['direct_excluded']={k for k in skipped if isinstance(k,str) and k in self._direct_eligible(row)}
@@ -235,6 +272,7 @@ class RestoreState:
         prior={r['id']:r for r in meta['regions']}
         meta['regions']=[]
         for e in row['edits']:
+            if e.get('donor_only'):continue
             if not include_sfx and e.get('label')=='sfx':continue
             a,b,c,d=geo.bounds(e['clear'])
             from .roundtrip_focus import pad
@@ -286,6 +324,6 @@ class RestoreState:
 
     def _install_export_state(self,row,meta,p):
         row.update(meta=meta,export=p,edits=self.edit_rows(meta),undo=[],message=f"已导出 · {len(meta['regions'])} 框" + (' · 有超大框待复核' if any(r.get('focus_review') for r in meta['regions']) else ''))
-        for k in ('return','registered','output','direct_output','direct_output_signature','direct_excluded','direct_unchecked'):
+        for k in ('return','registered','output','direct_output','direct_output_signature','direct_excluded','direct_unchecked','translation_brush','result_brush'):
             row.pop(k,None)
 

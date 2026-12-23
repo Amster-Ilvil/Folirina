@@ -13,10 +13,15 @@ from .roundtrip_geometry import bounds
 
 
 def neutral_open_group(donor,coverage,region,edit,regions,*,free=False):
-    if region.get('export_kind')!='tight_text' or region.get('export_outline'):
+    sfx=region.get('export_kind')=='tight_sfx'
+    if region.get('export_kind') not in {'tight_text','tight_sfx'} or region.get('export_outline'):
         return None
     old=region.get('shape') or region['bbox_xyxy']
     request=edit.get('donor') or old
+    if sfx and request!=old:
+        # Explicit masks are owned by the manual donor workflow. The
+        # automatic rim fallback must not expand or reinterpret them.
+        return None
     ax,ay,au,av=map(int,bounds(request))
     x,y,u,v=map(int,bounds(old))
     h,w=coverage.shape
@@ -37,12 +42,25 @@ def neutral_open_group(donor,coverage,region,edit,regions,*,free=False):
     seed=_local_requested(request,window)
     original=_local_requested(old,window)&coverage[window]
     blocked=np.zeros(seed.shape,bool)
+    deep_blocked=np.zeros(seed.shape,bool)
+    peer_rim=np.zeros(seed.shape,bool)
     for peer in regions:
         if peer['id']==region['id'] or peer.get('focus_review'):continue
         shape=peer.get('export_outline') or peer.get('shape') or peer['bbox_xyxy']
         pa,pb,pc,pd=bounds(shape)
         if pa>=uu or pb>=vv or pc<=xx or pd<=yy:continue
-        blocked|=_local_requested(shape,window)
+        peer_mask=_local_requested(shape,window)
+        blocked|=peer_mask
+        if sfx:
+            # A punctuation satellite can end on the rim of the next
+            # balloon. This does not make it a glyph in that balloon.
+            if peer.get('export_outline'):
+                deep=cv.erode(np.uint8(peer_mask),cv.getStructuringElement(
+                    cv.MORPH_ELLIPSE,(17,17)),borderType=cv.BORDER_CONSTANT,borderValue=0)>0
+                deep_blocked |= deep
+                peer_rim |= cv.dilate(np.uint8(peer_mask),np.ones((7,7),np.uint8)).astype(bool)&~deep
+            else:
+                deep_blocked |= peer_mask
     dark=local.min(2); chroma=np.ptp(local,axis=2)
     weak=(dark<240)&(chroma<65)
     core=(dark<218)&(chroma<54)
@@ -55,8 +73,22 @@ def neutral_open_group(donor,coverage,region,edit,regions,*,free=False):
     # glyph. By contrast a long bubble boundary extends across the read
     # margin or greatly exceeds that scale.
     maxside=max(49,min(155,round(unit*3.45)))
-    good=(count>=3)&(ww<=maxside)&(hh<=maxside)
-    good &= (foreign<=np.maximum(1,.11*count))
+    ordinary=(ww<=maxside)&(hh<=maxside)
+    # The detector can be narrower than a *single* Japanese/Chinese glyph.
+    # A compact returned letter whose majority is inside this seed still
+    # belongs to this owner, even if nominal width alone underestimates it.
+    side=np.maximum(ww,hh)
+    firmly_seeded=(near>=np.maximum(16,.55*count))
+    compact=firmly_seeded&(side<=min(168,round(maxside*1.38)))&(side<=1.48*np.minimum(ww,hh))
+    good=(count>=3)&(ordinary | compact)
+    if sfx:
+        # Allow a firmly anchored, complete neutral SFX component to
+        # straddle a guide rim, never a neighbouring balloon interior.
+        in_peer=counts(core&deep_blocked)
+        anchored=firmly_seeded
+        good &= (foreign<=np.maximum(1,.11*count)) | (anchored&(in_peer<=np.maximum(1,.10*count)))
+    else:
+        good &= (foreign<=np.maximum(1,.11*count))
     good &= ~((np.minimum(ww,hh)<=4)&(np.maximum(ww,hh)>=max(28,unit*1.45)))
     good &= (l>0)&(t>0)&(l+ww<local.shape[1])&(t+hh<local.shape[0])
     good[0]=False
@@ -95,7 +127,27 @@ def neutral_open_group(donor,coverage,region,edit,regions,*,free=False):
     old_window[max(0,sy-yy):min(vv-yy,sv-yy),max(0,sx-xx):min(uu-xx,su-xx)]=True
     old_window &= coverage[window]
     recovered=int(np.count_nonzero(ink&core&~(old_window&seed)))
+    if sfx:
+        # A detector box can truncate an isolated translated SFX even when
+        # it does not touch another detected region. The component checks
+        # below are the authority for isolated SFX; a peer-rim witness is
+        # only needed to protect an overlapping SFX group from taking a
+        # neighboring layer's ownership.
+        rim_hit=int(np.count_nonzero(ink&core&peer_rim))
+        if not explicit and peer_rim.any() and rim_hit<8:
+            return None
+        recovered+=int(np.count_nonzero(ink&core&peer_rim&old_window&seed))
+        chromatic=(dark<218)&(chroma>=65)
+        if not explicit and np.count_nonzero(seed&chromatic)>max(22,.05*np.count_nonzero(ink&core)):
+            return None
     if recovered<max(8,.018*np.count_nonzero(ink&core)) and not explicit:return None
+    if sfx:
+        contours,_=cv.findContours(np.uint8(ink),cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE)
+        interior=cv.drawContours(np.zeros_like(seed,dtype=np.uint8),contours,-1,1,-1)>0
+        # Keep owned enclosed faces for white-fill, without granting white
+        # opacity to the page or blindly including nearby black art.
+        support=ink | ((interior | original)&~weak&~deep_blocked)
+        return window,original,support,recovered
     support=cv.dilate(ink.astype(np.uint8),cv.getStructuringElement(cv.MORPH_ELLIPSE,(5,5)))>0
     # Never let dilation pick up neighboring foreground. The ink label
     # itself remains whole; the permitted margin is used only for lettering.

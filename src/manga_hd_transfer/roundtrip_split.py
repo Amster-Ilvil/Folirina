@@ -64,3 +64,57 @@ def complete_sfx_bounds(image, shape):
         bounds=[min(bounds[0],left+a-2),min(bounds[1],top+b-2),
                 max(bounds[2],left+a+r+2),max(bounds[3],top+b+s+2)]
     return [max(0,bounds[0]),max(0,bounds[1]),min(w,bounds[2]),min(h,bounds[3])]
+
+
+def exact_partition(archive, key, axis, percent):
+    """Partition a saved donor's raw layer at a user cut; never recapture peers."""
+    import numpy as np
+    from .koharu_mask_codec import encode_mask
+    h,w=archive['shape']
+    base=archive.get('base',{})
+    layer=base.get(key)
+    if layer is None:
+        raise ValueError('当前框没有已提取的独立译字，不能按像素拆分。')
+    x,y,u,v=layer[0]
+    donors=divide([x,y,u,v],axis,percent,w,h)
+    raw=np.asarray(layer[1])>0
+    first=np.zeros((h,w),np.uint8)
+    first[y:v,x:u]=raw
+    second=first.copy()
+    if axis=='x':
+        cut=donors[0][2];first[:,cut:]=0;second[:,:cut]=0
+    else:
+        cut=donors[0][3];first[cut:,:]=0;second[:cut,:]=0
+    children=(encode_mask(first),encode_mask(second))
+    if not all(children):
+        raise ValueError('切线一侧没有译字。请选择穿过译字组的分割位置；原图层未动。')
+    peer_masks={}
+    for other,peer in base.items():
+        if other==key or other.startswith('__'):continue
+        q,s,t,b=peer[0]
+        canvas=np.zeros((h,w),np.uint8);canvas[s:b,q:t]=peer[1]>0
+        payload=encode_mask(canvas)
+        if payload:peer_masks[other]=payload
+    return donors,children,peer_masks
+
+
+def validate_exact_mask_metadata(payload, height, width):
+    """Check a persisted split-mask envelope before decoding its bounded PNG."""
+    import base64
+    import struct
+    if (not isinstance(payload,dict) or payload.get('canvas')!=[height,width]
+            or not 0<height*width<=16_777_216):
+        raise ValueError('拆框像素记录与当前画布不符。')
+    box=payload.get('box')
+    if not isinstance(box,list) or len(box)!=4 or any(type(n) is not int for n in box):
+        raise ValueError('拆框像素范围无效。')
+    x,y,u,v=box
+    if not (0<=x<u<=width and 0<=y<v<=height):
+        raise ValueError('拆框像素范围超出画布。')
+    photo=payload.get('png')
+    if not isinstance(photo,str) or not 32<=len(photo)<=4_000_000:
+        raise ValueError('拆框像素 PNG 无效。')
+    head=base64.b64decode(photo[:32],validate=True)
+    if (head[:16]!=b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'
+            or struct.unpack('>II',head[16:24])!=(u-x,v-y)):
+        raise ValueError('拆框像素 PNG 尺寸不符。')

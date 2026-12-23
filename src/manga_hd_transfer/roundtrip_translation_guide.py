@@ -135,16 +135,23 @@ def render_guide(src, coverage, regions, *, marked_only=None):
     return canvas, marked, skipped
 
 
-def export_guide(source, data, root, *, marked_only=None, overwrite=True):
+def export_guide(source, data, root, *, marked_only=None, overwrite=True, from_regions=False):
     from . import roundtrip_service as service
     from .roundtrip_whole_area import verify_export
     source=Path(source)
     if service.sha(source)!=data.get('source_sha256'):
-        raise ValueError('原图已改变，请先重新导出透明图。')
+        raise ValueError('原图已改变，请先重新检测或更新文字框。')
     src=service.read(source)
-    base=service.workspace_path(root,Path('01_透明导出')/(source.stem+'.png'))
-    manifest=service.workspace_sidecar(root,base)
-    coverage, png_hash, manifest_hash=verify_export(src,data,base,manifest)
+    protected={source.resolve()}
+    if from_regions:
+        if src.shape[:2]!=(data['height'],data['width']) or not data['regions']:
+            raise ValueError('当前页没有可导出的文字框，或原图尺寸与框不符。')
+        coverage=service.export_coverage(src,data)
+    else:
+        base=service.workspace_path(root,Path('01_透明导出')/(source.stem+'.png'))
+        manifest=service.workspace_sidecar(root,base)
+        protected.update((base,manifest))
+        coverage, png_hash, manifest_hash=verify_export(src,data,base,manifest)
     if marked_only is not None:
         marked_only=set(marked_only)
         ids={r['id'] for r in data['regions'] if open_region(r)}
@@ -173,30 +180,33 @@ def export_guide(source, data, root, *, marked_only=None, overwrite=True):
     folder=dest.parent
     if any(p.is_symlink() for p in (folder,dest,notes)):
         raise ValueError('白底参考目录及文件不能用链接代替。')
-    if dest.resolve() in {base,source.resolve()} or notes.resolve() in {base,manifest,source.resolve()}:
+    if dest.resolve() in protected or notes.resolve() in protected:
         raise ValueError('白底参考不能覆盖原件。')
     if not overwrite and (dest.exists() or notes.exists()):
         raise FileExistsError('已有白底图或翻译说明，未覆盖。')
+    if any(p.exists() and not p.is_file() for p in (dest,notes)):
+        raise ValueError('同名白底图或说明不是普通文件，未覆盖。')
     dest.parent.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.guide-',dir=dest.parent) as cache:
         out=Path(cache)/'page.png'; instruction=Path(cache)/'prompt.txt'
         Image.fromarray(canvas).save(out)
         instruction.write_text(PROMPT+detail,encoding='utf-8')
-        if (service.sha(source)!=data['source_sha256'] or service.sha(base)!=png_hash
-                or service.sha(manifest)!=manifest_hash):
+        if (service.sha(source)!=data['source_sha256'] or not from_regions and
+                (service.sha(base)!=png_hash or service.sha(manifest)!=manifest_hash)):
             raise ValueError('处理时原图或透明导出已改变，未保存。')
         if not overwrite and (dest.exists() or notes.exists()):
             raise FileExistsError('已有白底图或翻译说明，未覆盖。')
         notes.parent.mkdir(parents=True,exist_ok=True)
-        out.replace(dest);instruction.replace(notes)
-    return {'guide_path':dest,'guide_prompt':notes,'guide_marked':marked,'guide_skipped':skipped,'guide_type_counts':dict(types)}
+        replaced=dest.is_file()
+        instruction.replace(notes);out.replace(dest)
+    return {'guide_path':dest,'guide_prompt':notes,'guide_marked':marked,'guide_skipped':skipped,'guide_type_counts':dict(types),'guide_replaced':replaced}
 
 
 class RedrawnOutline(ValueError):
     pass
 
 
-def added_outline(source, returned, box, *, allowed=None):
+def added_outline(source, returned, box, *, allowed=None, return_contour=False, include_existing=False):
     """Find a newly drawn closed dark ring around independent lettering.
 
     Compare the line itself to original art in the same registered pixels;
@@ -231,6 +241,13 @@ def added_outline(source, returned, box, *, allowed=None):
         cx,cy=(a+c)//2-x,(b+d)//2-y
         if cv.pointPolygonTest(ring,(cx,cy),False)<0:
             continue
+        if return_contour:
+            # A newly generated container should surround the source text
+            # scope, not the hollow lettering glyph that occupies the scope.
+            if (rw<.95*(c-a) or rh<.95*(d-b)
+                    or size<1.10*(c-a)*(d-b)):
+                continue
+
         # Isolate the largest enclosed white area, not a hole in an individual glyph.
         holes=[]
         while child>=0:
@@ -254,8 +271,20 @@ def added_outline(source, returned, box, *, allowed=None):
         if line.sum()<30:
             continue
         close=np.mean(near[line])
+        if return_contour and include_existing and close>=.75:
+            # An open-text proposal may be the inside lettering of an
+            # unrecognized small speech balloon. Verify the matching source
+            # border rather than requiring that it was newly hallucinated.
+            ys,xs=np.nonzero(line)
+            angles=np.arctan2(ys-(ry+rh/2),xs-(rx+rw/2))
+            sectors=np.floor((angles+np.pi)*8/(2*np.pi)).astype(int)%8
+            consistent=sum(np.count_nonzero(sectors==k)>=5 and
+                           np.mean(near[ys[sectors==k],xs[sectors==k]])>=.55
+                           for k in range(8))
+            if consistent>=5:
+                return ring.reshape(-1,2)+[x,y]
         if close<.46:
-            return True
+            return ring.reshape(-1,2)+[x,y] if return_contour else True
         # Busy original art can overlap one half of a generated contour
         # by chance. A genuine original border must agree around the ring.
         if close<.82:
@@ -266,7 +295,7 @@ def added_outline(source, returned, box, *, allowed=None):
             unsupported=sum(np.count_nonzero(sectors==k)>=12
                             and np.mean(hits[sectors==k])<.22 for k in range(8))
             if unsupported>=2:
-                return True
+                return ring.reshape(-1,2)+[x,y] if return_contour else True
     return False
 
 

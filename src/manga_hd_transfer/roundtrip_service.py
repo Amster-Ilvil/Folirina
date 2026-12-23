@@ -153,11 +153,11 @@ def model_session(path,cfg=None):
     return ort.InferenceSession(str(path),sess_options=options,providers=['CPUExecutionProvider'])
 
 
-def save_png(path,arr):
+def save_png(path,arr,*,compress_level=6):
     path.parent.mkdir(parents=True,exist_ok=True)
     tmp=path.with_suffix('.png.part')
     try:
-        Image.fromarray(arr).save(tmp,format='PNG')
+        Image.fromarray(arr).save(tmp,format='PNG',compress_level=compress_level)
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -296,9 +296,9 @@ def export_page(session,p,out):
     return data,dst
 
 
-def write_export(src,data,p,out):
+def export_coverage(src,data):
     h,w=src.shape[:2]
-    rgba=np.zeros((h,w,4),np.uint8)
+    coverage=np.zeros((h,w),dtype=bool)
     for r in data['regions']:
         if r.get('focus_review'):continue
         a,b,c,d=rect(r['gemini_context_bbox_xyxy'],w,h)
@@ -310,11 +310,18 @@ def write_export(src,data,p,out):
             alpha=focus_alpha(r,s,(a,b,c,d),w,h)
         else:
             alpha=export_alpha(s,(a,b,c,d),w,h)
-        keep=alpha>0
-        rgba[b:d,a:c,:3][keep]=src[b:d,a:c][keep]
-        rgba[b:d,a:c,3][keep]=255
-    if data['regions'] and not rgba[:,:,3].any():
+        coverage[b:d,a:c] |= alpha>0
+    if data['regions'] and not coverage.any():
         raise ValueError('仅有超大待复核候选，未导出整页画面；请先调整文字框。')
+    return coverage
+
+
+def write_export(src,data,p,out):
+    h,w=src.shape[:2]
+    coverage=export_coverage(src,data)
+    rgba=np.zeros((h,w,4),np.uint8)
+    np.copyto(rgba[:,:,:3],src,where=coverage[:,:,None])
+    rgba[coverage,3]=255
     dst=workspace_path(out,Path('01_透明导出')/f'{p.stem}.png')
     if dst.resolve()==p.resolve():raise ValueError('透明导出不能覆盖原图。')
     save_png(dst,rgba)
@@ -378,6 +385,58 @@ def intermediate(src_path,return_path,data,out,*,exact_name=False):
             report=dict(origin='same_name_preview',same_name_paste_flow=1,confidence=0.,scale_preview=[w/rw,h/rh],
                         reason='未核验配准，仅按画布尺寸对齐。')
     else:a,report=confirmed
+    # Direct paste onto a verified clean plate uses one page transform. For
+    # cropped/padded returns, only corroborated distributed outline evidence
+    # may improve the ordinary canvas-resize fallback.
+    from .roundtrip_imported_clean import load as load_imported_clean
+    if report.get('origin')=='same_name_preview' and load_imported_clean(src_path,out):
+        export=workspace_path(out,Path('01_透明导出')/f'{src_path.stem}.png')
+        manifest=workspace_path(out,Path('01_透明导出')/f'{src_path.stem}.json')
+        if returned_alpha is not None and returned_alpha.any() and not np.all(returned_alpha==255) and not is_guide:
+            # No verified stencil contract: keep a native RGBA donor as
+            # straight alpha. Scale premultiplied colors to prevent dark seams.
+            aw=returned_alpha.astype(np.float32)/255
+            native=read(return_path)
+            pm=np.dstack((native*aw[...,None],aw))
+            h,w=src.shape[:2]
+            res=cv.resize(pm,(w,h),interpolation=cv.INTER_LINEAR)
+            aa=res[...,3]
+            rgb=np.divide(res[...,:3],aa[...,None],out=np.zeros_like(res[...,:3]),where=aa[...,None]>0)
+            a=np.dstack((np.rint(rgb),np.rint(aa*255))).clip(0,255).astype(np.uint8)
+            report={**report,'native_lettering_alpha':True}
+        elif export.is_file() and manifest.is_file() and ready:
+            from .roundtrip_whole_area import verify_export
+            from .roundtrip_full_sheet_registration import register_full_sheet, register_full_sheet_layout
+            layout_only=False
+            try:
+                verify_export(src,data,export,manifest)
+                with Image.open(export) as im:ref=np.array(im.convert('RGBA'))
+                fit=register_full_sheet(ref,ret,[r['export_outline'] for r in data['regions']
+                                              if r.get('export_outline') and not r.get('focus_review')])
+                if fit is None:
+                    fit=register_full_sheet_layout((data['width'],data['height']),ret,data['regions'])
+                    layout_only=fit is not None
+            except (ValueError,cv.error):
+                fit=None
+            if fit:
+                scale,tx,ty=(fit[k] for k in ('scale','tx','ty'))
+                matrix=np.array([[scale,0.,tx],[0.,scale,ty]],np.float64)
+                h,w=src.shape[:2]
+                a=cv.warpAffine(ret,matrix,(w,h),flags=cv.INTER_LINEAR,
+                                borderMode=cv.BORDER_CONSTANT,borderValue=(255,255,255))
+                from .roundtrip_registration import LAYERED_RETURN
+                if layout_only:
+                    # Translated positions corroborate geometry but cannot certify
+                    # that the donor came from this page. Keep the import's
+                    # same-name provenance and full-sheet editing/paste behavior.
+                    report.update(proof='distributed_text_layout_uniform',
+                                  reason='按多个独立文字位置修正整页等比配准，保留同名回传预览。',
+                                  transform=matrix.tolist(),transform_space='raw_return_to_page',
+                                  alignment_evidence=fit)
+                else:
+                    report=dict(origin=LAYERED_RETURN,proof='distributed_full_sheet_outlines',
+                                transform=matrix.tolist(),transform_space='raw_return_to_page',
+                                alignment_evidence=fit)
     cache=workspace_path(out,Path('02_配准预览')/f'{src_path.stem}.png')
     if cache.resolve() in {src_path.resolve(),return_path.resolve()}:
         raise ValueError('配准预览不能覆盖输入。')

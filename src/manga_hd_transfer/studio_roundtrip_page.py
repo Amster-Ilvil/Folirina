@@ -4,15 +4,16 @@ import copy
 import json
 import re
 import uuid
+import time
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QPointF, QRectF, QSettings, QThread, QTimer, Signal, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QImageReader, QPen, QPixmap, QBrush, QPolygonF, QPainterPath, QTransform
+from PySide6.QtCore import Qt, QPointF, QRect, QRectF, QSize, QSettings, QThread, QTimer, Signal, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QImage, QImageReader, QIcon, QPen, QPixmap, QBrush, QPolygonF, QPainterPath, QTransform
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractScrollArea, QButtonGroup, QSizePolicy, QCheckBox, QColorDialog, QComboBox, QFileDialog, QFrame, QGraphicsScene, QGraphicsItem, QInputDialog, QMenu, QMessageBox, QDialog, QDialogButtonBox, QFormLayout, QSpinBox,
-    QGraphicsView, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem,
-    QProgressBar, QPushButton, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QPlainTextEdit, QWidget,
+    QAbstractItemView, QAbstractScrollArea, QButtonGroup, QSizePolicy, QCheckBox, QColorDialog, QFileDialog, QFrame, QGraphicsScene, QGraphicsItem, QInputDialog, QMenu, QMessageBox, QDialog, QDialogButtonBox, QFormLayout, QSpinBox, QSlider,
+    QGraphicsView, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem,
+    QProgressBar, QPushButton, QScrollArea, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QPlainTextEdit, QWidget,
 )
 
 from . import roundtrip_service as service
@@ -23,6 +24,8 @@ from . import roundtrip_detect_clean as detect_clean
 from . import roundtrip_project
 from .roundtrip_queue_filter import RoundtripQueueFilter
 from .graphics_zoom import GraphicsZoomController
+from .gui_components import StableComboBox, PageNumberControl
+from .reader_navigation import ReaderWheel
 from . import roundtrip_workspace as ws
 from .roundtrip_composite import read
 from .roundtrip_detect import sha
@@ -35,6 +38,112 @@ ITEM_ROLE=Qt.ItemDataRole.UserRole
 CHECKED=Qt.CheckState.Checked
 UNCHECKED=Qt.CheckState.Unchecked
 CENTER=Qt.AlignmentFlag.AlignCenter
+class _RepairFlowLayout(QLayout):
+    """Wrap the existing repair controls to the current inspector viewport.
+
+    Horizontal box layouts advertise the sum of their children's minimum
+    widths. In the fixed-width inspector that made the scroll content wider
+    than its viewport, and the disabled horizontal scrollbar hid controls.
+    Keep logical groups together when they fit, otherwise wrap without
+    shrinking a button below its natural label width. Hidden controls take
+    no space; the scroll area can derive the wrapped content height.
+    """
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items=[]
+        self.setContentsMargins(0,0,0,0)
+        self.setSpacing(5)
+
+    def addItem(self,item):
+        self._items.append(item)
+
+    def count(self):return len(self._items)
+    def itemAt(self,index):return self._items[index] if 0<=index<len(self._items) else None
+    def takeAt(self,index):return self._items.pop(index) if 0<=index<len(self._items) else None
+    def expandingDirections(self):return Qt.Orientation.Horizontal
+    def hasHeightForWidth(self):return True
+    def heightForWidth(self,width):return self._arrange(QRect(0,0,width,0),False)
+    def sizeHint(self):return self.minimumSize()
+
+    def minimumSize(self):
+        size=QSize()
+        for item in self._items:
+            if not item.isEmpty():size=size.expandedTo(item.minimumSize())
+        margins=self.contentsMargins()
+        return size+QSize(margins.left()+margins.right(),margins.top()+margins.bottom())
+
+    def setGeometry(self,rect):
+        super().setGeometry(rect)
+        self._arrange(rect,True)
+
+    def _arrange(self,rect,apply):
+        margins=self.contentsMargins()
+        width=max(1,rect.width()-margins.left()-margins.right())
+        spacing=self.spacing()
+        rows=[];row=[];used=0
+        for item in self._items:
+            if item.isEmpty():continue
+            widget=item.widget()
+            full=bool(isinstance(widget,QLabel) and widget.wordWrap())
+            want=width if full else min(width,max(item.sizeHint().width(),item.minimumSize().width(),1))
+            if row and (full or used+spacing+want>width):
+                rows.append(row);row=[];used=0
+            row.append((item,want))
+            used+=want+(spacing if len(row)>1 else 0)
+            if full:rows.append(row);row=[];used=0
+        if row:rows.append(row)
+        y=rect.y()+margins.top()
+        for row in rows:
+            free=max(0,width-sum(w for _,w in row)-spacing*(len(row)-1))
+            # Fill each line neatly without equal-width squeezing groups.
+            # Labels stay at their natural width beside expanding fields.
+            grow=[i for i,(item,_) in enumerate(row)
+                  if not isinstance(item.widget(),QLabel)]
+            sizes=[w for _,w in row]
+            if grow:
+                extra,left=divmod(free,len(grow))
+                for j,i in enumerate(grow):sizes[i]+=extra+(j<left)
+            heights=[]
+            for (item,_),w in zip(row,sizes):
+                h=item.heightForWidth(w) if item.hasHeightForWidth() else item.sizeHint().height()
+                heights.append(max(item.minimumSize().height(),h))
+            row_height=max(heights)
+            if apply:
+                x=rect.x()+margins.left()
+                for (item,_),w,h in zip(row,sizes,heights):
+                    item.setGeometry(QRect(x,y+(row_height-h)//2,w,h))
+                    x+=w+spacing
+            y+=row_height+spacing
+        if rows:y-=spacing
+        return y-rect.y()+margins.bottom()
+
+
+class _RepairStyleCombo(StableComboBox):
+    """Independent, native-style popup tied to the selected page/region.
+
+    A style choice must not land on a new frame if a queued page change
+    invalidates the menu while it is open. The inherited menu uses a
+    standalone QMenu instead of the unstable proxy-widget combo popup.
+    """
+    def __init__(self,context,parent=None):
+        super().__init__(parent)
+        self._style_context=context
+        self._opened_context=None
+
+    def showPopup(self):
+        self._opened_context=self._style_context()
+        super().showPopup()
+
+    def _activate_menu_row(self,row):
+        if self.isEnabled() and self._opened_context==self._style_context():
+            super()._activate_menu_row(row)
+
+    def close_stale_popup(self):
+        if self._stable_popup is not None and (
+                not self.isEnabled() or self._opened_context!=self._style_context()):
+            self.hidePopup()
+
+
 class RoundtripTask(QThread):
     result=Signal(str,object)
     fault=Signal(str,str)
@@ -143,6 +252,12 @@ class RoundtripTask(QThread):
                     # not the previous digest inherited from a reopened project.
                     saved=json.loads(service.workspace_sidecar(self.out,dst).read_text(encoding='utf-8'))
                     value={'meta':saved,'export':dst,'workspace_source':local}
+                elif self.mode=='guide_refresh_all':
+                    from .roundtrip_translation_guide import export_guide
+                    row,include_sfx=args
+                    fresh=bool(row.get('edits'))
+                    meta=RoundtripPage._export_meta(row,include_sfx=include_sfx) if fresh else row['meta']
+                    value=export_guide(row['source'],meta,self.out,overwrite=True,from_regions=fresh)
                 elif self.mode=='guide_export':
                     from .roundtrip_translation_guide import export_guide
                     src,meta,marked_only,*options=args
@@ -165,6 +280,12 @@ class RoundtripTask(QThread):
                             except OSError:pass
                         raise
                     value={'registered':{'path':path,'return_sha256':digest,'aligned_sha256':sha(path),'metrics':metrics},'return':local,'return_meta':meta}
+                elif self.mode in {'restore_first_paste','undo_first_paste'}:
+                    from . import roundtrip_first_paste as first_paste
+                    method=first_paste.restore if self.mode=='restore_first_paste' else first_paste.undo_restore
+                    state=method(self.out,*args,stopped=self.isInterruptionRequested)
+                    if state is None:break
+                    value={'first_paste_restore':state}
                 elif self.mode=='live_scope_apply':
                     from .roundtrip_live_layout import apply_scope
                     state=apply_scope(*args,stopped=self.isInterruptionRequested)
@@ -183,8 +304,10 @@ class RoundtripTask(QThread):
                     if state is None:break
                     value={'restore_original':state}
                 elif self.mode=='extract_ink':
-                    from .roundtrip_ink_export import extract_page
-                    value=extract_page(*args,self.out,stopped=self.isInterruptionRequested)
+                    from .roundtrip_ink_export import extract_page,extract_saved_result
+                    method=extract_saved_result if len(args)==7 else extract_page
+                    value=method(*args,self.out,stopped=self.isInterruptionRequested)
+                    if value is not None:value.setdefault('ink_result_sha256',None)
                     if value is None:break
                 elif self.mode=='import_clean':
                     state=imported_clean.import_page(*args,self.out,stopped=self.isInterruptionRequested)
@@ -200,20 +323,25 @@ class RoundtripTask(QThread):
                     state=detect_clean.prepare(src,meta,self.out,stopped=self.isInterruptionRequested,**({"glyph_cleanup":True} if options and options[0] else {}))
                     if state is None:break
                     value={'clean_state':state}
-                elif self.mode=='clean_direct_finish':
+                elif self.mode in {'clean_direct_finish','batch_direct_finish'}:
                     if len(args)==1:
                         state=args[0]
                     else:
                         state=clean_preview.prepare(*args,self.out,direct=True,stopped=self.isInterruptionRequested)
                     if state is None:break
+                    from .roundtrip_first_paste import first_for_state
+                    first_direct=first_for_state(state)
                     result=clean_preview.finish(state,stopped=self.isInterruptionRequested)
                     if result is None:break
                     prepared=state['prepared']
-                    value={'direct_output':result,'direct_feedback':{
+                    value={'direct_output':result,'first_direct':first_direct,'direct_feedback':{
                         'pending':dict(prepared.get('pending') or {}),
                         'blank':list(prepared.get('direct_blank') or []),
                         'no_erase':list(prepared.get('direct_no_erase') or []),
+                        'full_sheet':bool(prepared.get('full_sheet')),
                     }}
+                    # Release the previous page before preparing the next.
+                    if self.mode=='batch_direct_finish':del prepared,state
                 elif self.mode=='batch_layered_finish':
                     variant, payload=args
                     stopped=self.isInterruptionRequested
@@ -229,13 +357,16 @@ class RoundtripTask(QThread):
                         if not direct and prepared.get('pending'):
                             first=next(iter(prepared['pending'].values()))
                             raise ValueError(f'白底回贴仍有待核对的框：{first}。请在该页预览清底。')
+                        from .roundtrip_first_paste import first_for_state
+                        first_direct=direct and first_for_state(state)
                         out=clean_preview.finish(state,stopped=stopped)
                         if out is None:break
                         if direct:
-                            value={'direct_output':out,'direct_feedback':{
+                            value={'direct_output':out,'first_direct':first_direct,'direct_feedback':{
                                 'pending':dict(prepared.get('pending') or {}),
                                 'blank':list(prepared.get('direct_blank') or []),
                                 'no_erase':list(prepared.get('direct_no_erase') or []),
+                                'full_sheet':bool(prepared.get('full_sheet')),
                             }}
                         else:
                             value={'output':out}
@@ -274,6 +405,7 @@ class RoundtripTask(QThread):
 
 class RoundtripCanvas(QGraphicsView):
     drawn=Signal(object)
+    translation_stroke=Signal(object,int)
     geometry_changed=Signal(str,object)
     edit_error=Signal(str)
     cancelled=Signal()
@@ -295,6 +427,8 @@ class RoundtripCanvas(QGraphicsView):
         self._fit_mode='window'
         self._fit_pending=False
         self._zoom=GraphicsZoomController(self,on_manual_zoom=self._leave_fit)
+        self._reader_wheel=ReaderWheel()
+        self.reading_mode=False
         self._scrollbars(False)
         self.image_size=(0,0)
         self.mode='pan';self.target='clear';self._selected=None
@@ -308,12 +442,15 @@ class RoundtripCanvas(QGraphicsView):
         self._preview_cache=OrderedDict()
         self.brush_width=32
         self._brush_points=[];self._brush_path=None;self._brush_item=None
+        self._brush_cursor=None
+        self._brush_press_width=self.brush_width
+        self._brush_paint_time=0.
         self._pick_start=None;self._pick_rows=[]
         self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
 
-    def load(self,path,*,preserve_view=False):
-        key=None
-        if path:
+    def load(self,path,*,preserve_view=False,preview_rgb=None,preview_key=None):
+        key=preview_key if preview_rgb is not None else None
+        if path and preview_rgb is None:
             try:
                 resolved=Path(path).resolve()
                 st=resolved.stat()
@@ -322,6 +459,22 @@ class RoundtripCanvas(QGraphicsView):
                 pass
         if key is not None and key==self._preview_key and self._pix is not None:
             return
+        # Brush preview arrives as RGB in RAM. Update the existing scene item
+        # rather than PNG encode/decode + scene.clear + re-fit after every pen.
+        in_memory=None
+        if preview_rgb is not None:
+            height,width=preview_rgb.shape[:2]
+            img=QImage(preview_rgb.data,width,height,preview_rgb.strides[0],QImage.Format.Format_RGB888)
+            size=(width,height)
+            if max(size)>2300:
+                img=img.scaled(2300,2300,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
+            pix=QPixmap.fromImage(img)
+            in_memory=(pix,size)
+            if preserve_view and self._pix is not None and self.image_size==size:
+                self._pix.setPixmap(pix)
+                self._pix.setTransform(QTransform.fromScale(width/pix.width(),height/pix.height()))
+                self._preview_key=key
+                return
         self._preview_key=None
         self._zoom.cancel_pending()
         mode=self._fit_mode or 'window'
@@ -331,17 +484,18 @@ class RoundtripCanvas(QGraphicsView):
         manual=bool(preserve_view and self._fit_mode is None and self._pix is not None)
         previous_width_fit=bool(preserve_view and self._fit_mode in ('width','cover') and self._pix is not None)
         self.scene().clear()
+        self._brush_cursor=None
         self._brush_points=[];self._brush_path=None;self._brush_item=None
         self._pick_start=None;self._pick_rows=[]
         self._rubber=None; self._start=None; self._overlays=[]; self._pix=None
         self._edit_items=[];self._draft=[];self._drag=None;self._hover=None;self._points=[];self._selected=None
         self.image_size=(0,0)
-        if not path:
+        if not path and in_memory is None:
             item=self.scene().addText('添加原图后，在这里检查预览与文字范围')
             item.setDefaultTextColor(QColor('#718096'))
             self.setSceneRect(item.boundingRect().adjusted(-50,-60,50,60))
         else:
-            cached=self._preview_cache.pop(key,None)
+            cached=in_memory if in_memory is not None else self._preview_cache.pop(key,None)
             if cached is None:
                 reader=QImageReader(str(path));reader.setAutoTransform(True)
                 img=reader.read()
@@ -358,9 +512,10 @@ class RoundtripCanvas(QGraphicsView):
             pix,self.image_size=cached
             if key is not None:
                 self._preview_key=key
-                self._preview_cache[key]=cached
-                while len(self._preview_cache)>3:
-                    self._preview_cache.popitem(last=False)
+                if in_memory is None:
+                    self._preview_cache[key]=cached
+                    while len(self._preview_cache)>3:
+                        self._preview_cache.popitem(last=False)
             self._pix=self.scene().addPixmap(pix)
             self._pix.setTransform(QTransform.fromScale(
                 self.image_size[0]/pix.width(),self.image_size[1]/pix.height()))
@@ -501,7 +656,7 @@ class RoundtripCanvas(QGraphicsView):
             item.setZValue(3);item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self._overlays.append(item)
 
-    def boxes(self,rows,index,*,mark_sources=False,show_outlines=True,spill_boxes=(),proposal=(),pick_key='clear',table_indices=None):
+    def boxes(self,rows,index,*,mark_sources=False,show_outlines=True,spill_boxes=(),proposal=(),pick_key='clear',table_indices=None,style_indices=()):
         self.remove_items(self._overlays)
         self._selected=None
         self._pick_chips=[]
@@ -510,6 +665,15 @@ class RoundtripCanvas(QGraphicsView):
         self._pick_indices=list(table_indices) if table_indices is not None else list(range(len(rows)))
         self._active_pick_index=self._pick_indices[index] if 0<=index<len(self._pick_indices) else None
         if self._pix is None:return
+        def paint_batch():
+            chosen=set(style_indices)
+            for j,r in enumerate(rows):
+                if self._pick_indices[j] not in chosen:continue
+                shape=r.get(pick_key) or r.get('donor') or r.get('clear')
+                if not shape:continue
+                edge=self._outline(shape,self._pen('#00a99a',3.4))
+                edge.setZValue(9);edge.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                self._overlays.append(edge)
         for box in spill_boxes:
             try:service.rect(box,*self.image_size)
             except (TypeError,ValueError):continue
@@ -533,7 +697,7 @@ class RoundtripCanvas(QGraphicsView):
                 tag.setParentItem(chip);tag.setPos(4,1);tag.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
                 self._overlays.append(chip)
                 self._pick_chips.append((self._pick_indices[i],chip))
-            self.paint_edit()
+            paint_batch();self.paint_edit()
             return
         if pick_key=='placement':
             for i,r in enumerate(rows):
@@ -541,8 +705,8 @@ class RoundtripCanvas(QGraphicsView):
                 if not show_outlines:continue
                 shape=r.get('placement')
                 if not shape:continue
-                color='#a12fbd'
-                if i==index and self.mode=='edit' and self.target=='placement':
+                color='#ad6b29' if r.get('unplaced') else '#a12fbd'
+                if i==index and self.mode=='edit' and self.target=='placement' and not r.get('unplaced'):
                     continue  # the draggable outline already marks this group
                 if i==index:self._selection_ring(shape)
                 edge=self._outline(shape,self._pen(color,1.5,True))
@@ -557,7 +721,7 @@ class RoundtripCanvas(QGraphicsView):
                 tag=self.scene().addSimpleText(label);tag.setBrush(QBrush(QColor('#ffffff')))
                 tag.setParentItem(chip);tag.setPos(4,-20);tag.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
                 self._overlays.append(chip);self._pick_chips.append((self._pick_indices[i],chip))
-            self.paint_edit()
+            paint_batch();self.paint_edit()
             return
         groups={}
         for i,r in enumerate(rows):
@@ -597,7 +761,33 @@ class RoundtripCanvas(QGraphicsView):
             token=self._selected.get('whole_area')
             for _,member in groups.get(token,[(index,self._selected)]):
                 self._selection_ring(member.get(pick_key,member['clear']))
-        self.paint_edit()
+        paint_batch();self.paint_edit()
+
+    def _clear_brush_cursor(self):
+        if self._brush_cursor is not None:
+            self.scene().removeItem(self._brush_cursor)
+            self._brush_cursor=None
+
+    def _brush_cursor_at(self,p):
+        if self.mode!='brush' or self._brush_points:
+            self._clear_brush_cursor();return
+        r=self.brush_width/2.
+        if self._brush_cursor is None:
+            self._brush_cursor=self.scene().addEllipse(-r,-r,2*r,2*r,self._pen('#207df1',1.5),QBrush(Qt.BrushStyle.NoBrush))
+            self._brush_cursor.setZValue(15)
+            self._brush_cursor.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        else:self._brush_cursor.setRect(-r,-r,2*r,2*r)
+        self._brush_cursor.setPos(p)
+
+    def set_live_brush_width(self,n):
+        self.brush_width=int(n)
+        if self._brush_cursor is not None:
+            r=self.brush_width/2.
+            self._brush_cursor.setRect(-r,-r,2*r,2*r)
+
+    def leaveEvent(self,event):
+        self._clear_brush_cursor()
+        super().leaveEvent(event)
 
     def _brush_reset(self):
         if self._brush_item is not None:self.scene().removeItem(self._brush_item)
@@ -607,7 +797,12 @@ class RoundtripCanvas(QGraphicsView):
         q=self._point_int(p)
         if q==self._brush_points[-1] or len(self._brush_points)>=4096:return
         self._brush_points.append(q)
-        self._brush_path.lineTo(QPointF(*q));self._brush_item.setPath(self._brush_path)
+        self._brush_path.lineTo(QPointF(*q))
+        # Retain every actual sample, but redraw no faster than display refresh.
+        now=time.monotonic()
+        if now-self._brush_paint_time>=.012:
+            self._brush_item.setPath(self._brush_path)
+            self._brush_paint_time=now
 
     def _handles(self,s):
         if self.target=='placement':
@@ -651,6 +846,7 @@ class RoundtripCanvas(QGraphicsView):
         self.set_mode('rectangle' if on else 'pan')
 
     def set_mode(self,mode,target='clear'):
+        self._clear_brush_cursor()
         self._brush_reset()
         self._pick_start=None
         self.mode=mode
@@ -665,12 +861,15 @@ class RoundtripCanvas(QGraphicsView):
         if mode!='pan':self.setFocus()
 
     def wheelEvent(self,event):
+        if self.reading_mode and self._reader_wheel.handle(event,self.page_turn.emit):return
         if self._pix is None:return super().wheelEvent(event)
         self._zoom.handle_wheel(event)
         event.accept()
 
     def _point(self,event):
         p=self.mapToScene(event.position().toPoint())
+        if self.mode=='edit' and self.target=='placement' and getattr(self,'free_placement',False):
+            return p
         return QPointF(max(0,min(self.image_size[0],p.x())),max(0,min(self.image_size[1],p.y())))
 
     def _point_int(self,p):
@@ -689,6 +888,11 @@ class RoundtripCanvas(QGraphicsView):
         except ValueError as exc:self.edit_error.emit(str(exc));return
         self.drawn.emit(v)
 
+    @staticmethod
+    def _contains(shape,p):
+        x,y,u,v=shape
+        return x<=p.x()<u and y<=p.y()<v
+
     def mousePressEvent(self,event):
         if self.mode=='pan' or self._pix is None:
             self._pick_start=event.position().toPoint() if self._pix is not None and event.button()==Qt.MouseButton.LeftButton else None
@@ -696,11 +900,14 @@ class RoundtripCanvas(QGraphicsView):
         p=self._point(event)
         button=event.button()
         if self.mode=='brush' and button==Qt.MouseButton.LeftButton:
+            self._clear_brush_cursor()
             self._brush_reset()
+            self._brush_press_width=self.brush_width
+            self._brush_paint_time=time.monotonic()
             q=self._point_int(p);self._brush_points=[q]
             self._brush_path=QPainterPath(QPointF(*q))
             self._brush_path.lineTo(q[0]+.01,q[1]+.01)
-            pen=QPen(QColor(41,126,227,145),self.brush_width,Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap,Qt.PenJoinStyle.RoundJoin)
+            pen=QPen((getattr(self,'translation_brush_preview_color',None) if self.target=='translation_brush' else None) or QColor(41,126,227,145),self.brush_width,Qt.PenStyle.SolidLine,Qt.PenCapStyle.RoundCap,Qt.PenJoinStyle.RoundJoin)
             self._brush_item=self.scene().addPath(self._brush_path,pen)
             self._brush_item.setZValue(8)
             event.accept();return
@@ -718,6 +925,15 @@ class RoundtripCanvas(QGraphicsView):
             self._rubber=self.scene().addRect(QRectF(p,p),self._pen('#287cff',2))
             event.accept();return
         if self.mode=='edit' and self._selected:
+            if (self.target=='placement' and button==Qt.MouseButton.LeftButton
+                    and event.modifiers() & Qt.KeyboardModifier.AltModifier):
+                candidates=sorted({self._pick_indices[i] for i,r in enumerate(self._pick_rows)
+                                   if self._contains(r['placement'],p)})
+                if candidates:
+                    active=self._active_pick_index
+                    self.overlapping_region_picked.emit(
+                        candidates[(candidates.index(active)+1)%len(candidates)] if active in candidates else candidates[0])
+                    event.accept();return
             s=self._selected[self.target]
             hit=self.nearest(event,s)
             if button==Qt.MouseButton.RightButton and geo.is_polygon(s) and hit is not None and len(s)>3:
@@ -767,13 +983,18 @@ class RoundtripCanvas(QGraphicsView):
         p=self._point(event)
         if self._brush_points:
             self._brush_extend(p);event.accept();return
+        if self.mode=='brush':
+            self._brush_cursor_at(p);event.accept();return
         if self._rubber is not None:
             self._rubber.setRect(QRectF(self._start,p).normalized());return
         if self.mode=='polygon':
             self._hover=p;self.paint_edit();return
         if self._drag is not None:
             info=self._drag;ref=info['ref'];key=info['hit'];w,h=self.image_size
-            if key is None:v=geo.translate(ref,p.x()-info['start'].x(),p.y()-info['start'].y(),w,h)
+            if key is None and self.target=='placement' and getattr(self,'free_placement',False):
+                dx,dy=round(p.x()-info['start'].x()),round(p.y()-info['start'].y())
+                v=[ref[0]+dx,ref[1]+dy,ref[2]+dx,ref[3]+dy]
+            elif key is None:v=geo.translate(ref,p.x()-info['start'].x(),p.y()-info['start'].y(),w,h)
             elif self.target=='placement':
                 a,b,c,d=ref;cx,cy=(a+c)/2,(b+d)/2
                 vx,vy=(a if 'l' in key else c)-cx,(b if 't' in key else d)-cy
@@ -797,7 +1018,10 @@ class RoundtripCanvas(QGraphicsView):
         if self._brush_points and event.button()==Qt.MouseButton.LeftButton:
             self._brush_extend(self._point(event))
             points=self._brush_points;self._brush_reset()
-            try:shape=geo.brush_shape(points,self.brush_width,*self.image_size)
+            if self.target=='translation_brush':
+                self.translation_stroke.emit(points,self._brush_press_width)
+                event.accept();return
+            try:shape=geo.brush_shape(points,self._brush_press_width,*self.image_size)
             except ValueError as exc:self.edit_error.emit(str(exc))
             else:self.drawn.emit(shape)
             event.accept();return
@@ -858,7 +1082,11 @@ class RoundtripCanvas(QGraphicsView):
         if self.mode=='edit' and self._selected and k in arrows:
             x,y=arrows[k]
             m=10 if event.modifiers()&Qt.KeyboardModifier.ShiftModifier else 1
-            self.geometry_changed.emit(self.target,geo.translate(self._selected[self.target],x*m,y*m,*self.image_size))
+            ref=self._selected[self.target]
+            if self.target=='placement' and getattr(self,'free_placement',False):
+                out=[ref[0]+x*m,ref[1]+y*m,ref[2]+x*m,ref[3]+y*m]
+            else:out=geo.translate(ref,x*m,y*m,*self.image_size)
+            self.geometry_changed.emit(self.target,out)
             event.accept();return
         super().keyPressEvent(event)
 
@@ -875,6 +1103,8 @@ class RoundtripPage(QWidget):
         self.pages={}
         self._project_context=None
         self._standalone=None
+        self._queued_workspace=None
+        self._saved_page_cursor=None
         self._edits_loading=False
         self._draw_kind=None
         self._scope_extension_target=None
@@ -885,8 +1115,11 @@ class RoundtripPage(QWidget):
         self._failed=0
         self._clean_batch=False
         self._clean_batch_issues=[]
+        self._batch_direct_run=None
+        self._last_direct_batch_report=None
         self._guide_batch=False
         self._guide_batch_skipped=0
+        self._guide_replaced=0
         self._hidden_error=False
         self._build()
 
@@ -904,15 +1137,13 @@ class RoundtripPage(QWidget):
         return menu
 
     @staticmethod
-    def _combo(parent=None):
-        combo=QComboBox(parent)
+    def _combo(parent=None,*,style_context=None):
+        # The studio window is uniformly scaled through a graphics proxy.
+        # A stock QComboBox popup in that hierarchy can be dismissed during
+        # unrelated layout/focus events (especially with Qt/macOS). Reuse
+        # the application's independently positioned top-level menu.
+        combo=StableComboBox(parent) if style_context is None else _RepairStyleCombo(style_context,parent)
         combo.setObjectName('roundtripCombo')
-        view=QListView(combo)
-        view.setUniformItemSizes(True)
-        view.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        view.setTextElideMode(Qt.TextElideMode.ElideNone)
-        combo.setView(view)
-        combo.setMaxVisibleItems(10)
         return combo
 
     def _build(self):
@@ -948,10 +1179,6 @@ class RoundtripPage(QWidget):
         model_menu.addAction('选择现有 Koharu 1152 ONNX 文件',self.pick_model)
         self.model_btn.setMenu(model_menu)
         self.reopen_btn=self._button('重读清单',self.read_exports,setup_files)
-        self.workspace_open_btn=QPushButton('打开工作区',self)
-        self.workspace_open_btn.setObjectName('softPrimary')
-        self.workspace_open_btn.clicked.connect(self.pick_portable_workspace)
-
         self.import_project_btn=self._button('打开已配准工程',self.pick_paired_project,setup_files)
         self.leave_project_btn=self._button('返回回传图',self.detach_project_pairs,setup_files)
         self.setup_label=QPushButton('工作区目录')
@@ -997,12 +1224,17 @@ class RoundtripPage(QWidget):
         quick_primary=QVBoxLayout();pipeline.addLayout(quick_primary)
         self.auto_compose_btn=self._button('一键回贴',self.start_auto_compose,quick_primary,'primary')
         self.auto_compose_btn.setMinimumHeight(40)
+        self.batch_direct_finish_btn=self._button('一键直接回贴全部页',self.start_batch_direct_finish,quick_primary,'softPrimary')
+        self.batch_direct_finish_btn.setMinimumHeight(34)
+        self.batch_direct_finish_btn.setAccessibleDescription('处理整个工作区所有已具备直接回贴条件的页面，包括已有成品。每页按自己的配准、清底、样式和排除框更新直接成品；不改原图或已审核的普通成品。')
+        self.batch_direct_finish_btn.setToolTip('全部页（含已回贴页）依次直接回贴，更新同名直接成品。保留每页的排除框、清底、字形设置和已保存的移动缩放。缺少输入的页面跳过；失败不拦住其它页。')
         quick_row=QHBoxLayout();quick_row.setSpacing(5);pipeline.addLayout(quick_row)
         self.guide_export_btn=self._button('导出白底图 ▾',lambda:None,quick_row,'softPrimary')
         guide_menu=self._menu(self.guide_export_btn)
         self.guide_export_action=guide_menu.addAction('直接导出白底图',self.export_translation_guide)
         self.guide_select_action=guide_menu.addAction('自选角标后导出…',self.export_selected_guide)
         self.guide_batch_action=guide_menu.addAction('批量导出待处理页白底图',self.export_translation_guides_batch)
+        self.guide_all_action=guide_menu.addAction('批量导出全部白底图（覆盖同名）',self.refresh_all_translation_guides)
         self.guide_open_action=guide_menu.addAction('打开白底图目录',self.open_translation_guides)
         self.guide_export_btn.setMenu(guide_menu)
         self.direct_row=QWidget()
@@ -1011,6 +1243,10 @@ class RoundtripPage(QWidget):
         self.direct_unchecked.setAccessibleDescription('启用后，一键回贴将跳过逐框确认；单独的「直接回贴」按钮始终执行此模式。')
         self.direct_unchecked.toggled.connect(self._toggle_direct_unchecked)
         direct_flow.addWidget(self.direct_unchecked)
+        self.restore_excluded_original=QCheckBox('未勾选框恢复原日文（本页）')
+        self.restore_excluded_original.setAccessibleDescription('直接回贴时启用：取消勾选的框恢复对应原图区域；再次勾选恢复译字。关闭保留原直接回贴行为。不修改原图或清底图。')
+        self.restore_excluded_original.setToolTip(self.restore_excluded_original.accessibleDescription())
+        self.restore_excluded_original.toggled.connect(self._toggle_restore_excluded_original)
         self.direct_finish_btn=self._button('直接回贴',self.start_direct_finish,direct_flow,'primary')
         self.direct_finish_btn.setAccessibleDescription('回贴当前页勾选的译字区域，跳过逐框检查，成品另存。')
         self.direct_pick_btn=self._button('在图上勾选回贴框',self.open_direct_selection,direct_flow,'softPrimary')
@@ -1023,6 +1259,7 @@ class RoundtripPage(QWidget):
         self.manual_clean_btn.setAccessibleDescription('只生成当前页清底，不重新检测，也不需要译图。')
         pipeline.addLayout(preclean)
         pipeline.addWidget(self.direct_row)
+        pipeline.addWidget(self.restore_excluded_original)
         batch_row=QHBoxLayout();more_opts.addLayout(batch_row)
         batch_title=QLabel('批量');batch_title.setObjectName('hint');batch_row.addWidget(batch_title)
         self.batch_detect_btn=self._button('检测队列',self.start_detect_batch,batch_row)
@@ -1049,7 +1286,7 @@ class RoundtripPage(QWidget):
         self.whole_area_btn=self._button('整区替换',self.toggle_whole_area,extra_review,'softPrimary')
         self._area_proposal=()
         support_row.addStretch(1);extra_review.addStretch(1)
-        self.clean_bar=QWidget();clean_row=QHBoxLayout(self.clean_bar)
+        self.clean_bar=QWidget();clean_row=_RepairFlowLayout(self.clean_bar)
         clean_row.setContentsMargins(0,0,0,0)
         self.import_clean_btn=self._button('导入清底图',lambda:None,clean_row,'softPrimary')
         self.import_clean_btn.setAccessibleDescription('手动导入外部同尺寸清底图。不调用 Koharu，不是译图入口。')
@@ -1065,6 +1302,23 @@ class RoundtripPage(QWidget):
         self.clean_selected.toggled.connect(self.configure_buttons)
         clean_row.addWidget(self.clean_selected)
         self.quick_clean_btn=self._button('清底笔刷',self.start_quick_clean,clean_row,'softPrimary')
+        self.clean_brush_width=QSpinBox()
+        self.clean_brush_width.setRange(6,160)
+        self.clean_brush_width.setPrefix('清底大小 ');self.clean_brush_width.setSuffix(' px')
+        self.clean_brush_width.setKeyboardTracking(False)
+        self.clean_brush_width.setAccessibleName('清底笔刷大小')
+        self.clean_brush_slider=QSlider(Qt.Orientation.Horizontal)
+        self.clean_brush_slider.setRange(6,160)
+        self.clean_brush_slider.setMinimumWidth(90)
+        self.clean_brush_slider.setAccessibleName('清底笔刷大小滑块')
+        try:clean_width=max(6,min(160,int(self.settings.value('cleanBrushWidth',16))))
+        except (TypeError,ValueError):clean_width=16
+        self.clean_brush_width.setValue(clean_width);self.clean_brush_slider.setValue(clean_width)
+        self.clean_brush_width.valueChanged.connect(self.clean_brush_slider.setValue)
+        self.clean_brush_slider.valueChanged.connect(self.clean_brush_width.setValue)
+        self.clean_brush_width.valueChanged.connect(self._clean_brush_width_changed)
+        clean_row.addWidget(self.clean_brush_width);clean_row.addWidget(self.clean_brush_slider)
+        self.quick_clean_btn.setToolTip('自适应清底：核验纯色/渐变；复杂底纹优先 LaMa 宽上下文，缺少模型时仅修复已核验重复纹理。涂抹范围外不变。')
         self.clean_repair_btn=self._button('修补清底 ▾',lambda:None,clean_row)
         clean_menu=self._menu(self.clean_repair_btn)
         clean_menu.addAction('LaMa 修补 · 笔刷',lambda:self.start_clean_draw('lama','brush'))
@@ -1086,7 +1340,8 @@ class RoundtripPage(QWidget):
         clean_menu.addAction('纯色自由涂抹 · 笔刷',lambda:self.start_clean_draw('solid','brush',free=True))
         self.clean_repair_btn.setMenu(clean_menu)
         self.clean_undo_btn=self._button('撤销修补',self.start_clean_undo,clean_row)
-        self.clean_move_btn=self._button('移动／缩放译字…',self.move_clean_ink,clean_row,'softPrimary')
+        self.clean_move_btn=QPushButton('移动／缩放译字…',self);self.clean_move_btn.setObjectName('softPrimary')
+        self.clean_move_btn.clicked.connect(self.move_clean_ink)
         self.clean_move_btn.setAccessibleDescription('预览并拖动或等比缩放所选译字；不动气泡线、取字框或清字框。')
         self.clean_finish_btn=self._button('确认清底并回贴',self.start_clean_finish,clean_row,'primary')
         self.clean_repair_done=self._button('确认修复',self.confirm_clean_repair,clean_row,'primary')
@@ -1096,22 +1351,9 @@ class RoundtripPage(QWidget):
         self.clean_repair_expand.hide()
         clean_row.addWidget(self.clean_repair_expand)
         self.clean_repair_label=QLabel('');self.clean_repair_label.setWordWrap(True);self.clean_repair_label.setObjectName('hint');clean_row.addWidget(self.clean_repair_label);self.clean_repair_label.hide()
-        clean_row.addStretch(1)
         self.flow_hint=QLabel('导入原图后，按“检测 → 导出 → 配准 → 复核 → 合成”操作。')
         self.flow_hint.setObjectName('roundtripFlowHint');self.flow_hint.setWordWrap(True);opts.addWidget(self.flow_hint)
         opts.addWidget(details);details.hide()
-        menu=self._menu(self)
-        menu.addAction('新建工作区',self.new_workspace)
-        self.workspace_cleanup_action=menu.addAction('清理预览与缓存…',self.cleanup_workspace_cache)
-        self.workspace_reset_action=menu.addAction('整项目重置为未处理…',lambda:self.manage_workspace(False))
-        self.workspace_delete_action=menu.addAction('删除项目',lambda:self.manage_workspace(True))
-        menu.addSeparator()
-        menu.addAction('打开已配准中日工程',self.pick_paired_project)
-        menu.addAction('返回提取与回贴',self.detach_project_pairs)
-        self.workspace_menu_btn=QPushButton('工作区 ▾')
-        self.workspace_menu_btn.setObjectName('softPrimary')
-        self.workspace_menu_btn.setMenu(menu)
-
         split=QSplitter(Qt.Orientation.Horizontal);self.main_split=split;root.addWidget(split,1)
         split.setChildrenCollapsible(False)
         page_rail=QFrame();page_rail.setObjectName('card')
@@ -1159,6 +1401,29 @@ class RoundtripPage(QWidget):
 
         # Keep tools beside the image, and return actions immediately under
         # it. Panel switches do not tear down or reload the canvas.
+        # A compact, always-visible reading header. Use the actual queue
+        # ordinal, not the source filename or the currently visible filter.
+        self.reader_header=QFrame();self.reader_header.setObjectName('roundtripNavigation')
+        header=QHBoxLayout(self.reader_header);header.setContentsMargins(6,4,6,4);header.setSpacing(6)
+        self._reader_header_layout=header
+        header.addStretch(1)
+        label=QLabel('页码');label.setObjectName('hint');header.addWidget(label)
+        self.reader_page_number=PageNumberControl()
+        self.reader_page_number.setObjectName('pageCounter')
+        self.reader_page_number.setFixedWidth(135)
+        self.reader_page_number.setAccessibleName('阅读页码（当前页／总页数）')
+        self.reader_page_number.setAccessibleDescription('输入队列页码，按回车或点击跳转。页码包含未回贴页面。')
+        self.reader_page_number.pageRequested.connect(self._jump_reader_page)
+        header.addWidget(self.reader_page_number)
+        self.reader_jump_btn=self._button('跳转',self.reader_page_number._request_page,header,'pageNav')
+        self.reader_jump_btn.setMinimumWidth(58)
+        self.reader_jump_btn.setAccessibleDescription('跳转到页码输入框指定的页面。')
+        self.reader_name_jump_btn=self._button('按文件名…',self.jump_page,header,'pageNav')
+        self.reader_name_jump_btn.setMinimumWidth(94)
+        self.reader_name_jump_btn.setAccessibleDescription('按完整原图文件名或队列页码定位。')
+        header.addStretch(1)
+        self._reader_cursor_state=None
+        self.reader_header.hide();m.addWidget(self.reader_header)
         viewport_row=QHBoxLayout();viewport_row.setSpacing(2);m.addLayout(viewport_row,1)
         tool_strip=QVBoxLayout();tool_strip.setSpacing(4);viewport_row.addLayout(tool_strip)
         self.canvas_tools={}
@@ -1181,13 +1446,14 @@ class RoundtripPage(QWidget):
         self.canvas.setFrameShape(QFrame.Shape.NoFrame)
         self.canvas.setAccessibleDescription('滚轮缩放；大于视口时可拖动。整页保留全部内容，铺满保持比例但可能只显示局部。')
         viewport_row.addWidget(self.canvas,1)
+        self._reader_nav_layout=viewport_row
         self._live_ink=None;self._live_history=[];self._live_undo_pending=False
         self._live_initial_key=None
         self._live_debounce=QTimer(self);self._live_debounce.setSingleShot(True)
         self._live_debounce.setInterval(220);self._live_debounce.timeout.connect(self.apply_live_ink)
         self.live_bar=QFrame();self.live_bar.setObjectName('card')
         layout_bar=QVBoxLayout(self.live_bar);layout_bar.setContentsMargins(8,5,8,5)
-        live_controls=QHBoxLayout();layout_bar.addLayout(live_controls)
+        live_controls=_RepairFlowLayout();layout_bar.addLayout(live_controls)
         self.live_x=QSpinBox();self.live_y=QSpinBox();self.live_scale=QSpinBox()
         for spin,label,low,high,unit in [(self.live_x,'横移 ', -1024,1024,' px'),
                                         (self.live_y,'纵移 ', -1024,1024,' px'),
@@ -1196,22 +1462,20 @@ class RoundtripPage(QWidget):
             spin.setKeyboardTracking(False);spin.setMinimumWidth(105);spin.setMinimumHeight(32)
             spin.valueChanged.connect(self.queue_live_ink);live_controls.addWidget(spin)
         self.live_scale.setValue(100);self.live_scale.setSingleStep(5)
-        live_controls.addStretch(1)
-        live_controls=QHBoxLayout();layout_bar.addLayout(live_controls)
+        live_controls=_RepairFlowLayout();layout_bar.addLayout(live_controls)
         self.live_zoom_btn=self._button('放大看选区',self.focus_live_ink,live_controls)
         self.live_page_btn=self._button('看整页',lambda:self.canvas.fit('window'),live_controls)
         self.live_undo_btn=self._button('撤销调整',self.undo_live_ink,live_controls)
         self.live_reset_btn=self._button('恢复原位',lambda:self._set_live_controls(0,0,100,True),live_controls)
         self.live_done_btn=self._button('结束调整',self.leave_live_ink,live_controls,'primary')
-        live_controls.addStretch(1)
         self.live_status=QLabel('拖紫框移动，拖四角等比缩放。松手自动应用。')
         self.live_status.setWordWrap(True);layout_bar.addWidget(self.live_status)
         self.live_bar.hide()
         self.canvas.region_picked.connect(self.canvas_pick_region)
-        self.canvas.overlapping_region_picked.connect(self.table_pick_region)
+        self.canvas.overlapping_region_picked.connect(self.pick_overlapping_region)
         self.canvas.placement_edit_requested.connect(self.open_layout_at_row)
         self.canvas.brush_width=self.brush_width.value()
-        self.brush_width.valueChanged.connect(lambda n:setattr(self.canvas,'brush_width',n))
+        self.brush_width.valueChanged.connect(lambda n:self.canvas.set_live_brush_width(n) if self._draw_kind not in ('translation_brush','cleanfix') else None)
         split.addWidget(middle)
         inspector=QFrame();inspector.setObjectName('card');inspector.setMaximumWidth(355)
         side=QVBoxLayout(inspector);side.setContentsMargins(5,5,5,5)
@@ -1228,61 +1492,182 @@ class RoundtripPage(QWidget):
         self.inspector_tabs.addTab(settings,'框设置')
         clean_tools=QWidget();ct=QVBoxLayout(clean_tools);ct.setContentsMargins(5,5,5,5)
         self.clean_tools_tab=self.inspector_tabs.addTab(clean_tools,'修图')
-        repair_scroll=QScrollArea()
-        repair_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        repair_scroll.setWidgetResizable(True)
-        repair_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        repair_tools=QWidget();rt=QVBoxLayout(repair_tools)
-        rt.setContentsMargins(0,0,0,0);rt.setSpacing(5)
-        rt.addWidget(self.live_bar)
-        rt.addWidget(self.clean_bar)
-        ink_appearance=QHBoxLayout()
-        ink_appearance.addWidget(QLabel('字孔／填芯'))
-        self.ink_fill_combo=self._combo()
-        self.ink_fill_combo.setAccessibleDescription('选中拟声或描边文字：自动、空心透底、白底填芯。已有成品时立即更新本框，只填字形内部，不铺矩形白底。')
-        for label,key in (('自动','auto'),('空心透底','hollow'),('白底填芯','white'),('封闭字孔填白','solid_white')):
-            self.ink_fill_combo.addItem(label,key)
-        self.ink_fill_combo.activated.connect(self.change_ink_fill)
-        ink_appearance.addWidget(self.ink_fill_combo,1)
-        rt.addLayout(ink_appearance)
-        face_tools=QHBoxLayout()
-        face_tools.addWidget(QLabel('字身颜色'))
-        self.ink_face_combo=self._combo()
-        self.ink_face_combo.addItem('保留译图颜色','original')
-        self.ink_face_combo.addItem('白字保留细色线','white_rim')
-        self.ink_face_combo.addItem('纯白字身','white')
-        self.ink_face_combo.setAccessibleDescription('把译图本身的紫、蓝或黑色笔画改白，不是给背景加滤镜。')
-        self.ink_face_combo.activated.connect(self.change_ink_face)
-        face_tools.addWidget(self.ink_face_combo,1)
-        rt.addLayout(face_tools)
-        letter_presets=QHBoxLayout()
+        # Separate by the layer being edited. Controls remain the same objects,
+        # with their original connections, state, and independent undo semantics.
+        repair_nav=QGridLayout();repair_nav.setSpacing(4)
+        ct.addLayout(repair_nav)
+        self.repair_stack=QStackedWidget();ct.addWidget(self.repair_stack,1)
+        self.repair_sections={};self.repair_section_buttons={}
+        self.repair_section_group=QButtonGroup(self);self.repair_section_group.setExclusive(True)
+        repair_specs=(
+            ('glyph','字形',0,0,2,'填充、白边与字色；作用于选中的译字图层。'),
+            ('placement','位置',0,2,2,'移动、缩放和调整取字范围。'),
+            ('clean','清底',0,4,2,'修复底图，不修改译字。'),
+            ('translation','译图笔刷',1,0,3,'擦除或上色译图；白色代表透明擦除。'),
+            ('result','成品修整',1,3,3,'直接修整结果像素，或恢复初次回贴。'))
+        for key,title,r,c,span,description in repair_specs:
+            button=QPushButton(title);button.setObjectName('segmented');button.setCheckable(True)
+            button.setAccessibleDescription(description);button.setToolTip(description)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Fixed)
+            self.repair_section_group.addButton(button)
+            button.clicked.connect(lambda checked=False,k=key:self._show_repair_section(k))
+            repair_nav.addWidget(button,r,c,1,span)
+            self.repair_section_buttons[key]=button
+            scroll=QScrollArea();scroll.setFrameShape(QFrame.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            content=QWidget();layout=QVBoxLayout(content)
+            layout.setContentsMargins(2,3,2,3);layout.setSpacing(6)
+            title_label=QLabel(title);title_label.setObjectName('roundtripSection')
+            layout.addWidget(title_label)
+            detail=QLabel(description);detail.setObjectName('hint');detail.setWordWrap(True)
+            layout.addWidget(detail)
+            scroll.setWidget(content);self.repair_stack.addWidget(scroll)
+            self.repair_sections[key]=(scroll,layout)
+        for i in range(6):repair_nav.setColumnStretch(i,1)
+        def section_heading(layout,title):
+            label=QLabel(title);label.setObjectName('roundtripSection');layout.addWidget(label)
+        clean_layout=self.repair_sections['clean'][1]
+        clean_layout.addWidget(self.clean_bar)
+        placement_layout=self.repair_sections['placement'][1]
+        section_heading(placement_layout,'移动与缩放')
+        # A single move button serves both the original placement panel and
+        # keyboard/double-click compatibility; do not duplicate it on the
+        # left canvas toolbar.
+        placement_layout.addWidget(self.clean_move_btn)
+        placement_layout.addWidget(self.live_bar)
+        rt=self.repair_sections['result'][1]
+        section_heading(rt,'恢复与撤销')
+        first_paste_row=_RepairFlowLayout()
+        self.restore_first_paste_btn=self._button('恢复初次回贴…',self.restore_first_paste,first_paste_row,'softPrimary')
+        self.restore_first_paste_btn.setAccessibleDescription('恢复当前页首次直接回贴的译字样式与位置，并备份当前成品；原图、回传、导入清底和原检测导出不变。旧项目没有首次快照时按原导出重建。')
+        self.undo_first_paste_btn=self._button('撤销恢复',self.undo_first_paste,first_paste_row)
+        self.undo_first_paste_btn.setAccessibleDescription('撤销本页上一次恢复初次回贴；若此后又有修改则拒绝覆盖。')
+        rt.addLayout(first_paste_row)
+        rt=self.repair_sections['translation'][1]
+        section_heading(rt,'笔刷工具')
+        translated_tools=_RepairFlowLayout()
+        self.translation_erase_btn=self._button('译图橡皮擦',lambda:self.start_translation_brush('erase'),translated_tools)
+        self.translation_erase_btn.setAccessibleDescription('涂掉译图中任意文字，既可去除框内字也可去除框外多余字。不会清理原图。')
+        self.translation_paint_btn=self._button('译图纯色笔',lambda:self.start_translation_brush('solid'),translated_tools)
+        self.translation_paint_btn.setAccessibleDescription('直接使用上次选择颜色涂抹译图。纯白色等同橡皮擦（透明，不覆盖清底图）；其他颜色是不透明译图墨色。')
+        rt.addLayout(translated_tools)
+        self._build_brush_preferences(rt,result=False)
+        translated_apply=_RepairFlowLayout()
+        self.translation_undo_btn=self._button('撤销译图笔刷',self.undo_translation_brush,translated_apply)
+        self.translation_apply_btn=self._button('应用译图笔刷',self.apply_translation_brush,translated_apply,'softPrimary')
+        rt.addLayout(translated_apply)
+        self.translation_brush_hint=QLabel('导入清底图和配准译图后可用。');self.translation_brush_hint.setWordWrap(True)
+        rt.addWidget(self.translation_brush_hint)
+        rt=self.repair_sections['result'][1]
+        section_heading(rt,'成品笔刷')
+        result_brush_tools=_RepairFlowLayout()
+        self.result_white_btn=self._button('结果白笔',lambda:self.start_translation_brush('white',result=True),result_brush_tools)
+        self.result_paint_btn=self._button('结果纯色笔',lambda:self.start_translation_brush('solid',result=True),result_brush_tools)
+        self.result_white_btn.setToolTip('在结果图上涂真正的不透明白色；原图、清底图及导入译图不变。松手即保存。')
+        rt.addLayout(result_brush_tools)
+        self._build_brush_preferences(rt,result=True)
+        result_brush_actions=_RepairFlowLayout()
+        self.result_erase_btn=self._button('擦除结果笔刷',lambda:self.start_translation_brush('erase',result=True),result_brush_actions)
+        self.result_undo_btn=self._button('撤销结果笔刷',self.undo_result_brush,result_brush_actions)
+        self.result_erase_btn.setToolTip('只擦除手工结果笔刷，露出下方正常合成图。')
+        rt.addLayout(result_brush_actions)
+        self.result_brush_hint=QLabel('整图回贴后可用。白笔可覆盖成品像素；松手即保存。')
+        self.result_brush_hint.setWordWrap(True);rt.addWidget(self.result_brush_hint)
+        rt=self.repair_sections['glyph'][1]
+        section_heading(rt,'选择范围')
+        batch_style_row=_RepairFlowLayout()
+        self.style_multi_check=QCheckBox('多选框（批量修图）')
+        self.style_multi_check.setAccessibleDescription('开启后，点击画面或区域清单选择多个独立译字框；最后点击修图按钮统一应用，不合并或同步这些框。')
+        self._style_batch_ids=set();self._style_batch_draft={};self._style_batch_row=None
+        self.style_multi_check.toggled.connect(self._toggle_style_batch)
+        batch_style_row.addWidget(self.style_multi_check)
+        self.style_multi_clear=self._button('清空多选',self._clear_style_batch,batch_style_row)
+        self.style_multi_label=QLabel('单框模式');self.style_multi_label.setWordWrap(True)
+        batch_style_row.addWidget(self.style_multi_label);rt.addLayout(batch_style_row)
+        section_heading(rt,'常用样式')
+        letter_presets=_RepairFlowLayout()
         self.white_face_preset=self._button('白芯＋细边',self.apply_white_face_preset,letter_presets)
         self.white_face_preset.setAccessibleDescription('本框改白字身，保留细色线以分隔白芯和白外边，不填背景。')
         self.full_white_preset=self._button('全白（含字孔）',self.apply_full_white_preset,letter_presets)
-        self.full_white_preset.setAccessibleDescription('把选框的译字笔画和封闭字孔一起填白，并增加白色外描边。不填方框背景。')
+        self.full_white_preset.setAccessibleDescription('将字身设为白色，普通实心文字可同时填封闭字孔；已确认的描边字保留真实笔画间隙和负空间，不铺方框背景。')
+        self.full_white_preset.setToolTip(self.full_white_preset.accessibleDescription())
+        self.pure_black_preset=self._button('全黑译字',self.apply_pure_black_preset,letter_presets)
+        self.pure_black_preset.setAccessibleDescription('将选中的完整译字改成黑色，清除旧白底和白边，保留笔画抗锯齿。')
         rt.addLayout(letter_presets)
-        colored_preset=QHBoxLayout()
-        self.inner_edge_preset=self._button('保留字色＋内外白边',self.apply_inner_edge_preset,colored_preset)
+        self.inner_edge_preset=self._button('保留字色＋内外白边',self.apply_inner_edge_preset,rt)
         self.inner_edge_preset.setAccessibleDescription('保留拟声字的原色，只给内外轮廓描白，不把字或字孔整块填白。')
+        colored_preset=_RepairFlowLayout()
+        self.contrast_ink_preset=self._button('清晰强化·贴字白边',self.apply_contrast_ink_preset,colored_preset)
+        self.contrast_ink_preset.setAccessibleDescription('对当前译字层逐字自适应加粗内外白边，保留原字色、原有白芯和字孔，不填整框、不修改底图。再次点击恢复自动描边；字色与空心/填充选择仍保持。')
+        self.block_ink_preset=self._button('清晰强化·连片白底',self.apply_block_ink_preset,colored_preset)
+        self.block_ink_preset.setAccessibleDescription('在实际译字轮廓的连片包络内铺不透明白底；不扩大到整框或裁剪原译字。再次点击取消。')
         rt.addLayout(colored_preset)
-        outline_tools=QHBoxLayout()
+        section_heading(rt,'精细参数')
+        ink_appearance=_RepairFlowLayout()
+        ink_appearance.addWidget(QLabel('字身填充'))
+        self._pending_ink_combo=None
+        self._ink_combo_timer=QTimer(self);self._ink_combo_timer.setSingleShot(True)
+        self._ink_combo_timer.timeout.connect(self._commit_ink_combo)
+        self.ink_fill_combo=self._combo(style_context=self._ink_combo_context)
+        self.ink_fill_combo.setAccessibleDescription('仅作用于所选文字的内部：自动、空心透底、填空心字身、填普通实心字的封闭字孔。已确认描边字的真实笔画间隔与负空间不误填。')
+        self.ink_fill_combo.setToolTip(self.ink_fill_combo.accessibleDescription())
+        for label,key in (('自动','auto'),('空心透底','hollow'),('填空心字身','white'),('仅填封闭字孔','solid_white')):
+            self.ink_fill_combo.addItem(label,key)
+        self.ink_fill_combo.activated.connect(self.change_ink_fill)
+        ink_appearance.addWidget(self.ink_fill_combo)
+        rt.addLayout(ink_appearance)
+        face_tools=_RepairFlowLayout()
+        face_tools.addWidget(QLabel('字身颜色'))
+        self.ink_face_combo=self._combo(style_context=self._ink_combo_context)
+        self.ink_face_combo.addItem('保留译图颜色','original')
+        self.ink_face_combo.addItem('白字保留细色线','white_rim')
+        self.ink_face_combo.addItem('纯白字身','white')
+        self.ink_face_combo.setAccessibleDescription('更改当前译字笔画颜色；在自定义颜色中设置字身颜色时，也会填充空心字的内部，不影响背景。')
+        self.ink_face_combo.activated.connect(self.change_ink_face)
+        face_tools.addWidget(self.ink_face_combo)
+        rt.addLayout(face_tools)
+        outline_tools=_RepairFlowLayout()
         outline_tools.addWidget(QLabel('字体白边'))
         self.ink_outline_px=QSpinBox()
         self.ink_outline_px.setRange(-1,16)
         self.ink_outline_px.setSpecialValueText('自动')
         self.ink_outline_px.setSuffix(' px')
         self.ink_outline_px.setKeyboardTracking(False)
-        self.ink_outline_px.setAccessibleDescription('自动：仅跟随有可信白边证据的原拟声字。0 为关闭，其余为原图像素。')
+        self.ink_outline_px.setAccessibleDescription('自动：开放区域的黑字使用内外白边。0 为关闭，其余为原图像素。')
         self.ink_outline_px.valueChanged.connect(self.change_ink_outline)
-        outline_tools.addWidget(self.ink_outline_px,1)
+        outline_tools.addWidget(self.ink_outline_px)
         self.apply_ink_style_btn=self._button('应用本框字形',self.apply_current_ink_appearance,outline_tools)
         rt.addLayout(outline_tools)
+        remove_style=_RepairFlowLayout()
+        self.remove_ink_fill_btn=self._button('去填充',self.remove_ink_fill,remove_style)
+        self.remove_ink_fill_btn.setAccessibleDescription('仅让选中字层的填充恢复透明；不关白边，不改底图。')
+        self.remove_ink_outline_btn=self._button('去白边',self.remove_ink_outline,remove_style)
+        self.remove_ink_outline_btn.setAccessibleDescription('关闭选中字层的自动或手动描边；保留填充和字体颜色。')
+        rt.addLayout(remove_style)
+        self.reset_frame_btn=self._button('初始化本框（原始译图）',self.reset_frame_ink,rt,'softPrimary')
+        self.reset_frame_btn.setAccessibleDescription('仅将所选独立译字恢复为配准译图的默认字色、自动填白／白边和初始位置、原尺寸；不会影响其他框或清底及成品笔刷。')
+        self.reset_frame_btn.setToolTip(self.reset_frame_btn.accessibleDescription())
+        self.ink_palette_btn=self._button('自定义填色与描边…',self.edit_ink_palette,rt)
+        self.ink_palette_btn.setAccessibleDescription('为选中的译字分别设置字身、内外描边和封闭字孔的颜色。')
+        section_heading(rt,'样式组（可选）')
+        style_group_row=_RepairFlowLayout()
+        self.ink_style_sync_checkbox=QCheckBox('同步合并组颜色/填充')
+        self.ink_style_sync_checkbox.setAccessibleDescription('默认每个检测框独立设置。只有先用右侧按钮合并框后，开启此项才会把颜色、填充和描边同步到组内框。')
+        self.ink_style_sync_checkbox.setChecked(False)
+        self.ink_style_sync_checkbox.toggled.connect(self._toggle_ink_style_sync)
+        style_group_row.addWidget(self.ink_style_sync_checkbox)
+        self.ink_style_group_btn=self._button('合并选框样式…',self.configure_ink_style_group,style_group_row)
+        self.ink_style_group_btn.setAccessibleDescription('显式选择多个译字框组成样式组；检测框、文字位置和清底范围保持独立。')
+        rt.addLayout(style_group_row)
+        rt=placement_layout
+        section_heading(rt,'取字范围')
         self.result_donor_btn=self._button('调整取字范围',lambda:self.edit_shape('donor'),rt)
         self.result_donor_btn.setAccessibleDescription('打开当前框的配准译图。拖边或角后松手，自动应用到当前结果。')
         self.donor_extension_btn=self._button('扩大译字取字范围',self.expand_donor_scope,rt)
         self.donor_extension_btn.setAccessibleDescription('拖大蓝色译字框，必要时可超出原导出范围。松手更新本框，不扩大清底。')
-        rt.addStretch(1)
-        repair_scroll.setWidget(repair_tools);ct.addWidget(repair_scroll,1)
+        for _,layout in self.repair_sections.values():layout.addStretch(1)
+        self._show_repair_section('glyph')
         layer_layout.addLayout(viewbar)
         self.layer_list=QListWidget();self.layer_list.setObjectName('roundtripLayers')
         self.layer_list.setAccessibleDescription('按处理阶段切换当前页的原图、清底、导出、回传和结果。')
@@ -1354,6 +1739,9 @@ class RoundtripPage(QWidget):
         add.addAction('画矩形',lambda:self.begin_draw('add','rectangle'))
         add.addAction('画多边形',lambda:self.begin_draw('add','polygon'))
         add.addAction('笔刷涂抹',lambda:self.begin_draw('add','brush'))
+        add.addSeparator()
+        add.addAction('框选未检测译字（不改清底）',lambda:self.begin_draw('add_donor_only','rectangle'))
+        add.addAction('套索未检测译字（不改清底）',lambda:self.begin_draw('add_donor_only','polygon'))
         self.add_box_btn.setMenu(add)
         self.brush_btn=self.canvas_tools['brush']
         self.clear_box_btn=self._button('旧字区域',lambda:None,draw)
@@ -1418,8 +1806,10 @@ class RoundtripPage(QWidget):
         # with vertical stretch and keeps the entire height in every view.
         rail.insertWidget(0,self.title)
         nav_panel=QFrame(self);nav_panel.setObjectName('roundtripNavigation')
+        self._editor_nav_panel=nav_panel
         nav_column=QVBoxLayout(nav_panel)
         nav_column.setContentsMargins(4,4,4,4);nav_column.setSpacing(4)
+        self._editor_nav_layout=nav_column
         tool_strip.addWidget(nav_panel)
         self.focus_btn=self._button('阅\n读\n模\n式',self.toggle_focus,nav_column,'compactAction')
         self.focus_btn.setCheckable(True)
@@ -1441,7 +1831,9 @@ class RoundtripPage(QWidget):
             button.setAccessibleDescription(description)
         self.focus_btn.setFixedSize(48,78)
         self.focus_btn.setSizePolicy(QSizePolicy.Policy.Fixed,QSizePolicy.Policy.Fixed)
-        self.result_move_btn=self._button('调译字',self.move_clean_ink,tool_strip,'compactAction')
+        # Moved to 修图 → 位置. Keep result_move_btn as an alias for
+        # compatibility with existing actions and workspace extensions.
+        self.result_move_btn=self.clean_move_btn
         self.result_restore_btn=self._button('恢\n复\n原\n字\n▼',lambda:None,nav_column,'compactAction')
         self.result_restore_btn.setFixedSize(48,94)
         self.result_restore_btn.setSizePolicy(QSizePolicy.Policy.Fixed,QSizePolicy.Policy.Fixed)
@@ -1455,9 +1847,17 @@ class RoundtripPage(QWidget):
         self.result_restore_btn.setMenu(original_menu)
         self.result_restore_btn.hide()
         nav_column.addStretch(1)
-        self.result_move_btn.setFixedWidth(51)
-        self.result_group_btn=self._button('群移',self.choose_live_group,tool_strip,'compactAction')
-        self.result_group_btn.setFixedWidth(51)
+        placement_heading=QLabel('组合与独立框');placement_heading.setObjectName('roundtripSection')
+        placement_layout.insertWidget(placement_layout.count()-1,placement_heading)
+        placement_actions=_RepairFlowLayout()
+        self.result_group_btn=self._button('组合移动…',self.choose_live_group,placement_actions)
+        self.result_split_btn=self._button('分框 ▾',lambda:None,placement_actions)
+        placement_layout.insertLayout(placement_layout.count()-1,placement_actions)
+        split_menu=self._menu(self.result_split_btn)
+        self.result_independent_action=split_menu.addAction('独立取字（保留原检测框）',self.separate_donor)
+        split_menu.addAction('把当前框拆成两个…',self.choose_split_box)
+        self.result_split_btn.setMenu(split_menu)
+        self.result_split_btn.setAccessibleDescription('把当前译字从重叠区域独立出来，或用切线拆成两个框；不改清底。')
         self.result_group_btn.setAccessibleName('组合移动译字')
         self.result_group_btn.setAccessibleDescription('按右侧表格的编号勾选已回贴框，再整体移动；未选框不变。')
         tool_strip.addStretch(1)
@@ -1469,13 +1869,7 @@ class RoundtripPage(QWidget):
         self.add_action=upload_menu.addAction('导入图片',self.pick_originals)
         self.folder_action=upload_menu.addAction('导入文件夹',self.pick_folder)
         upload.setMenu(upload_menu)
-        self.workspace_menu_btn.setText('项目')
-        top=QGridLayout();top.setSpacing(4)
-        top.addWidget(upload,0,0,1,2)
-        top.addWidget(self.workspace_open_btn,1,0)
-        top.addWidget(self.workspace_menu_btn,1,1)
-        top.setColumnStretch(0,1);top.setColumnStretch(1,1)
-        rail.insertLayout(1,top)
+        rail.insertWidget(1,upload)
         rail.insertWidget(2,self.tools_btn)
 
         def columns(row, count=2):
@@ -1513,11 +1907,8 @@ class RoundtripPage(QWidget):
         self.flow_sequence=(self.detect_btn,self.export_btn,self.single_return_btn,self.compose_btn)
         columns(quick_row,2);columns(direct_flow,1)
         for row in (setup,setup_files,model_row,clean_options,batch_row,support_row,extra_review):columns(row,1)
-        columns(clean_row,1);columns(viewbar,1)
+        columns(viewbar,1)
         for row in (chooser, local_bar, draw, more):columns(row,1)
-        for i in range(layout_bar.count()):
-            row=layout_bar.itemAt(i).layout()
-            if row is not None:columns(row,2)
         self.flow_hint.show()
         scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setMinimumHeight(180)
@@ -1537,10 +1928,11 @@ class RoundtripPage(QWidget):
         self.book.currentItemChanged.connect(self.page_changed)
         self.view.currentIndexChanged.connect(lambda _:self.preview())
         self.table.currentCellChanged.connect(lambda *_:self.row_changed())
-        self.table.cellClicked.connect(self.live_pick_cell)
+        self.table.cellClicked.connect(self._style_table_clicked)
         self.table.itemChanged.connect(self.check_changed)
         self.kind.currentIndexChanged.connect(self.kind_changed)
         self.canvas.drawn.connect(self.finish_draw)
+        self.canvas.translation_stroke.connect(self._save_translation_stroke)
         self.canvas.geometry_changed.connect(self.canvas_geometry_changed)
         self.canvas.edit_error.connect(self.say)
         self.canvas.cancelled.connect(self.cancel_canvas_gesture)
@@ -1581,11 +1973,16 @@ class RoundtripPage(QWidget):
         self.batch_detect_btn.setText(f'检测待处理页（{sum(1 for r in self.pages.values() if r.get("registered") and not r.get("edits")) if self._project_context is not None else detect_pending}）')
         self.batch_export_btn.setText(f'导出待处理页（{export_pending}）')
         self.batch_compose_btn.setText(f'合成已审核页（{approved_pages}）')
+        direct_pages=sum(self._batch_direct_skip_reason(item) is None for item in self.pages.values()) if not project else 0
+        self.batch_direct_finish_btn.setVisible(not project)
+        self.batch_direct_finish_btn.setText(f'一键直接回贴全部页（{direct_pages}/{len(self.pages)}）')
+        self.batch_direct_finish_btn.setEnabled(not project and not busy and bool(self.dest and direct_pages)
+                                                   and not self.clean_repair_active())
         detected=bool(row and ((row.get('meta') or {}).get('detection_attempted') or row.get('edits') or row.get('export')))
         self.detect_btn.setAccessibleDescription('可重复检测当前页；勾选「检测后同时清底」才会额外生成清底。')
         self.batch_detect_btn.setAccessibleDescription('只检测队列里尚无检测结果的图片；已检测页面会跳过，不导出。')
         self.export_btn.setAccessibleDescription('导出当前页透明 PNG 到本项目的 01_透明导出。')
-        self.guide_export_btn.setAccessibleDescription('从当前透明导出生成独立白底标注图和翻译提示，不改变回贴用透明图。')
+        self.guide_export_btn.setAccessibleDescription('生成独立白底图和翻译提示；全部导出使用最新文字框，并覆盖同名白底图。')
         self.guide_export_btn.setVisible(not project)
         can_guide=not busy and not project and bool(row and row.get('export'))
         self.guide_export_action.setEnabled(can_guide)
@@ -1593,8 +1990,11 @@ class RoundtripPage(QWidget):
         guide_pending=self._pending_guide_rows() if not project else []
         self.guide_batch_action.setText(f'批量导出待处理页白底图（{len(guide_pending)}）')
         self.guide_batch_action.setEnabled(not busy and not project and bool(guide_pending))
+        all_count=sum(self._eligible_for_guide_refresh(item) for item in self.pages.values()) if not project else 0
+        self.guide_all_action.setText(f'批量导出全部白底图（覆盖同名，{all_count} 页）')
+        self.guide_all_action.setEnabled(not busy and bool(all_count))
         self.guide_open_action.setEnabled(not busy and not project and bool(self.dest and ws.artifact_directory(self.dest,'09_白底翻译图').is_dir()))
-        self.guide_export_btn.setEnabled(can_guide or self.guide_batch_action.isEnabled() or self.guide_open_action.isEnabled())
+        self.guide_export_btn.setEnabled(can_guide or self.guide_batch_action.isEnabled() or self.guide_all_action.isEnabled() or self.guide_open_action.isEnabled())
         self.batch_export_btn.setAccessibleDescription('只导出已检测、尚未导出的页面；已导出页面会跳过。')
         self.single_return_btn.setAccessibleDescription('选择当前页的 Gemini 回传图并配准。')
         self.return_btn.setAccessibleDescription('选多个译图或整个文件夹，按文件名匹配并配准；汇报未匹配、重复和配准失败。')
@@ -1636,17 +2036,18 @@ class RoundtripPage(QWidget):
         for b in [self.add_box_btn,self.brush_btn,self.clear_box_btn,self.donor_box_btn,self.del_box_btn,self.color_btn,self.kind,self.table]:
             b.setEnabled(not busy and bool(row))
         self._sync_kind_options(row)
-        self.reset_box_btn.setEnabled(not busy and bool(row and approved))
+        # Direct-paste checkboxes track exclusion, not reviewed approval.
+        # The two selection modes must each enable "取消全选" from their
+        # actual included frames; otherwise it is disabled in direct mode.
+        has_selection=(bool(self._direct_eligible(row).keys()-row.get('direct_excluded',set()))
+                       if row and row.get('direct_unchecked') else bool(row and approved))
+        self.reset_box_btn.setEnabled(not busy and has_selection)
         self.approve_all_btn.setEnabled(not busy and bool(row))
         self.add_export_btn.setEnabled(not busy and bool(row and row.get('edits')))
-        self.stop_btn.setEnabled(busy and self._mode!='restore_workspace')
+        self.stop_btn.setEnabled(busy)
         self.lama_style.setEnabled(not busy and bool(self.active_edit()))
         self.undo_btn.setEnabled(not busy and bool(row and (row.get('undo') or row.get('separation_undo'))))
         self.sfx_checkbox.setVisible(not project);self.sfx_checkbox.setEnabled(not busy and not project)
-        self.workspace_open_btn.setVisible(not project);self.workspace_open_btn.setEnabled(not busy and not project)
-        for action in (self.workspace_cleanup_action,self.workspace_reset_action,self.workspace_delete_action):
-            action.setVisible(not project)
-            action.setEnabled(bool(self.dest) and not busy and not self.clean_repair_active())
         self.setup_label.setEnabled(bool(self.dest))
         self.reopen_btn.setEnabled(not busy and bool(self.dest and self.pages))
         self.reopen_btn.setText('重读复核' if project else '重读清单')
@@ -1707,17 +2108,23 @@ class RoundtripPage(QWidget):
         self.direct_row.setVisible(layered)
         self.direct_hint.setVisible(layered)
         self.direct_unchecked.setEnabled(layered and not busy and not self.clean_repair_active())
+        blocked=self.restore_excluded_original.blockSignals(True)
+        self.restore_excluded_original.setChecked(bool((row or {}).get('restore_excluded_original')))
+        self.restore_excluded_original.blockSignals(blocked)
+        self.restore_excluded_original.setVisible(layered and not project)
+        self.restore_excluded_original.setEnabled(layered and not busy and not self.clean_repair_active())
         self.direct_finish_btn.setVisible(not project)
         self.direct_finish_btn.setEnabled(
             layered and not busy and not self.clean_repair_active()
-            and bool(row and row.get('export') and row.get('meta') and row.get('edits'))
+            and bool(row and row.get('export') and row.get('meta') and (row.get('imported_clean') or row.get('edits')))
         )
         eligible=self._direct_eligible(row) if layered else {}
         excluded=(row or {}).get('direct_excluded',set())
         count=len(eligible)-len(set(eligible)&excluded)
         self.direct_pick_btn.setEnabled(layered and bool(eligible) and not busy and not self.clean_repair_active())
-        self.direct_finish_btn.setEnabled(self.direct_finish_btn.isEnabled() and count>0)
-        self.direct_hint.setText(f'将回贴 {count}/{len(eligible)} 框 · 成品另存' if layered else '配准白底译图后可直接回贴')
+        self.direct_finish_btn.setEnabled(self.direct_finish_btn.isEnabled() and (use_external or count>0 or bool((row or {}).get('restore_excluded_original') and excluded)))
+        self.direct_hint.setText('整页叠加译字 · 旧检测框不裁切' if layered and use_external else
+                                 f'将回贴 {count}/{len(eligible)} 框 · 成品另存' if layered else '配准白底译图后可直接回贴')
         reason=(row or {}).get('reviewed_failure')
         recovery=bool(layered and reason and reason[0]==(row['registered'] or {}).get('return_sha256')
                       and not (row or {}).get('direct_unchecked') and count>0)
@@ -1728,6 +2135,8 @@ class RoundtripPage(QWidget):
         self.clean_selected.setVisible(layered and not direct)
         self.clean_selected.setEnabled(layered and not direct and not busy)
         self.quick_clean_btn.setEnabled(not busy and not project and bool(row))
+        self.clean_brush_width.setEnabled(not busy and not project and bool(row))
+        self.clean_brush_slider.setEnabled(not busy and not project and bool(row))
         self.auto_compose_btn.setText('一键回贴（直接模式）' if direct else '一键回贴')
         self.clean_finish_btn.setText('确认清底并直接回贴' if direct else '确认清底并回贴')
         self.clean_repair_btn.setEnabled(not busy and not project and bool(row) and (not use_external or bool(state)))
@@ -1735,6 +2144,13 @@ class RoundtripPage(QWidget):
         self.clean_finish_btn.setEnabled(not busy and bool(state))
         self.clean_move_btn.setVisible(layered)
         self._sync_ink_fill()
+        from . import roundtrip_first_paste as first_paste
+        restore_ready=bool(not busy and not project and row and self.dest and row.get('registered')
+                           and row.get('return') and row.get('meta') and self._is_white_return(row)
+                           and not self.clean_repair_active() and self._can_navigate_pages())
+        self.restore_first_paste_btn.setEnabled(restore_ready and bool(row.get('direct_output')))
+        self.undo_first_paste_btn.setEnabled(restore_ready and first_paste.has_undo(self.dest,row['source']))
+        self._sync_translation_brush()
         self._sync_original_restore()
         self._sync_move_ink_button()
         editable=self._clean_repair_state(row)
@@ -2010,49 +2426,18 @@ class RoundtripPage(QWidget):
         if self.dest and self.dest.is_dir():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.dest)))
 
-    def manage_workspace(self,delete):
-        if self.dest is None or self._project_context is not None:
-            return
-        self.studio.workspace._manage_extract(delete,path=self.dest,parent=self)
-
-    def cleanup_workspace_cache(self):
-        if (self.dest is None or self._project_context is not None
-                or self._task is not None or self.clean_repair_active()
-                or self.studio._busy_running()):
-            return
-        try:
-            report=ws.scan_rebuildable_cache(self.dest)
-        except (OSError,ValueError) as exc:
-            self.say('无法扫描缓存：'+str(exc));return
-        if not report['total_files']:
-            self.say('当前工作区没有可清理的预览或缓存文件。')
-            return
-        def _fmt_size(n:int)->str:
-            if n>=1024*1024:return f'{n/(1024*1024):.2f} MB'
-            if n>=1024:return f'{n/1024:.1f} KB'
-            return f'{n} B'
-        lines=[f'• {name}：{info["count"]} 个文件（{_fmt_size(info["bytes"])}）'
-               for name,info in report['sections'].items() if info['count']]
-        body=('以下自动预览与透明字层可重新生成，确认后将永久删除（共 '
-              f'{report["total_files"]} 个文件，{_fmt_size(report["total_bytes"])}）：\n\n'
-              +'\n'.join(lines)
-              +'\n\n不会删除：原图、当前译图、回贴成品、清底预览及手动清底图、复核记录、检测草稿和项目文件。')
-        from .gui_dialogs import confirm_action
-        if not confirm_action(self,'清理预览与缓存',body,confirm_text='确认清理'):
-            return
-        try:
-            result=ws.clean_rebuildable_cache(self.dest)
-        except (OSError,ValueError) as exc:
-            self.say('清理未完成：'+str(exc));return
-        self.canvas._preview_cache.clear()
-        self.configure_buttons()
-        self.say(f'已清理 {result["removed_files"]} 个预览/缓存文件，释放 {_fmt_size(result["freed_bytes"])}。受保护文件未改动。')
-
     def reset_standalone(self):
         if self._task is not None or self._project_context is not None:
             raise ValueError('请先结束任务或退出中日替换。')
         self.end_draw()
+        self._live_debounce.stop()
+        self._live_ink=None;self._live_history=[];self._live_undo_pending=False
+        self._live_initial_key=None
+        if self._reading_mode:self.toggle_focus()
         self._area_proposal=()
+        self._loaded_preview_paths=None
+        self._region_page_context=None
+        self._saved_page_cursor=None
         self.canvas._preview_cache.clear()
         self.book.blockSignals(True)
         try:self.book.clear();self.pages={};self.dest=None
@@ -2089,7 +2474,7 @@ class RoundtripPage(QWidget):
                 if added:self.book.setCurrentItem(self.pages[added[0]]['item'])
             except OSError as e:self.say(str(e))
 
-    def _install_sources(self,paths):
+    def _install_sources(self,paths,*,initial_index=0):
         added=[]
         for p in paths:
             key=p.stem.casefold()
@@ -2098,7 +2483,7 @@ class RoundtripPage(QWidget):
             self.pages[key]={'source':p,'item':item,'edits':[],'message':'待检测'}
             self.paint_queue(key)
             added.append(key)
-        if self.book.currentRow()<0 and self.book.count():self.book.setCurrentRow(0)
+        if self.book.currentRow()<0 and self.book.count():self.book.setCurrentRow(max(0,min(initial_index,self.book.count()-1)))
         self.configure_buttons()
         return added
 
@@ -2161,7 +2546,7 @@ class RoundtripPage(QWidget):
         payload=ws.read_manifest(path)
         if self.dest!=path and self.pages:
             if (payload and payload['pages']) or service.workspace_originals(path):
-                raise ValueError('目录已有原图，请用「打开工作区」，不能覆盖已有队列。')
+                raise ValueError('目录已有原图，请回到「工作区 → 提取与回贴」打开该项目；不能覆盖已有队列。')
             copies=[service.store_workspace_image(path,'00_原图',row['source']) for row in self.pages.values()]
             ws.write_queue(path,copies)
             for (key,row),local in zip(self.pages.items(),copies):
@@ -2272,25 +2657,68 @@ class RoundtripPage(QWidget):
         self.read_exports(only_key=row['item'].data(ITEM_ROLE))
         self.say(f"{row['source'].name} 的处理文件已恢复，其他页未改动。")
 
+    def _workspace_switch_barrier(self):
+        if self.clean_repair_active():
+            return '请先点「确认修复」，再切换工作区。'
+        if self._task is not None and self._mode=='restore_workspace':
+            return ''  # This task only reads; it can stop between pages.
+        if self._task is not None or self.studio._busy_running():
+            return '请先停止或等待当前写入任务完成，再切换工作区。'
+        if not self._can_navigate_pages():
+            return '当前译字位置正在保存，请稍后再切换工作区。'
+        return ''
+
     def pick_portable_workspace(self):
-        last=self.dest or Path(str(self.settings.value('destination','') or self._workspace_root()/ws.GROUP))
-        v=QFileDialog.getExistingDirectory(self,'打开提取与回贴工作区',str(last.parent if last.is_dir() else self._workspace_root()))
-        if not v:return
-        try:self.open_portable_workspace(Path(v),confirm=True)
-        except (OSError,ValueError) as e:self.say(str(e))
+        if reason:=self._workspace_switch_barrier():
+            self.say(reason);return False
+        parked=(self._standalone or (None,))[0]
+        recent=self.settings.value('destination','')
+        last=parked if self._project_context is not None else self.dest
+        last=Path(last or str(recent or (self._workspace_root()/ws.GROUP))).expanduser()
+        start=last.parent if last.is_dir() and last.name!=ws.GROUP else self._workspace_root()
+        v=QFileDialog.getExistingDirectory(self,'打开提取与回贴工作区',str(start))
+        if not v:return False
+        try:return self.open_portable_workspace(Path(v),confirm=True)
+        except (OSError,ValueError) as e:self.say(str(e));return False
 
     def open_portable_workspace(self,path,*,confirm=False):
-        if self._task is not None or self._project_context is not None or self.studio._busy_running():
-            raise ValueError('先结束当前任务或退出中日项目。')
-        source=ws.read_queue(Path(path))
-        if confirm and self.pages and Path(path).resolve()!=self.dest:
-            from PySide6.QtWidgets import QMessageBox
-            ok=QMessageBox.question(self,'切换工作区','切换将替换当前队列；磁盘文件不会删除。继续？',
+        if reason:=self._workspace_switch_barrier():
+            raise ValueError(reason)
+        root=ws.resolve_project_folder(path)
+        source=ws.read_queue(root)
+        selected_index=ws.resume_index(root,source)
+        if confirm and self.pages and (root!=self.dest or self._project_context is not None):
+            ok=QMessageBox.question(self,'切换工作区',f'切换到「{root.name}」？当前项目的磁盘文件不变。',
                                    QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)
             if ok!=QMessageBox.StandardButton.Yes:return False
+        # A modal confirmation can process pending worker callbacks.
+        if reason:=self._workspace_switch_barrier():
+            raise ValueError(reason)
+        if self._task is not None:
+            if root==self.dest and not self._task.isInterruptionRequested():
+                self.say(f'正在读取「{root.name}」。')
+                return True
+            self._queued_workspace=root
+            self._task.requestInterruption()
+            self.say(f'正在停止读取；当前页读取完后切换到「{root.name}」。')
+            return True
+        if self._project_context is not None and not self.detach_project_pairs():
+            return False
         self.reset_standalone()
-        self.set_destination(Path(path).resolve())
-        self._install_sources(source)
+        self.set_destination(root)
+        # Suppress transient row-zero selection until the saved page is set.
+        previous=self.book.blockSignals(True)
+        try:
+            self._install_sources(source,initial_index=selected_index)
+            if source:self.book.setCurrentRow(selected_index)
+        finally:self.book.blockSignals(previous)
+        self.queue_filter.refresh()
+        if self.book.currentItem() is not None:
+            self.book.scrollToItem(self.book.currentItem(),QAbstractItemView.ScrollHint.EnsureVisible)
+        self.page_changed()
+        raw=self.settings.value('recent_workspaces',[],type=list)
+        paths=[str(root)]+[p for p in raw if isinstance(p,str) and p!=str(root)]
+        self.settings.setValue('recent_workspaces',paths[:20])
         if source:self.read_exports()
         else:self.say('空工作区已打开，可继续导入原图。')
         return True
@@ -2299,7 +2727,7 @@ class RoundtripPage(QWidget):
         if self._project_context is not None:
             self.read_project_reviews();return
         if not self.dest:
-            self.say('请先打开工作区，再读取导出清单。');return
+            self.say('请先从「工作区 → 提取与回贴」双击打开项目，再读取导出清单。');return
         if not self.pages:
             self.say('请先导入原图或添加原图文件夹，再读取对应清单。');return
         found=0; invalid=0; drafts=0; ready=0
@@ -2366,7 +2794,7 @@ class RoundtripPage(QWidget):
                 if not row.get('registered'):continue
                 self.save_row_review(row)
                 n+=1
-            self.say(f'已保存 {n} 页复核。用「打开工作区」可继续。')
+            self.say(f'已保存 {n} 页复核。可从「工作区 → 提取与回贴」双击该项目继续。')
         except (ValueError,OSError) as exc:self.say(f'无法保存：{exc}')
 
     def save_row_review(self,row):
@@ -2380,6 +2808,14 @@ class RoundtripPage(QWidget):
         if not row.get('project_pair'):
             review['direct_unchecked']=bool(row.get('direct_unchecked'))
             review['direct_excluded']=sorted(row.get('direct_excluded',set()) & self._direct_eligible(row).keys())
+            review['restore_excluded_original']=bool(row.get('restore_excluded_original'))
+            from . import roundtrip_translation_brush as brush
+            payload=brush.from_record(row,row['registered'],row['meta']['width'],row['meta']['height'])
+            if payload and payload['actions']:review['translation_brush']=payload
+            else:row.pop('translation_brush',None)
+            result_brush=brush.from_record(row,row['registered'],row['meta']['width'],row['meta']['height'],field='result_brush')
+            if result_brush and result_brush['actions']:review['result_brush']=result_brush
+            else:row.pop('result_brush',None)
             direct=row.get('direct_output')
             if direct and row.get('direct_output_signature')==clean_preview.ui_signature(row) and Path(direct).is_file() and Path(direct).resolve().is_relative_to(root):
                 review['direct_output_rel']=Path(direct).resolve().relative_to(root).as_posix()
@@ -2533,6 +2969,27 @@ class RoundtripPage(QWidget):
         if self._task is not None:
             self._guide_batch=True
             self._guide_batch_skipped=eligible-len(rows)
+
+    def _eligible_for_guide_refresh(self,row):
+        if not row.get('source'):
+            return False
+        if row.get('edits'):
+            return self._eligible_for_transparent_export(row)
+        return bool(row.get('export') and row.get('meta'))
+
+    def refresh_all_translation_guides(self):
+        if self._task is not None or self._project_context is not None:
+            return
+        rows=[(key,row) for key,row in self.pages.items() if self._eligible_for_guide_refresh(row)]
+        if not rows:
+            self.say('没有可导出的页面；请先检测或手动画框。')
+            return
+        if not self._ensure_output_dir(rows[0][1]['source']):
+            return
+        sfx=self.sfx_checkbox.isChecked()
+        jobs=[(key,(copy.deepcopy({k:row[k] for k in ('source','edits','meta') if k in row}),sfx))
+              for key,row in rows]
+        self.begin('guide_refresh_all',jobs)
 
     def pick_guide_marks(self, meta):
         from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget
@@ -2760,7 +3217,7 @@ class RoundtripPage(QWidget):
     def align_matches(self,matched):
         if not self.dest:
             self.say('先选择工作目录，再进行配准。');return
-        jobs=[]
+        jobs=[]; donor_only_blocked=0
         for key,path in matched.items():
             row=self.pages.get(key)
             if not row:continue
@@ -2773,8 +3230,11 @@ class RoundtripPage(QWidget):
                                         if row.get('edits') else service.manual_meta(row['source']))
             except (OSError,ValueError) as exc:
                 self.say('无法读取原图：'+str(exc));continue
+            if any(r.get('donor_only') for r in meta['regions']):
+                donor_only_blocked+=1;continue
             jobs.append((key,(row['source'],path,copy.deepcopy(meta),exact)))
-        if not jobs:self.say('匹配到的原图还没有透明导出清单。');return
+        if not jobs:
+            self.say('已有独立译字层，请先还原该层的位置并删除，再导入新的译图。' if donor_only_blocked else '匹配到的原图还没有透明导出清单。');return
         if len(jobs)!=len(self.pages): self.say(f'此次只配准 {len(jobs)} 页；其余页保持不变。')
         self.begin('align',jobs)
 
@@ -2854,7 +3314,7 @@ class RoundtripPage(QWidget):
         self._show_batch_import_issues('批量导入清底图',f'{len(issues)} 项未导入，请核对文件名和尺寸。',issues)
 
     def _after_clean_plate_change(self,row):
-        for field in ('clean_state','clean_signature','output','quick_output','quick_signature','direct_output','direct_output_signature','direct_feedback'):
+        for field in ('clean_state','clean_signature','output','quick_output','quick_signature','direct_output','direct_output_signature','direct_feedback','ink_signature'):
             row.pop(field,None)
         if row.get('registered') and row.get('return'):
             try:self.save_row_review(row)
@@ -2864,6 +3324,8 @@ class RoundtripPage(QWidget):
         row=self.current()
         if (not row or not self.dest or self._task is not None
                 or self._project_context is not None or self.clean_repair_active()):return
+        if any(e.get('donor_only') for e in row['edits']):
+            self.say('新增的独立译字层需要整页清底图。请先还原位置并删除独立译字层。');return
         try:imported_clean.clear(row['source'],self.dest)
         except (OSError,ValueError) as exc:
             self.say(f'无法取消使用清底图：{exc}');return
@@ -2928,6 +3390,11 @@ class RoundtripPage(QWidget):
     def _toggle_direct_unchecked(self, enabled):
         row=self.current()
         if row is None or not self._is_white_return(row) or self._task is not None:return
+        if not enabled and any(e.get('donor_only') for e in row['edits']):
+            blocked=self.direct_unchecked.blockSignals(True)
+            self.direct_unchecked.setChecked(True)
+            self.direct_unchecked.blockSignals(blocked)
+            self.say('独立译字层需要整页清底直接回贴。请先删除这些新增选区。');return
         row['direct_unchecked']=bool(enabled)
         self.queue_filter.update_row(self._clean_job())
         self.configure_buttons()
@@ -2943,6 +3410,8 @@ class RoundtripPage(QWidget):
                 by_id[key]={'id':key}
                 edits.append(by_id[key])
             by_id[key]['direct_excluded']=True
+            if row.get('restore_excluded_original'):
+                by_id[key]['restore_excluded_original']=True
         return edits
 
     def open_direct_selection(self):
@@ -2953,32 +3422,150 @@ class RoundtripPage(QWidget):
         self._side_controls[1].setChecked(True)
         self.inspector_tabs.setCurrentIndex(0)
         self.overlay()
-        self.say('首次默认全选。点图上的框或右侧复选框可切换；橙虚线框不会清字或回贴。')
+        self.say('首次默认全选。点图上的框或右侧复选框可切换；'+
+                 ('橙虚线框恢复原日文区域。' if (self.current() or {}).get('restore_excluded_original')
+                  else '橙虚线框不回贴译字；可开启「未勾选框恢复原日文」。'))
+
+    def _toggle_restore_excluded_original(self,enabled):
+        row=self.current()
+        if row is None or not self._is_white_return(row) or self._task is not None:return
+        row['restore_excluded_original']=bool(enabled)
+        row.pop('clean_state',None);row.pop('clean_signature',None)
+        self.queue_filter.update_row(self._clean_job())
+        self.refresh_table(self.table.currentRow())
+        self.configure_buttons()
+        self.overlay()
+        if self.dest and row.get('return') and row.get('registered'):
+            try:self.save_row_review(row)
+            except (ValueError,OSError) as exc:
+                self.say(f'开关设置无法保存：{exc}');return
+        if row.get('direct_excluded') and self._refresh_excluded_result(row):
+            return
+        self.say('已开启；取消勾选的框将恢复原图日文。' if enabled else '已关闭；使用原直接回贴选择方式。')
+
+    def _refresh_excluded_result(self,row):
+        # Existing results update in place through the same authenticated
+        # direct-paste path. Keep the view the user is working in.
+        output=row.get('direct_output')
+        if not (row.get('direct_unchecked') and output and Path(output).is_file()
+                and self._task is None and not self.clean_repair_active()):
+            return False
+        # The non-imported legacy path requires at least one eligible box.
+        if (not row.get('imported_clean') and not row.get('restore_excluded_original')
+                and not (self._direct_eligible(row).keys()-row.get('direct_excluded',set()))):
+            return False
+        self._exclude_refresh_view=self.view.currentIndex()
+        self.start_direct_finish()
+        if self._task is None:
+            self._exclude_refresh_view=None
+            return False
+        return True
 
     def _set_direct_excluded(self,keys,*,selected=None):
         row=self.current()
         if not row or self._task is not None or self.clean_repair_active():return
-        row['direct_excluded']=set(keys)
+        new=set(keys)
+        if new==row.get('direct_excluded',set()):return
+        row['direct_excluded']=new
+        row.pop('clean_state',None);row.pop('clean_signature',None)
         self.queue_filter.update_row(self._clean_job())
         self.refresh_table(self.table.currentRow() if selected is None else selected)
         self.configure_buttons()
         self.overlay()
         if self.dest and row.get('return') and row.get('registered'):
             try:self.save_row_review(row)
-            except (ValueError,OSError) as exc:self.say(f'本次选择有效，但无法保存复核：{exc}')
+            except (ValueError,OSError) as exc:
+                self.say(f'本次选择有效，但无法保存复核：{exc}');return
+        if row.get('restore_excluded_original'):
+            self._refresh_excluded_result(row)
 
     def start_direct_finish(self):
         row=self.current()
         if (not row or not self._is_white_return(row)
                 or self._task is not None or self.clean_repair_active()):return
-        if not (self._direct_eligible(row).keys()-row.get('direct_excluded',set())):
+        if (not row.get('imported_clean') and not row.get('restore_excluded_original')
+                and not (self._direct_eligible(row).keys()-row.get('direct_excluded',set()))):
             self.say('没有勾选回贴框，成品未改动。');return
+        if self._draw_kind=='translation_brush':self.end_draw()
         row['direct_unchecked']=True
         self.refresh_table(self.table.currentRow())
         state=self._current_clean(row)
         args=(state,) if state and state.get('direct') else (row['source'],row['return'],
               copy.deepcopy(row['registered']),copy.deepcopy(row['meta']),self._direct_edits(row))
         self.begin('clean_direct_finish',[(self._clean_job(),args)])
+
+    def _start_first_paste_restore(self,undo=False):
+        row=self.current()
+        button=self.undo_first_paste_btn if undo else self.restore_first_paste_btn
+        if not row or not button.isEnabled() or not self._can_navigate_pages() or self.studio._busy_running():return
+        from .gui_dialogs import confirm_action
+        if undo:
+            title='撤销恢复初次回贴'
+            detail=f'将 {row["source"].name} 恢复为上一次「恢复初次回贴」前的样子。若之后有新改动，不会覆盖。'
+        else:
+            title='恢复初次回贴'
+            detail=(f'仅处理 {row["source"].name}。恢复首次直接回贴时的译字区域、字形、位置、笔刷及成品；'
+                    '保留原图、导入译图、导入清底和检测/导出记录。没有匹配首次快照的旧项目将按原导出和当前配准输入重新生成默认回贴，'
+                    '不会伪称精确恢复历史结果。当前状态将备份，可撤销。')
+        if not confirm_action(self,title,detail,confirm_text='撤销恢复' if undo else '恢复本页'):return
+        if self.current() is not row or not self._can_navigate_pages():return
+        self.leave_live_ink();self.end_draw()
+        self.begin('undo_first_paste' if undo else 'restore_first_paste',[(self._clean_job(),(
+            row['source'],row['return'],copy.deepcopy(row['registered']),self.sfx_checkbox.isChecked()))])
+
+    def restore_first_paste(self):
+        self._start_first_paste_restore()
+
+    def undo_first_paste(self):
+        self._start_first_paste_restore(True)
+
+    def _batch_direct_skip_reason(self,row):
+        # Match the current-page direct workflow. Do not select by current
+        # page, by ordinary approval, or by the presence of an old result.
+        row=row or {}
+        if not (row.get('registered') and row.get('return')):return '尚未导入并配准译图'
+        if not self._is_white_return(row):return '不是白底译图回贴流程'
+        if not (row.get('meta') and row.get('export')):return '缺少透明导出或区域清单'
+        if row['meta'].get('workflow')=='unified_lama':return '属于中日替换流程'
+        if row.get('imported_clean_error'):return '清底图记录需检查'
+        if (not row.get('imported_clean') and not row.get('restore_excluded_original')
+                and not (self._direct_eligible(row).keys()-set(row.get('direct_excluded',set())))):
+            return '没有可回贴的框'
+        return None
+
+    def start_batch_direct_finish(self):
+        if self._task is not None or self.clean_repair_active() or self._project_context is not None:return
+        if not self.dest or not self.pages:return
+        if not self._can_navigate_pages():
+            self.say('当前译字位置正在保存；保存完成后再一键直接回贴全部页。');return
+        self.leave_live_ink()
+        jobs=[];skipped={}
+        for key,row in self.pages.items():
+            reason=self._batch_direct_skip_reason(row)
+            if reason is not None:
+                skipped[key]=reason
+                continue
+            cached=self._current_clean(row)
+            # Reuse only a current direct clean preview, never a reviewed preview.
+            if cached is not None and cached.get('direct') and row.get('direct_unchecked'):
+                args=(cached,)
+            else:
+                args=(row['source'],row['return'],copy.deepcopy(row['registered']),
+                      copy.deepcopy(row['meta']),self._direct_edits(row))
+            jobs.append((key,args))
+        if not jobs:
+            self.say('没有可直接回贴的页面；先导入并配准白底译图、准备透明导出。')
+            return
+        # Plan without changing persisted flags. Only a completed page is
+        # switched to direct mode; cancellation and failures leave flags alone.
+        self._batch_direct_run=dict(scheduled=[k for k,_ in jobs],skipped=skipped,
+                                    succeeded=[],failed={},review_errors={})
+        self.begin('batch_direct_finish',jobs)
+        if self._task is None:
+            self._batch_direct_run=None;return
+        for key,reason in skipped.items():
+            self.pages[key]['message']='全部直接回贴跳过：'+reason
+            self.paint_queue(key)
 
     def start_quick_clean(self):
         row=self.current()
@@ -3040,16 +3627,16 @@ class RoundtripPage(QWidget):
             self.clean_repair_btn.setText('修补清底 ▾')
             return
         method,shape,fill=session['tool']
-        tag={'lama':'LaMa ','lama_ctx':'LaMa 宽上下文 ','koharu_native':'Koharu 原生消除 ','solid':'纯色 ','paper':'渐变补底 ','quick_heal':'快速清底 '}[method]+{'brush':'笔刷','polygon':'多边形','rectangle':'矩形'}[shape]
+        tag={'lama':'LaMa ','lama_ctx':'LaMa 宽上下文 ','koharu_native':'Koharu 原生消除 ','solid':'纯色 ','paper':'渐变补底 ','quick_heal':'自适应清底 '}[method]+{'brush':'笔刷','polygon':'多边形','rectangle':'矩形'}[shape]
         self.clean_repair_btn.setText(tag+' ▾')
         self.clean_repair_label.setText(('自由修补中 · ' if free else '修复中 · ')+tag+(f' · 第 {self.table.currentRow()+1} 框' if not free and self.active_edit() else ''))
         self.clean_repair_btn.setEnabled(not busy)
-        for b in (self.upload_btn,self.add_action,self.folder_action,self.new_workspace_btn,self.workspace_open_btn,
-                  self.workspace_menu_btn,self.import_project_btn,self.remove_btn,self.focus_btn,
+        for b in (self.upload_btn,self.add_action,self.folder_action,self.new_workspace_btn,
+                  self.import_project_btn,self.remove_btn,self.focus_btn,
                   self.reset_page_btn,self.undo_reset_page_btn,
                   self.reopen_btn,self.detect_btn,self.batch_detect_btn,self.detect_clean_checkbox,self.manual_clean_btn,self.batch_clean_btn,
                   self.export_btn,self.batch_export_btn,self.add_export_btn,self.single_return_btn,
-                  self.guide_export_btn,self.guide_select_action,self.guide_batch_action,self.guide_open_action,
+                  self.guide_export_btn,self.guide_select_action,self.guide_batch_action,self.guide_all_action,self.guide_open_action,
                   self.return_btn,self.compose_btn,self.batch_compose_btn,self.auto_compose_btn,
                   self.ink_btn,self.clean_prepare_btn,self.clean_selected,self.clean_move_btn,self.clean_finish_btn,
                   self.direct_unchecked,
@@ -3059,6 +3646,19 @@ class RoundtripPage(QWidget):
                   self.next_review_btn,self.next_ink_btn,self.save_btn,self.sfx_checkbox):
             b.setEnabled(False)
 
+    def _clean_brush_width_changed(self,n):
+        self.settings.setValue('cleanBrushWidth',int(n))
+        if self._draw_kind=='cleanfix' and self.canvas.mode=='brush':
+            self.canvas.set_live_brush_width(n)
+
+    def _show_repair_section(self,key):
+        """Switch presentation only, never mutate the active edit or layer."""
+        scroll,_=self.repair_sections[key]
+        self.repair_stack.setCurrentWidget(scroll)
+        self.repair_section_buttons[key].setChecked(True)
+        self.repair_scroll=scroll
+        self.repair_section_key=key
+
     def _arm_clean_repair(self):
         session=self._clean_repair_session
         row=self.current()
@@ -3067,11 +3667,16 @@ class RoundtripPage(QWidget):
         e=self.active_edit()
         self._side_controls[1].setChecked(True)
         self.inspector_tabs.setCurrentIndex(self.clean_tools_tab)
+        self._show_repair_section('clean')
         self._draw_kind='cleanfix'
         shape=session['tool'][1]
         editable=bool(state and (session.get('free') or (e and e['id'] in state['prepared']['guards'])))
         self.canvas.set_mode(shape if editable else 'pan','clear')
-        self.brush_width.setVisible(editable and shape=='brush')
+        # The detector brush is a separate tool; re-arm the clean brush
+        # with its persistent size after every preview and worker completion.
+        self.brush_width.hide()
+        if editable and shape=='brush':
+            self.canvas.set_live_brush_width(self.clean_brush_width.value())
         self._sync_clean_repair_controls()
 
     def start_clean_draw(self,method,shape,*,free=False):
@@ -3080,17 +3685,19 @@ class RoundtripPage(QWidget):
         imported=row.get('imported_clean') or row.get('imported_clean_error')
         imported_paper=bool(imported and free and method=='paper')
         quick=bool(free and method=='quick_heal')
+        native_brush=bool(free and method=='koharu_native')
         direct_lama=bool(free and method in {'lama','lama_ctx'} and
                          (self._current_clean(row) or {}).get('direct'))
-        if imported and ((free and not imported_paper and not quick and not direct_lama) or method=='koharu_native'):
-            self.say('手动清底图只支持渐变自由补底，不会调用 Koharu。')
+        if imported and (free and not imported_paper and not quick and not direct_lama and not native_brush):
+            self.say('手动清底图支持自适应笔刷、渐变补底，以及已确认清底预览上的 LaMa/Koharu 修补。')
             return
         try:
             late=self._current_clean(row)
-            late_free=bool((quick and late) or imported_paper or (free and late and late.get('direct') and method in {'lama','lama_ctx'}))
+            late_free=bool((quick and late) or imported_paper or (native_brush and (imported or late))
+                           or (free and late and late.get('direct') and method in {'lama','lama_ctx'}))
             if late_free:
                 if not late:
-                    self.say('请先生成回贴清底预览，再圈选渐变底残影。')
+                    self.say('请先生成回贴清底预览，再使用自由清底笔刷。')
                     return
                 state=late
             elif free:
@@ -3206,9 +3813,14 @@ class RoundtripPage(QWidget):
         placed=bool(active and ((path and self._result_owner(row,path,active['id']) in self._result_boxes(row,path))
                 or (normal and (active['id'] in (state or {}).get('prepared',{}).get('placements',{})
                                or (row.get('output') and active.get('approved'))))))
-        allowed=self._task is None and placed and not self.clean_repair_active()
+        separate=bool(path and self._can_separate(row,active))
+        allowed=self._task is None and (placed or separate) and not self.clean_repair_active()
+        self.result_move_btn.setText('独立取字' if separate and not placed else '移动／缩放译字')
+        self.result_split_btn.setVisible(self.view.currentIndex()==3 and not self._reading_mode)
+        self.result_split_btn.setEnabled(separate)
         self.clean_move_btn.setEnabled(allowed)
-        self.result_move_btn.setVisible(self.view.currentIndex()==3 and not self._reading_mode)
+        # The shared move action is also usable before the first paste.
+        self.result_move_btn.setVisible(not self._reading_mode and (placed or separate or normal or self._is_white_return(row)))
         self.result_move_btn.setEnabled(allowed)
         output=self._edit_result_path(row)
         self.result_group_btn.setVisible(self.view.currentIndex()==3 and not self._reading_mode)
@@ -3277,16 +3889,25 @@ class RoundtripPage(QWidget):
             self.start_clean_finish()
             if self._task is None:self._live_initial_key=None
             return
-        key=self._result_owner(row,self._edit_result_path(row),edit['id'])
-        if key!=edit['id']:
-            idx=next((i for i,e in enumerate(row['edits']) if e['id']==key),None)
-            if idx is not None:self.table_pick_region(idx)
-        self._open_live_ink(row,key)
+        result=self._edit_result_path(row)
+        if self._shown_direct_result(row) and self._result_owner(row,result,edit['id']) not in self._result_boxes(row,result):
+            self.separate_donor(open_layout=True)
+            return
+        self._open_live_ink(row,self._result_owner(row,result,edit['id']))
 
     def _open_live_ink(self,row,key):
         if self._task is not None:return
         self._live_debounce.stop()
         output=self._edit_result_path(row)
+        if isinstance(key,str):key=self._result_owner(row,output,key)
+        if self._shown_direct_result(row) and row.get('imported_clean') and clean_preview.stale_full_sheet(self.dest,output):
+            # Update only the current result, using the exact same registered
+            # translation and clear plate. An old archive is still viewable.
+            self._direct_reopen_key=key
+            row.pop('clean_state',None);row.pop('clean_signature',None)
+            self.start_direct_finish()
+            if self._task is None:self._direct_reopen_key=None
+            return
         if self._live_ink and self._live_ink['dst']==output:
             state=self._live_ink
             if key==state.get('member_keys',state['key']):
@@ -3298,6 +3919,9 @@ class RoundtripPage(QWidget):
         state=self._live_ink
         if state and (state.get('direct') or state.get('free_placement')):
             h,w=state['frame'].shape[:2]
+            if state.get('free_placement'):
+                from .roundtrip_white_layer import MAX_PASTE_OFFSET
+                w=h=MAX_PASTE_OFFSET
             for spin,span in ((self.live_x,w),(self.live_y,h)):
                 previous=spin.blockSignals(True);spin.setRange(-span,span);spin.blockSignals(previous)
         else:
@@ -3312,14 +3936,15 @@ class RoundtripPage(QWidget):
             self._live_debounce.start()
             self._sync_page_navigation()
 
-    def apply_live_ink(self,*,snap=False):
+    def apply_live_ink(self,*,snap=False,restore_order=None):
         state=self._live_ink
         if state is None or self._task is not None or self.view.currentIndex()!=3:return
         offset=[self.live_x.value(),self.live_y.value()];scale=self.live_scale.value()
-        if offset==state['offset'] and scale==state['scale']:
+        if offset==state['offset'] and scale==state['scale'] and restore_order is None:
             self._sync_page_navigation()
             return
         self.live_status.setText('正在更新组合…' if state.get('members') else '正在更新本框…')
+        if restore_order is not None:state=dict(state,_restore_layer_order=restore_order)
         self.begin('live_ink_apply',[(self._clean_job(),(state,offset,scale,snap))])
 
     def leave_live_ink(self):
@@ -3331,11 +3956,11 @@ class RoundtripPage(QWidget):
 
     def undo_live_ink(self):
         if not self._live_history or self._task is not None:return
-        offset,scale=self._live_history[-1]
+        offset,scale,order=self._live_history[-1]
         self._live_debounce.stop()
         self._live_undo_pending=True
         self._set_live_controls(*offset,scale)
-        self.apply_live_ink()
+        self.apply_live_ink(restore_order=order)
         if self._task is None:self._live_undo_pending=False
 
     def focus_live_ink(self):
@@ -3386,10 +4011,18 @@ class RoundtripPage(QWidget):
         self.overlay()
 
     def open_layout_at_row(self,index):
+        if self._style_batch_on():return
         if self.view.currentIndex()!=3 or self._task is not None:return
         self.table_pick_region(index)
         self._sync_move_ink_button()
         self.move_clean_ink()
+
+    def pick_overlapping_region(self,index):
+        if self._style_batch_on():
+            self._toggle_style_batch_index(index);return
+        # Alt/Option selects without toggling the direct include checkbox.
+        self.table_pick_region(index)
+        self.live_pick_cell(index,0)
 
     def live_pick_cell(self,_row,_column):
         if self.view.currentIndex()!=3 or self._task is not None or not self._live_ink:return
@@ -3398,8 +4031,79 @@ class RoundtripPage(QWidget):
             row=self.current()
             if edit['id'] in self._result_boxes(row,self._edit_result_path(row)):
                 self._open_live_ink(row,edit['id'])
+            else:self.leave_live_ink()
+
+    def _style_batch_on(self):
+        return bool(getattr(self,'style_multi_check',None) and self.style_multi_check.isChecked())
+
+    def _style_batch_available(self,row):
+        return bool(row and self._project_context is None and self._is_white_return(row) and not self.clean_repair_active())
+
+    def _style_batch_members(self,row=None):
+        row=row if row is not None else self.current()
+        if not self._style_batch_on() or row is None or self._style_batch_row is not row:return []
+        excluded=set(row.get('direct_excluded',set()))
+        return [e for e in row.get('edits',[]) if e['id'] in self._style_batch_ids
+                and not e.get('whole_area') and not e.get('no_paste') and e['id'] not in excluded]
+
+    def _style_batch_indices(self):
+        row=self.current()
+        chosen={e['id'] for e in self._style_batch_members(row)}
+        return tuple(i for i,e in enumerate((row or {}).get('edits',[])) if e['id'] in chosen)
+
+    def _paint_style_batch_table(self):
+        selected=set(self._style_batch_indices())
+        old=self.table.blockSignals(True)
+        try:
+            for i in range(self.table.rowCount()):
+                it=self.table.item(i,1)
+                if it is None:continue
+                name=it.text()
+                if name.startswith('✓ 批量 '):name=name[5:]
+                if i in selected:
+                    it.setText('✓ 批量 '+name)
+                    it.setBackground(QBrush(QColor('#b7e5dc')))
+                else:
+                    it.setText(name);it.setBackground(QBrush())
+        finally:self.table.blockSignals(old)
+
+    def _clear_style_batch(self):
+        self._style_batch_ids.clear();self._style_batch_draft.clear()
+        self._paint_style_batch_table();self._sync_ink_fill();self.overlay()
+
+    def _toggle_style_batch(self,on):
+        # Never let a selection gesture mutate include checkboxes or live
+        # positioning. This mode has temporary page-local IDs only.
+        self._style_batch_row=self.current() if on else None
+        self._style_batch_ids.clear();self._style_batch_draft.clear()
+        if on:
+            self.leave_live_ink();self.end_draw()
+            self.canvas.set_mode('pan')
+        self._paint_style_batch_table();self._sync_ink_fill();self.overlay()
+        self.say('多选修图：点击多个框，然后点击样式按钮；下拉和宽度先暂存，最后点击应用。' if on else '已恢复单框修图。')
+
+    def _toggle_style_batch_index(self,index):
+        row=self.current()
+        if not self._style_batch_on() or self._task is not None or not self._style_batch_available(row):return
+        if not 0<=index<len(row.get('edits',[])):return
+        if self._style_batch_row is not row:
+            self._style_batch_row=row;self._style_batch_ids.clear();self._style_batch_draft.clear()
+        item=row['edits'][index];key=item['id']
+        if item.get('whole_area') or item.get('no_paste') or key in row.get('direct_excluded',set()):
+            self.say('此框已排除或不是独立译字，未选中。');return
+        if key in self._style_batch_ids:self._style_batch_ids.remove(key)
+        else:self._style_batch_ids.add(key)
+        self.table_pick_region(index)
+        self._paint_style_batch_table();self._sync_ink_fill();self.overlay()
+
+    def _style_table_clicked(self,row,column):
+        if self._style_batch_on():
+            self._toggle_style_batch_index(row);return
+        self.live_pick_cell(row,column)
 
     def canvas_pick_region(self,index):
+        if self._style_batch_on():
+            self._toggle_style_batch_index(index);return
         row=self.current() or {}
         if self.view.currentIndex()==2 and row.get('direct_unchecked') and 0<=index<len(row.get('edits',[])):
             key=row['edits'][index]['id']
@@ -3444,13 +4148,31 @@ class RoundtripPage(QWidget):
         if not (donor and row.get('registered') and row.get('meta') and row.get('edits')):
             self.say('先核验配准并准备当前页的文字框。');return
         key=self.book.currentItem().data(ITEM_ROLE)
-        self.begin('extract_ink',[(key,(row['source'],donor,copy.deepcopy(row['registered']),
-                                       copy.deepcopy(row['meta']),copy.deepcopy(row['edits'])))])
+        args=(row['source'],donor,copy.deepcopy(row['registered']),
+              copy.deepcopy(row['meta']),copy.deepcopy(row['edits']))
+        result=self._shown_direct_result(row) if self.view.currentIndex()==3 else None
+        if result:
+            from .roundtrip_layer_archive import archive_path
+            if archive_path(self.dest,Path(result)).is_file():
+                args+=(result,sha(Path(result)))
+        self.begin('extract_ink',[(key,args)])
 
     @staticmethod
     def _ink_current(row):
         if not row or not row.get('ink_signature'):return None
         from .roundtrip_ink_export import preview_signature
+        saved=row.get('ink_result_sha256')
+        if saved:
+            dst=row.get('direct_output')
+            if not dst or not Path(dst).is_file() or row.get('direct_output_signature')!=clean_preview.ui_signature(row):return None
+            dst=Path(dst)
+            stat=dst.stat()
+            token=(str(dst),stat.st_mtime_ns,stat.st_ctime_ns,stat.st_size)
+            stamp=row.get('_ink_result_stat')
+            if stamp is None or stamp[0]!=token:
+                stamp=(token,sha(dst))
+                row['_ink_result_stat']=stamp
+            if stamp[1]!=saved:return None
         return row if row['ink_signature']==preview_signature(row.get('registered') or {},row.get('edits',[])) else None
 
     def next_ink_review(self):
@@ -3582,6 +4304,9 @@ class RoundtripPage(QWidget):
             import uuid
             for _,(_,meta) in jobs:meta['export_revision']=uuid.uuid4().hex
         self._mode=mode;self._ok=self._failed=0
+        if mode=='guide_refresh_all':
+            self._guide_replaced=0
+            self._guide_refresh_total=len(jobs)
         if mode=='restore_workspace':self._restore_tally={}
         self._last_error=''; self.bar.setRange(0,len(jobs));self.bar.setValue(0)
         self.end_draw()
@@ -3607,6 +4332,24 @@ class RoundtripPage(QWidget):
             if row is self.current():
                 self._show_restored_view()
                 self.page_changed()
+        elif self._mode in {'restore_first_paste','undo_first_paste'}:
+            update=val['first_paste_restore']
+            self._first_paste_feedback=update['method']
+            if not update.get('unchanged'):
+                # Replace the in-memory review, not merely update it. In
+                # particular absent brushes/positions must remain absent.
+                item,source=row['item'],row['source']
+                reset_backup=row.get('reset_page_backup')
+                row.clear();row.update(update['row'],item=item,source=source)
+                if reset_backup:row['reset_page_backup']=reset_backup
+                row['message']='已撤销恢复' if update['method']=='undo' else '已恢复初次回贴'
+            else:self._first_paste_feedback='unchanged'
+            self._loaded_preview_paths=None
+            self.canvas._preview_cache.clear()
+            self._brush_preview_ram=None
+            self._result_brush_cache={}
+            self._area_proposal=()
+            self.paint_queue(key)
         elif self._mode in {'original_restore_apply','original_restore_undo'}:
             row['original_restore_feedback']=val['restore_original']
             row.pop('_visible_layout_boxes',None)
@@ -3615,15 +4358,27 @@ class RoundtripPage(QWidget):
         elif self._mode=='live_scope_apply':
             update=val['live_scope']
             edit=next(e for e in row['edits'] if e['id']==update['edit']['id'])
+            if self._scope_changes_donor and 'split_ink_mask' not in update['edit']:
+                edit.pop('split_ink_mask',None)
             edit.update(update['edit'])
+            for grouped_edit in update.get('group_edits',[]):
+                target=next((e for e in row['edits'] if e['id']==grouped_edit['id']),None)
+                if target is not None:target.update(grouped_edit)
+            if update.get('frame_reset'):
+                if update.get('result_brush'):row['result_brush']=copy.deepcopy(update['result_brush'])
+                else:row.pop('result_brush',None)
             if update['direct'] and row.get('direct_output'):
                 row['direct_output_signature']=clean_preview.ui_signature(row)
             for field in ('clean_state','clean_signature','_visible_layout_boxes'):
                 row.pop(field,None)
-            row['message']='已更新本框 · 未重新清底'
+            self._scope_frame_reset=bool(update.get('frame_reset'))
+            row['message']='已初始化本框 · 未重新清底' if self._scope_frame_reset else '已更新本框 · 未重新清底'
             self._scope_fill_unavailable=update['white_fill_unavailable']
             self._scope_fill_owner=edit['id'] if update.get('redirected_from') else None
             self._scope_new_ink=update.get('inserted',False)
+            self._scope_batch_count=update.get('batch_count',0)
+            self._scope_batch_unavailable=update.get('batch_fill_unavailable',[])
+            self._scope_full_sheet=update.get('full_sheet_scope',False)
             if self._scope_new_ink:
                 feedback=row.get('direct_feedback') or {}
                 feedback.get('pending',{}).pop(edit['id'],None)
@@ -3638,10 +4393,17 @@ class RoundtripPage(QWidget):
             elif self._live_undo_pending:
                 if self._live_history:self._live_history.pop()
             elif previous:
-                self._live_history=(self._live_history+[(previous['offset'],previous['scale'])])[-12:]
+                self._live_history=(self._live_history+[(previous['offset'],previous['scale'],previous.get('stack_order'))])[-12:]
             self._live_undo_pending=False
             self._live_ink=state if row is self.current() else None
             if self._mode=='live_ink_apply':
+                # Old result brush paths are anchored on the original glyph
+                # placement on first movement. Persist the new payload in UI
+                # too, otherwise the next operation could overwrite anchors.
+                if state.get('direct') and state.get('record') is not None:
+                    if state['record'].get('result_brush'):row['result_brush']=copy.deepcopy(state['record']['result_brush'])
+                    else:row.pop('result_brush',None)
+                    if row.get('direct_output'):row['direct_output_signature']=clean_preview.ui_signature(row)
                 for e in row['edits']:
                     offsets=state.get('member_offsets')
                     if not state.get('direct') and offsets and e['id'] in offsets:
@@ -3654,19 +4416,35 @@ class RoundtripPage(QWidget):
                 row['message']='译字已就地更新'
                 self.paint_queue(key)
             self._set_live_controls(*state['offset'],state['scale'])
-        elif self._mode=='clean_direct_finish' or (self._mode=='batch_layered_finish' and 'direct_output' in val):
+        elif self._mode in {'clean_direct_finish','batch_direct_finish'} or (self._mode=='batch_layered_finish' and 'direct_output' in val):
+            batch=self._batch_direct_run if self._mode=='batch_direct_finish' else None
+            if batch is not None:
+                row['direct_unchecked']=True
+                row.pop('_visible_layout_boxes',None)
+                batch['succeeded'].append(key)
+            first_direct=val.pop('first_direct',False)
             row.update(val)
             row['direct_output_signature']=clean_preview.ui_signature(row)
             feedback=val.get('direct_feedback') or {}
             skipped=len(set(feedback.get('pending',{}))|set(feedback.get('blank',[])))
-            row['message']='已另存直接回贴 · 未逐框核验'
+            row['message']='已整页回贴 · 以译图位置为准' if feedback.get('full_sheet') else '已另存直接回贴 · 未逐框核验'
             if skipped:row['message']+=f' · {skipped} 框未贴'
             elif feedback.get('no_erase'):row['message']+=f" · {len(feedback['no_erase'])} 框未确认清字"
             try:self.save_row_review(row)
-            except (ValueError,OSError) as exc:row['message']+=f' · 复核未保存：{exc}'
+            except (ValueError,OSError) as exc:
+                row['message']+=' · 复核未保存：'+str(exc)
+                if batch is not None:batch['review_errors'][key]=str(exc)
+            else:
+                if first_direct:
+                    try:
+                        from .roundtrip_first_paste import capture_initial
+                        capture_initial(self.dest,row['source'],row['return'],row['registered'])
+                    except (ValueError,OSError,KeyError,TypeError) as exc:
+                        row['message']+=' · 首次恢复点未保存：'+str(exc)
             self.paint_queue(key)
-        elif self._mode=='guide_export':
+        elif self._mode in {'guide_export','guide_refresh_all'}:
             row.update(val)
+            if self._mode=='guide_refresh_all':self._guide_replaced+=int(val['guide_replaced'])
         elif 'imported_clean' in val:
             row.update(val)
             row.pop('imported_clean_error',None)
@@ -3790,6 +4568,8 @@ class RoundtripPage(QWidget):
                         edit.pop('no_paste',None)
                         edit.pop('auto_covered',None)
                         edit.pop('layered_issue',None)
+                        edit.pop('split_ink_mask',None)
+                        edit.pop('split_anchor_xy',None)
                         if layered:
                             edit['kind']='layered_ink'
                             for field in ('whole_area','whole_area_scope','auto_group'):
@@ -3823,6 +4603,11 @@ class RoundtripPage(QWidget):
 
     def fail_one(self,key,why):
         self._failed+=1;self._last_error=why
+        if self._mode=='batch_direct_finish' and self._batch_direct_run is not None:
+            self._batch_direct_run['failed'][key]=why
+        if self._mode=='guide_refresh_all':
+            self._last_error=f'{key}：{why}'
+            return
         if self._mode=='import_clean' and getattr(self,'_clean_batch',False):
             self._clean_batch_issues.append(f'{key}：{why}')
         if self._mode=='align' and (batch:=getattr(self,'_return_batch',None)):
@@ -3838,7 +4623,8 @@ class RoundtripPage(QWidget):
     def ended(self):
         t=self._task
         if t is None:return
-        cancelled=t.isInterruptionRequested()
+        cancelled=t.isInterruptionRequested() or bool(
+            self._mode=='batch_direct_finish' and (self._batch_direct_run or {}).get('stop_requested'))
         self._task=None;t.deleteLater()
         if self._mode=='restore_workspace':
             if cancelled:
@@ -3847,11 +4633,35 @@ class RoundtripPage(QWidget):
                         row['message']='读取已暂停 · 可重新读取'
                         row['needs_restore']=True
                         self.paint_queue(key)
+            queued,self._queued_workspace=self._queued_workspace,None
+            if queued is not None:
+                # The old QThread has delivered all of its signals. Only now
+                # swap the queue; equal page names cannot take callbacks from it.
+                try:
+                    self.open_portable_workspace(queued)
+                    return
+                except (ValueError,OSError) as exc:
+                    self.page_changed()
+                    self.say('未切换工作区：'+str(exc))
+                    return
             counts=self._restore_tally
             self.page_changed()
             self.say(f"工作区 {len(self.pages)} 页 · 已载入 {counts.get('found',0)} 页 · 草稿 {counts.get('draft',0)} 页 · 待检测 {counts.get('ready',0)} 页"+
                      (f" · {counts.get('invalid',0)+self._failed} 页记录需检查" if counts.get('invalid',0) or self._failed else '')+
                      (' · 已暂停，重新读取可继续。' if cancelled else '。'))
+            return
+        if self._mode in {'restore_first_paste','undo_first_paste'}:
+            if self._ok:
+                self._show_restored_view()
+                self.page_changed()
+                method=getattr(self,'_first_paste_feedback','')
+                self.say({'undo':'已撤销恢复，上一版回贴及复核记录已恢复。',
+                          'initial':'已精确恢复本页初次回贴；可点「撤销恢复」。',
+                          'rebuilt':'旧项目无匹配首次快照，已按原导出与当前配准输入重新生成默认回贴；可撤销。',
+                          'unchanged':'本页已处于初始回贴状态，无需恢复。'}.get(method,'本页已恢复。'))
+            else:
+                self.configure_buttons()
+                self.say('未恢复本页：'+(self._last_error or '已停止。'))
             return
         if self._mode=='live_scope_apply':
             if self._ok:
@@ -3861,10 +4671,15 @@ class RoundtripPage(QWidget):
                 row=self.current()
                 if owner and row:
                     index=next((i for i,e in enumerate(row['edits']) if e['id']==owner),index)
-                self.view.setCurrentIndex(3)
+                donor_changed=getattr(self,'_scope_changes_donor',False)
+                self.view.setCurrentIndex(3 if donor_changed else getattr(self,'_scope_requested_view',4))
                 self.refresh_table(index)
                 self.preview()
-                self.say('已把漏贴的译字补进结果图。清底不变，旧字残留需另修。'
+                self.say('已初始化本框的译字样式、位置及大小；其它框、清底与笔刷不变。' if getattr(self,'_scope_frame_reset',False) else (f'已统一处理 {self._scope_batch_count} 框，各字层独立保留。' + (f' {len(self._scope_batch_unavailable)} 框未找到可填白芯。' if self._scope_batch_unavailable else ''))
+                         if getattr(self,'_scope_batch_count',0) else
+                         '已更新取字范围并返回结果图。整页译字仍完整显示，清底不变。'
+                         if donor_changed and getattr(self,'_scope_full_sheet',False) else
+                         '已把漏贴的译字补进结果图。清底不变，旧字残留需另修。'
                          if getattr(self,'_scope_new_ink',False) else
                          '已更新字形。没有找到可安全填白的封闭内芯；如果是框裁断的笔画，请先扩大取字范围。'
                          if getattr(self,'_scope_fill_unavailable',False)
@@ -3887,6 +4702,7 @@ class RoundtripPage(QWidget):
                 if self._mode=='live_ink_open':
                     self._side_controls[1].setChecked(True)
                     self.inspector_tabs.setCurrentIndex(self.clean_tools_tab)
+                    self._show_repair_section('placement')
                     self.focus_live_ink()
                 if state.get('snapped_from') is not None:
                     self.live_status.setText('已微调拖放位置（≤3 px），避开相邻译字；位置已保存。')
@@ -3914,8 +4730,16 @@ class RoundtripPage(QWidget):
             if self._ok and self.current() and self.current().get('output'):
                 self._open_live_ink(self.current(),key)
                 return
-        if self._ok and not (self._mode=='guide_export' and self._guide_batch) and (self._mode!='import_clean' or (self.current() or {}).get('imported_clean')) and (self._mode not in {'native_clean','detect_clean_again'} or self._early_path(self.current())):
-            self.view.setCurrentIndex({'detect':6 if self._early_path(self.current()) else 0,'detect_clean_again':6,'native_clean':6,'import_clean':6,'export':1,'guide_export':1,'align':2,'compose':3,'pair_prepare':2,'pair_detect':0,'pair_single':7,'auto_compose':6 if self._current_clean(self.current()) else 3,'clean_prepare':6,'clean_repair':6,'clean_undo':6,'clean_finish':3,'clean_direct_finish':3,'batch_layered_finish':3,'extract_ink':4 if (self._ink_current(self.current()) or {}).get('ink_preview') else 2,'pair_quick':7 if (self.current() or {}).get('quick_output') else 0}[self._mode])
+        if self._ok and self._mode=='batch_direct_finish' and not self._result_preview_path(self.current()):
+            successes=(self._batch_direct_run or {}).get('succeeded',[])
+            if successes and successes[0] in self.pages:
+                self.book.setCurrentItem(self.pages[successes[0]]['item'])
+        if self._ok and self._mode!='guide_refresh_all' and not (self._mode=='guide_export' and self._guide_batch) and (self._mode!='import_clean' or (self.current() or {}).get('imported_clean')) and (self._mode not in {'native_clean','detect_clean_again'} or self._early_path(self.current())):
+            self.view.setCurrentIndex({'detect':6 if self._early_path(self.current()) else 0,'detect_clean_again':6,'native_clean':6,'import_clean':6,'export':1,'guide_export':1,'align':2,'compose':3,'pair_prepare':2,'pair_detect':0,'pair_single':7,'auto_compose':6 if self._current_clean(self.current()) else 3,'clean_prepare':6,'clean_repair':6,'clean_undo':6,'clean_finish':3,'clean_direct_finish':3,'batch_direct_finish':3,'batch_layered_finish':3,'extract_ink':4 if (self._ink_current(self.current()) or {}).get('ink_preview') else 2,'pair_quick':7 if (self.current() or {}).get('quick_output') else 0}[self._mode])
+        exclude_view=getattr(self,'_exclude_refresh_view',None)
+        if self._mode=='clean_direct_finish' and exclude_view is not None:
+            self._exclude_refresh_view=None
+            self.view.setCurrentIndex(exclude_view)
         pending_quick=getattr(self,'_quick_after_prepare',None)
         if self._mode=='clean_prepare' and pending_quick is not None:
             self._quick_after_prepare=None
@@ -3931,9 +4755,17 @@ class RoundtripPage(QWidget):
             status=('未改变清底：'+self._last_error if self._failed else '已停止本次操作' if cancelled
                     else '已撤销上一次修复' if self._mode=='clean_undo'
                     else '已修补本次范围'+('，框外已自动避开' if action.get('clipped_pixels') else ''))
+            if self._ok and self._mode=='clean_repair' and action.get('brush_quality'):
+                backend=action['brush_quality']['backend']
+                quality={'verified-flat':'已核验纯色补底','verified-gradient':'已核验连续渐变补底',
+                         'verified-repeat':'已核验同相纹理补底','lama-manga':'LaMa 宽上下文清底'}.get(backend,backend)
+                status+='（'+quality+'，非涂抹区域不变）'
             self.say(status+'。可继续修补，完成后点「确认修复」。')
             return
-        self.page_changed()
+        if self._mode=='guide_refresh_all':
+            self.configure_buttons()
+        else:
+            self.page_changed()
         suffix=f'。最近一项：{self._last_error}' if self._failed else ''
         if self._mode=='detect':
             row=self.current() or {}
@@ -3981,6 +4813,11 @@ class RoundtripPage(QWidget):
             if self._ok:
                 self.say(f"字层预览：{n.get('extracted',0)} 框已提取 · {n.get('review',0)} 框待查 · {n.get('skipped',0)} 框跳过。未清字、未覆盖成品。")
             else:self.say(('已停止。' if cancelled else '未生成字层。')+suffix)
+        elif self._mode=='guide_refresh_all':
+            remaining=self._guide_refresh_total-self._ok-self._failed
+            self.say(f"批量白底图{'已停止' if cancelled else '导出完成'}：新增 {self._ok-self._guide_replaced} 页"
+                     f' · 覆盖 {self._guide_replaced} 页 · 失败 {self._failed} 页 · 未处理 {remaining} 页。'
+                     + (f'最近错误：{self._last_error}' if self._failed else '透明图和回贴结果未改动。'))
         elif self._mode=='guide_export':
             if self._guide_batch:
                 skipped=self._guide_batch_skipped
@@ -4030,6 +4867,8 @@ class RoundtripPage(QWidget):
                     self.say('已核验同页配准，但逐框复核未通过。可调整取字范围，或点「保留配准，改用直接回贴」'+(suffix or '。'))
                 else:self.say('未更新清底预览'+suffix)
         elif self._mode=='clean_direct_finish':
+            if self._ok:self._pending_separation=None
+            else:self._rollback_separation()
             detail=''
             if self._ok:
                 feedback=(self.current() or {}).get('direct_feedback') or {}
@@ -4041,6 +4880,26 @@ class RoundtripPage(QWidget):
                 if feedback.get('no_erase'):
                     detail+=f" {len(feedback['no_erase'])} 框没有已确认的清字范围，请检查旧字。"
             self.say(('直接回贴已另存，未改动审核成品或原图。'+detail if self._ok else '未生成直接回贴成品。')+suffix)
+            split_pending=getattr(self,'_direct_split_after_rebuild',None)
+            self._direct_split_after_rebuild=None
+            if split_pending and self._ok:
+                witness,key,axis,percent=split_pending
+                def continue_split():
+                    if self.current() is not witness:return
+                    idx=next((i for i,e in enumerate(witness['edits']) if e['id']==key),None)
+                    if idx is not None:
+                        self.table_pick_region(idx)
+                        self.split_box(axis,percent)
+                QTimer.singleShot(0,continue_split)
+            reopen=getattr(self,'_direct_reopen_key',None)
+            self._direct_reopen_key=None
+            row=self.current()
+            if reopen and self._ok and row:
+                result=self._shown_direct_result(row)
+                if result and all(k in self._result_boxes(row,result) for k in (reopen if isinstance(reopen,tuple) else (reopen,))):
+                    QTimer.singleShot(0,lambda r=row,k=reopen:self._open_live_ink(r,k) if self.current() is r else None)
+                else:
+                    self.say('这两个框没有各自独立的译字。请选择实际文字框，或用「分框」手动切开；不会复制相邻框的字。')
         elif self._mode=='clean_finish':
             self.say(('已按核对的清底图回贴。' if self._ok else '未生成新成品')+suffix)
         elif self._mode=='auto_compose':
@@ -4062,6 +4921,18 @@ class RoundtripPage(QWidget):
                 self.say(f'一键回贴完成：已贴回 {max(0,group_count-unchanged)} 区，疑似重复 {covered} 框未再贴，待核对 {n} 框。'
                          +detail+('框外内容未自动贴回。' if spill else ''))
             else:self.say(('已停止；未改动原图。' if cancelled else '一键回贴未生成新成品。')+suffix)
+        elif self._mode=='batch_direct_finish':
+            report=self._batch_direct_run or {}
+            self._batch_direct_run=None
+            report['pending']=[key for key in report.get('scheduled',[])
+                               if key not in report.get('succeeded',[]) and key not in report.get('failed',{})]
+            # Qt may clear the interruption flag once QThread has finished;
+            # keep the explicit UI stop request and any unconsumed jobs.
+            report['cancelled']=bool(cancelled or report['pending'])
+            self._last_direct_batch_report=report
+            self.say(f"{'全部直接回贴已停止' if report['cancelled'] else '全部直接回贴完成'}：{self._ok} 页生成或更新成品，{self._failed} 页失败，{len(report.get('skipped',{}))} 页缺少条件跳过，{len(report['pending'])} 页未处理。"
+                     +(f" {len(report.get('review_errors',{}))} 页成品已写入但复核保存失败。" if report.get('review_errors') else '')
+                     +'跳过/失败原因见页面列表，原图不变。')
         elif self._mode=='batch_layered_finish':
             self.say(f"{'已停止' if cancelled else '批量回贴完成'}：{self._ok} 页生成成品，{self._failed} 页需处理。"
                      '失败页原因见左侧队列；直接回贴仍需抽查遗漏。'+suffix)
@@ -4075,8 +4946,9 @@ class RoundtripPage(QWidget):
             self.say(f"{'已停止' if cancelled else '本批完成'}：{self._ok} 页通过，{self._failed} 页待处理{suffix}")
 
     def stop(self):
-        if self._mode=='restore_workspace' and self._task is not None:return
         if self._task is not None:
+            if self._mode=='batch_direct_finish' and self._batch_direct_run is not None:
+                self._batch_direct_run['stop_requested']=True
             self._task.requestInterruption();self.say('等待当前页完成，再停下其余处理。')
 
     def stop_for_close(self):
@@ -4085,7 +4957,33 @@ class RoundtripPage(QWidget):
         if self._task is None:return True
         self.stop();return False
 
+    def _remember_current_page(self):
+        row=self.current()
+        if not row or not self.dest:return
+        source=Path(row['source'])
+        if self._project_context is not None:
+            # Managed CN/JP review uses the same cursor as the page manager.
+            manager=getattr(self.studio,'project_workspace_manager',None)
+            if manager and manager.active_project and manager.output_dir:
+                from .studio_state import TEXT_LAYER_REPLACE
+                if self._project_context==(manager.output_dir/TEXT_LAYER_REPLACE).resolve():
+                    for i,pair in enumerate(self.studio.state.pairs):
+                        if Path(pair.target_path).resolve()==source.resolve():
+                            self.studio.remember_selected_page(i)
+                            break
+            return
+        cursor=(self.dest,source,self.book.currentRow())
+        if cursor==self._saved_page_cursor:return
+        try:
+            ws.remember_page(self.dest,source)
+            self._saved_page_cursor=cursor
+        except (ValueError,OSError) as exc:
+            self.studio.statusBar().showMessage('上次所在页保存失败：'+str(exc),5000)
+
     def page_changed(self,*_):
+        if getattr(self,'_style_batch_row',None) is not self.current():
+            self._style_batch_ids.clear();self._style_batch_draft.clear()
+            self._style_batch_row=self.current() if self._style_batch_on() else None
         if self._live_ink and self._edit_result_path(self.current())!=self._live_ink['dst']:
             self._live_debounce.stop();self._live_ink=None;self._live_history=[]
         if self.clean_repair_active():
@@ -4097,6 +4995,7 @@ class RoundtripPage(QWidget):
             self.preview()
             self._arm_clean_repair()
             return
+        self._remember_current_page()
         selected=0
         source=(self.current() or {}).get('source')
         if source is not None and source==getattr(self,'_region_page_context',None):
@@ -4122,9 +5021,28 @@ class RoundtripPage(QWidget):
     def _sync_page_navigation(self):
         count,index=self.book.count(),self.book.currentRow()
         ready=self._can_navigate_pages() and count>0
+        self.focus_btn.setEnabled(ready)
         self.jump_page_btn.setEnabled(ready)
         self.previous_page_btn.setEnabled(ready and index>0)
         self.next_page_btn.setEnabled(ready and index<count-1)
+        if hasattr(self,'reader_page_number'):
+            cursor=(index+1,count)
+            # Avoid resetting an in-progress text edit on unrelated preview
+            # refreshes. A real page/queue change always changes the display.
+            if self._reader_cursor_state!=cursor:
+                self.reader_page_number.set_page(*cursor)
+                self._reader_cursor_state=cursor
+            self.reader_page_number.setEnabled(ready and self._reading_mode)
+            self.reader_jump_btn.setEnabled(ready and self._reading_mode)
+            self.reader_name_jump_btn.setEnabled(ready and self._reading_mode)
+
+    def _jump_reader_page(self,page):
+        if self._reading_mode and self._can_navigate_pages() and 1<=page<=self.book.count():
+            self.book.setCurrentRow(page-1)
+        # Restore canonical number on blocked navigation or same-page input.
+        self._reader_cursor_state=None
+        self._sync_page_navigation()
+        self.canvas.setFocus()
 
     def turn_page(self,step):
         if not self._can_navigate_pages():return False
@@ -4184,6 +5102,43 @@ class RoundtripPage(QWidget):
         if box.exec()==QDialog.DialogCode.Accepted and self._can_navigate_pages() and target is not None:
             self.book.setCurrentRow(target)
 
+    def _layout_reader_navigation(self, reading):
+        self.canvas.reading_mode=reading
+        self.reader_header.setVisible(reading)
+        self._reader_cursor_state=None
+        self.canvas._reader_wheel.reset()
+        prev,next_=self.previous_page_btn,self.next_page_btn
+        if reading:
+            # Move the SAME exit control to the reading header; the editor
+            # rail (including destructive restore tools) is not available
+            # in read-only mode.
+            self._editor_nav_layout.removeWidget(self.focus_btn)
+            self.focus_btn.setText('退出阅读');self.focus_btn.setFixedSize(90,34)
+            self.focus_btn.setAccessibleName('退出阅读模式')
+            self._reader_header_layout.addWidget(self.focus_btn)
+            self._editor_nav_panel.hide()
+            self.focus_btn.show()
+            for button,label in ((prev,'← 上一页'),(next_,'下一页 →')):
+                self._editor_nav_layout.removeWidget(button)
+                button.setText(label)
+                button.setFixedSize(78,50)
+            self._reader_nav_layout.insertWidget(1,prev,0,Qt.AlignmentFlag.AlignVCenter)
+            self._reader_nav_layout.addWidget(next_,0,Qt.AlignmentFlag.AlignVCenter)
+            self.canvas.setAccessibleDescription('滚轮向上上一页，向下下一页；Ctrl/Command+滚轮缩放。')
+        else:
+            self._reader_header_layout.removeWidget(self.focus_btn)
+            self.focus_btn.setText('阅\n读\n模\n式');self.focus_btn.setFixedSize(48,78)
+            self.focus_btn.setAccessibleName('阅读模式')
+            self._editor_nav_layout.insertWidget(0,self.focus_btn)
+            self._editor_nav_panel.show();self.focus_btn.show()
+            for index,button,label in ((2,prev,'上\n一\n页'),(3,next_,'下\n一\n页')):
+                self._reader_nav_layout.removeWidget(button)
+                button.setText(label)
+                button.setFixedSize(48,66)
+                self._editor_nav_layout.insertWidget(index,button)
+            self.canvas.setAccessibleDescription('滚轮缩放；大于视口时可拖动。整页保留全部内容，铺满保持比例但可能只显示局部。')
+        self._sync_page_navigation()
+
     def toggle_focus(self):
         if not self._reading_mode:
             if not self._can_navigate_pages():
@@ -4193,46 +5148,101 @@ class RoundtripPage(QWidget):
             self._focus_snapshot=([b.isChecked() for b in self._side_controls],
                                   self.tools_btn.isChecked(),self.view.currentIndex())
             self._reading_mode=True
+            self._layout_reader_navigation(True)
             self.focus_btn.setChecked(True)
             self.tools_btn.setChecked(False)
             for b in self._side_controls:b.setChecked(False)
             self.end_draw()
             for button in (*self.canvas_tools.values(),*self.zoom_controls,*self._side_controls,
-                           self.result_move_btn,self.result_group_btn):
+                           self.result_move_btn,self.result_group_btn,self.result_split_btn):
                 button.hide()
             self.view.setCurrentIndex(3)
             self.preview()
             if self._result_preview_path(self.current()):
-                self.say('阅读模式：仅显示回贴结果，不显示区域框。可用右侧竖列翻页；点击「阅读模式」返回编辑。')
+                self.say('阅读模式：仅显示回贴结果，不显示区域框。滚轮或图片两侧按钮翻页；顶部输入页码跳转；Ctrl/Command+滚轮缩放；点击「阅读模式」返回编辑。')
             else:
                 self.say('当前页还没有回贴结果；阅读模式不会改显示原图。完成回贴后再进入阅读。')
         else:
             sides,tools,previous_view=self._focus_snapshot or ([True,True],False,0)
             self._focus_snapshot=None
             self._reading_mode=False
+            self._layout_reader_navigation(False)
             self.focus_btn.setChecked(False)
             self.tools_btn.setChecked(tools)
             for b,shown in zip(self._side_controls,sides):b.setChecked(shown)
             for button in (*self.canvas_tools.values(),*self.zoom_controls,*self._side_controls):button.show()
             self.view.setCurrentIndex(previous_view)
             self.preview()
-            self.result_move_btn.show();self.result_group_btn.show()
             self.configure_buttons()
             self.say('已退出阅读模式。')
         if self.canvas._fit_mode:self.canvas.fit(self.canvas._fit_mode)
+
+    def _translation_ink_preview(self,row,output):
+        """Visualize the same styled alpha layers used by direct composition."""
+        fallback=(self._ink_current(row) or {}).get('ink_preview')
+        if not self._is_white_return(row) or not self.dest or self._project_context is not None:
+            return fallback
+        reg=row.get('registered') or {}
+        meta=row.get('meta') or {}
+        if not reg.get('path') or not meta.get('width'):
+            return fallback
+        # A file-backed placeholder makes the view selectable. Compose a
+        # transparent preview lazily, only when that view is actually shown.
+        if self.view.currentIndex()!=4:
+            return fallback or reg['path']
+        from .roundtrip_layer_archive import load
+        from .roundtrip_free_layers import compose
+        from .roundtrip_full_sheet import prepare
+        import numpy as np
+        try:
+            receipt={}
+            shape=(meta['height'],meta['width'])
+            sidecar=service.workspace_sidecar(self.dest,output) if output else None
+            if sidecar and sidecar.is_file():
+                receipt=json.loads(sidecar.read_text(encoding='utf-8'))
+            signature=(clean_preview.ui_signature(row),receipt.get('output_sha256'),
+                       receipt.get('direct_layers_sha256'))
+            cache=row.get('_styled_ink_preview')
+            if cache and cache[0]==signature and cache[1].is_file():
+                return cache[1]
+            archive=None
+            if receipt.get('direct_layers_sha256'):
+                _,archive=load(self.dest,Path(output),receipt,shape)
+            if archive:
+                transparent,_=compose(np.zeros((*shape,4),np.uint8),archive['layers'],
+                                      receipt['regions'],receipt.get('free_layer_order',[]))
+            else:
+                donor=clean_preview._full_sheet_donor(reg)
+                # The lettering preview must use the same original container
+                # evidence and clean plate as the extraction/compositor.
+                source=read(row['source'])
+                imported=row.get('imported_clean')
+                base=read(imported['path']) if imported else np.zeros((*shape,3),np.uint8)
+                ink=prepare(base,donor,meta['regions'],self._direct_edits(row),source=source)
+                from . import roundtrip_translation_brush as brush
+                brush.apply(ink,brush.from_record(row,reg,meta['width'],meta['height']))
+                transparent=np.dstack((ink['direct_rgb'],
+                                      np.rint(ink['direct_alpha']*255).astype(np.uint8)))
+            path=ws.artifact_directory(self.dest,'06_透明字层')/f"{Path(row['source']).stem}-样式预览.png"
+            service.save_png(path,transparent)
+            row['_styled_ink_preview']=(signature,path)
+            return path
+        except (ValueError,TypeError,KeyError,OSError):
+            return fallback
 
     def _preview_paths(self,row):
         row=row or {}
         free=bool((self._clean_repair_session or {}).get('free')) and not row.get('imported_clean') and not (self._clean_repair_session or {}).get('late')
         clean=((row.get('early_state') or {}).get('path') or row.get('source')) if free else (self._current_clean(row) or {}).get('path') or (row.get('imported_clean') or {}).get('path') or self._early_path(row)
+        output=self._result_preview_path(row)
         paths=[row.get('source'),row.get('export') if self._project_context is None else None,
-               (row.get('registered') or {}).get('path'),self._result_preview_path(row),
-               (self._ink_current(row) or {}).get('ink_preview'),row.get('return') or row.get('project_donor'),
+               self._edited_translation_path(row),output,
+               self._translation_ink_preview(row,output),row.get('return') or row.get('project_donor'),
                clean,
                self._quick_current(row) if self._project_context is not None else None]
         return tuple(p if p and Path(p).is_file() else None for p in paths)
 
-    def preview(self, *, previews=None):
+    def preview(self, *, previews=None, result_rendered=None):
         row=self.current() or {}
         i=6 if self.clean_repair_active() else max(0,self.view.currentIndex())
         paths=self._preview_paths(row) if previews is None else previews
@@ -4247,7 +5257,9 @@ class RoundtripPage(QWidget):
             for j,button in enumerate(self.view_buttons):
                 self.view.model().item(j).setEnabled(available[j])
                 button.setEnabled(available[j]);button.setChecked(j==i)
-                if j in {4,5,7} or self._reading_mode:button.hide()
+                # Restore the normal preview strip when leaving reading mode.
+                # The auxiliary views stay in the layer list, as before.
+                button.setVisible(j not in {4,5,7} and not self._reading_mode)
             self.view.setCurrentIndex(i)
         finally:self.view.blockSignals(previous)
         page_id=row.get('source')
@@ -4261,7 +5273,20 @@ class RoundtripPage(QWidget):
             empty.setDefaultTextColor(QColor('#718096'))
             self.canvas.setSceneRect(empty.boundingRect().adjusted(-70,-60,70,60))
         else:
-            self.canvas.load(paths[i] if available[i] else None,preserve_view=same and not self._reading_mode)
+            if not same:
+                self._brush_preview_ram=None
+                self._result_brush_cache={}
+            rgb,key=self._edited_translation_rgb(row) if i==2 and available[i] else (None,None)
+            if i==3 and available[i] and result_rendered:
+                try:
+                    path=Path(paths[i]).resolve();st=path.stat()
+                    result_key=(path,st.st_mtime_ns,st.st_size,st.st_ino)
+                    if result_rendered['key']==result_key:
+                        rgb,key=result_rendered['rgb'],result_key
+                except OSError:pass
+            opts=dict(preserve_view=same and not self._reading_mode)
+            if rgb is not None:opts.update(preview_rgb=rgb,preview_key=key)
+            self.canvas.load(paths[i] if available[i] else None,**opts)
         if i!=3 and self.canvas.target=='placement':self.canvas.set_mode('pan')
         self.overlay()
         self._sync_move_ink_button()
@@ -4284,8 +5309,10 @@ class RoundtripPage(QWidget):
             label={'sfx':'拟声','text':'文字','manual':'补区'}.get(r['label'],r['label'])
             method=LAMA_INK_STYLES[r.get('ink_style','auto')] if project else {'flat_lettering':'浅底取字','paper':'双框取字','paper_ink':'两版独立取墨','color_ink':'只贴彩色笔画','art':'局部融合','lama_ink':'LaMa＋独立字层','layered_ink':'原底融合'}[r['kind']]
             ink_item=ink.get(r['id'])
-            if not project and r.get('ink_fill') in {'hollow','white','solid_white'}:
-                method+=' · '+{'white':'白底填芯','hollow':'空心透底','solid_white':'字孔填白'}[r['ink_fill']]
+            from .roundtrip_style_preferences import resolved_fill_mode
+            fill_mode=resolved_fill_mode(r)
+            if not project and fill_mode in {'hollow','white','solid_white'}:
+                method+=' · '+{'white':'白底填芯','hollow':'空心透底','solid_white':'字孔填白'}[fill_mode]
             if not project and r.get('ink_face') in {'white','white_rim'}:method+=' · 白字'
             if ink_item:
                 tag={'extracted':'已取字','review':'字层待查','skipped':'字层跳过'}[ink_item['status']]
@@ -4297,7 +5324,16 @@ class RoundtripPage(QWidget):
                 method='整区贴回'
             else:
                 label_text=f'{i+1} · '+PROVENANCE[origin_for(r,project=project)][0]+' · '+label+(' · 待查' if r.get('focus_review') else '')
-            for k,value in [(1,label_text),(2,method)]:
+            # Retain the original detector row for manual re-selection but
+            # show clearly that the translated lettering is ONE layer.
+            if page.get('direct_output') and not project:
+                owner=self._result_owner(page,page['direct_output'],r['id'])
+                if owner!=r['id']:
+                    parent=next((j+1 for j,e in enumerate(rows) if e['id']==owner),None)
+                    if parent is not None:
+                        label_text+=f' · 同一译字组→{parent}'
+                        method='共用译字层'
+            for k,value in [(1,label_text),(2,method)] :
                 item=QTableWidgetItem(value);item.setFlags(Qt.ItemFlag.ItemIsSelectable|Qt.ItemFlag.ItemIsEnabled)
                 details=[]
                 if token:details.append('包含原检测框：'+ '、'.join(str(j+1) for j in group))
@@ -4307,6 +5343,7 @@ class RoundtripPage(QWidget):
             self.table.setRowHidden(i, not page.get('direct_unchecked') and i!=group[0])
         if rows:self.table_pick_region(min(max(0,selected),len(rows)-1))
         self._edits_loading=False
+        self._paint_style_batch_table()
         self.refresh_review_status()
         self.row_changed()
 
@@ -4333,7 +5370,7 @@ class RoundtripPage(QWidget):
                     c.setFlags(flags | Qt.ItemFlag.ItemIsUserCheckable if take else flags)
                     yes=take and e['id'] not in excluded
                     c.setData(Qt.ItemDataRole.CheckStateRole,(CHECKED if yes else UNCHECKED) if take else None)
-                    c.setText('回贴' if yes else '保留' if take else '不可选')
+                    c.setText('回贴' if yes else ('原日文' if row.get('restore_excluded_original') else '保留') if take else '不可选')
                 self.selection_label.setText(f'直接回贴 · {len(eligible)-len(excluded & eligible.keys())}/{len(eligible)} 框')
             finally:
                 self.table.blockSignals(previous)
@@ -4387,7 +5424,7 @@ class RoundtripPage(QWidget):
             self.kind.model().item(i).setEnabled((self.kind.itemData(i)=='layered_ink')==white)
         self.kind.setEnabled(self._task is None and bool(active and not active.get('whole_area')) and not white)
         if (row or {}).get('direct_unchecked'):
-            self.tip.setText('绿色 ✓ 回贴，橙色 □ 保留原样。点图或清单即可切换。')
+            self.tip.setText('多选修图：点框切换批量选择，不会改变回贴勾选。' if self._style_batch_on() else '绿色 ✓ 回贴，橙色 □ 保留原样。点图或清单即可切换。')
             return
         self.tip.setText(
             '白底回传固定使用 LaMa 清旧字、只贴译字。勾选区域后预览清底，检查无误再回贴。' if white else
@@ -4528,47 +5565,421 @@ class RoundtripPage(QWidget):
         self.configure_buttons()
         self.say('已标记无需替换；原图与成品未改动。' if marked else '已恢复待审。')
 
+    def _translation_brush_ready(self,row=None):
+        row=self.current() if row is None else row
+        return bool(row and self.dest and row.get('imported_clean') and row.get('registered')
+                    and row.get('meta') and self._is_white_return(row) and self._project_context is None
+                    and self._task is None and not self.clean_repair_active() and not self._reading_mode)
+
+    def _result_brush_ready(self,row=None):
+        row=self.current() if row is None else row
+        if not self._translation_brush_ready(row):return False
+        output=self._shown_direct_result(row)
+        if not output:return False
+        try:
+            receipt=json.loads(service.workspace_sidecar(self.dest,Path(output)).read_text(encoding='utf-8'))
+            return bool(receipt.get('full_sheet_lettering') and receipt.get('direct_layers_sha256'))
+        except (OSError,ValueError,TypeError):return False
+
+    def _brush_setting_prefix(self,result):
+        return 'resultBrush' if result else 'translationBrush'
+
+    def _build_brush_preferences(self,layout,*,result):
+        """Visible controls belong to the repair panel, not detector tools."""
+        prefix=self._brush_setting_prefix(result)
+        try:width=max(1,min(512,int(self.settings.value(prefix+'Width',16))))
+        except (TypeError,ValueError):width=16
+        color=QColor(str(self.settings.value(prefix+'Color','#FFFFFF' if result else '#000000')))
+        if not color.isValid():color=QColor('#FFFFFF' if result else '#000000')
+        line=QHBoxLayout()
+        line.addWidget(QLabel('大小'),1)
+        slider=QSlider(Qt.Orientation.Horizontal);slider.setRange(1,512);slider.setValue(width)
+        slider.setAccessibleName(('结果图' if result else '译图')+'笔刷大小滑块')
+        spin=QSpinBox();spin.setRange(1,512);spin.setSuffix(' px');spin.setValue(width)
+        spin.setKeyboardTracking(False);spin.setMinimumWidth(78)
+        spin.setAccessibleName(('结果图' if result else '译图')+'笔刷大小')
+        line.addWidget(spin)
+        layout.addLayout(line)
+        layout.addWidget(slider)
+        color_row=QHBoxLayout()
+        button=self._button('颜色…',lambda:self.choose_brush_color(result=result),color_row)
+        button.setAccessibleDescription('单独选择纯色笔颜色，记忆上次选择；点击纯色笔直接使用。')
+        color_row.addStretch(1);layout.addLayout(color_row)
+        if result:
+            self.result_brush_width=spin;self.result_brush_slider=slider;self.result_brush_color_btn=button
+        else:
+            self.translation_brush_width=spin;self.translation_brush_slider=slider;self.translation_brush_color_btn=button
+        setattr(self,'_result_brush_saved_color' if result else '_translation_brush_saved_color',color)
+        def changed(n):
+            self.settings.setValue(prefix+'Width',int(n))
+            if self._draw_kind=='translation_brush' and bool(getattr(self,'_brush_on_result',False))==result:
+                self.canvas.set_live_brush_width(n)
+        spin.valueChanged.connect(slider.setValue)
+        slider.valueChanged.connect(spin.setValue)
+        spin.valueChanged.connect(changed)
+        self._sync_brush_color_button(result)
+
+    def _brush_color(self,result):
+        return getattr(self,'_result_brush_saved_color' if result else '_translation_brush_saved_color')
+
+    def _sync_brush_color_button(self,result):
+        color=self._brush_color(result)
+        button=self.result_brush_color_btn if result else self.translation_brush_color_btn
+        swatch=QPixmap(14,14);swatch.fill(color)
+        button.setIcon(QIcon(swatch))
+        button.setText('颜色 '+color.name().upper()+'…')
+
+    def _apply_brush_tool(self,tool,result):
+        color=None
+        kind=tool
+        if tool=='white':kind,color='solid',[255,255,255]
+        elif tool=='solid':
+            color=list(self._brush_color(result).getRgb()[:3])
+            if not result and color==[255,255,255]:kind,color='erase',None
+        self._translation_brush_tool=tool
+        self._translation_brush_kind=kind
+        self._translation_brush_color=color
+        self.canvas.translation_brush_preview_color=QColor(*color) if color is not None else (QColor('#FFFFFF') if not result else None)
+
+    def choose_brush_color(self,*,result=False):
+        if self._task is not None:return
+        c=QColorDialog.getColor(self._brush_color(result),self,
+            '选择结果图颜色（不透明）' if result else '选择译图颜色（白色=透明擦除）')
+        if not c.isValid():return
+        c=QColor(c.red(),c.green(),c.blue())
+        setattr(self,'_result_brush_saved_color' if result else '_translation_brush_saved_color',c)
+        self.settings.setValue(self._brush_setting_prefix(result)+'Color',c.name())
+        self._sync_brush_color_button(result)
+        if (self._draw_kind=='translation_brush' and bool(getattr(self,'_brush_on_result',False))==result
+                and getattr(self,'_translation_brush_tool',None)=='solid'):
+            self._apply_brush_tool('solid',result)
+
+    def _sync_translation_brush(self):
+        if not hasattr(self,'translation_erase_btn'):return
+        row=self.current() or {}
+        ready=self._translation_brush_ready(row)
+        n=len((row.get('translation_brush') or {}).get('actions',[]))
+        for control in (self.translation_erase_btn,self.translation_paint_btn,self.translation_brush_width,
+                        self.translation_brush_slider,self.translation_brush_color_btn):
+            control.setEnabled(ready)
+        self.translation_undo_btn.setEnabled(ready and n>0)
+        self.translation_apply_btn.setEnabled(ready)
+        self.translation_brush_hint.setText(
+            f'已保存 {n} 笔；白色=透明擦除，其他颜色=上色。点应用更新结果。' if ready else '导入清底图和配准白底译图后可用。')
+        result_ready=self._result_brush_ready(row)
+        count=len((row.get('result_brush') or {}).get('actions',[]))
+        for control in (self.result_white_btn,self.result_paint_btn,self.result_brush_width,
+                        self.result_brush_slider,self.result_brush_color_btn):
+            control.setEnabled(result_ready)
+        self.result_erase_btn.setEnabled(result_ready and count>0)
+        self.result_undo_btn.setEnabled(result_ready and count>0)
+        self.result_brush_hint.setText(f'已保存 {count} 笔。结果白笔=不透明白色，松手即保存。' if result_ready else '完成整图直接回贴后可用。')
+
+    def _edited_translation_path(self,row):
+        # Only the registered path is needed for layer availability. The
+        # displayed edited preview is returned via the RAM cache below.
+        return (row.get('registered') or {}).get('path')
+
+    def _edited_translation_rgb(self,row):
+        from . import roundtrip_translation_brush as brush
+        reg=row.get('registered') or {}
+        meta=row.get('meta') or {}
+        p=brush.from_record(row,reg,meta.get('width'),meta.get('height'))
+        if not p or not p['actions']:
+            self._brush_preview_ram=None
+            return None,None
+        path=Path(reg['path'])
+        st=path.stat()
+        identity=(row.get('source'),path,st.st_mtime_ns,st.st_size,reg.get('aligned_sha256'))
+        cache=getattr(self,'_brush_preview_ram',None)
+        actions=p['actions']
+        if cache is None or cache['identity']!=identity:
+            base=brush.preview_base(clean_preview._full_sheet_donor(reg))
+            cache=dict(identity=identity,base=base,rgb=base.copy(),actions=[],version=0)
+        if cache['actions']!=actions:
+            if len(actions)>=len(cache['actions']) and actions[:len(cache['actions'])]==cache['actions']:
+                start=len(cache['actions'])
+            else:
+                cache['rgb'][:]=cache['base']
+                start=0
+            for action in actions[start:]:
+                brush.preview_stroke(cache['rgb'],action)
+            cache['actions']=copy.deepcopy(actions)
+            cache['version']+=1
+        self._brush_preview_ram=cache
+        # The key includes identity and a monotonic snapshot version. No
+        # hashing or JSON serialization of a bitmap is needed per stroke.
+        return cache['rgb'],('translation-brush-ram',identity,id(cache),cache['version'])
+
+    def start_translation_brush(self,kind,*,result=False):
+        row=self.current()
+        if not (self._result_brush_ready(row) if result else self._translation_brush_ready(row)):return
+        self.leave_live_ink()
+        self.end_draw()
+        self.view.setCurrentIndex(3 if result else 2)
+        self.inspector_tabs.setCurrentIndex(self.clean_tools_tab)
+        self._show_repair_section('result' if result else 'translation')
+        self._draw_kind='translation_brush'
+        self._brush_on_result=result
+        self._canvas_tool_mode='select'
+        self._apply_brush_tool(kind,result)
+        self._translation_brush_source=row['source']
+        self.canvas.set_live_brush_width((self.result_brush_width if result else self.translation_brush_width).value())
+        self.canvas.set_mode('brush','translation_brush')
+        self.overlay()
+        if result:self.say('结果图笔刷：拖动涂抹，松手立即更新成品。可连续绘制及撤销；Esc 结束。')
+        else:self.say(('透明擦除（恢复清底图）' if self._translation_brush_kind=='erase' else '译图上色')+'：拖动涂抹，松手保存；可连续多笔、撤销，再点应用。Esc 结束。')
+
+    def _store_translation_brush(self,row,payload):
+        old=row.get('translation_brush')
+        old_direct=row.get('direct_unchecked')
+        if payload and payload.get('actions'):row['translation_brush']=payload
+        else:row.pop('translation_brush',None)
+        row['direct_unchecked']=True
+        try:self.save_row_review(row)
+        except (OSError,ValueError,KeyError) as exc:
+            if old is None:row.pop('translation_brush',None)
+            else:row['translation_brush']=old
+            row['direct_unchecked']=old_direct
+            self.say('译图笔刷未保存：'+str(exc));return False
+        for key in ('clean_state','clean_signature','_translation_brush_preview','_styled_ink_preview','ink_signature'):
+            row.pop(key,None)
+        self.preview()
+        if not old_direct:
+            self.configure_buttons()
+        else:
+            self._sync_translation_brush()
+            self._sync_move_ink_button()
+        return True
+
+    def _store_result_brush(self,row,payload):
+        from . import roundtrip_translation_brush as brush
+        output=self._shown_direct_result(row)
+        if not output:return False
+        rendered={}
+        try:
+            if not hasattr(self,'_result_brush_cache'):self._result_brush_cache={}
+            if not brush.edit_result(self.dest,row['source'],output,row['registered'],payload,cache=self._result_brush_cache,rendered=rendered):
+                return False
+        except (OSError,ValueError,KeyError,TypeError) as exc:
+            self.say('结果图笔刷未保存：'+str(exc));return False
+        if payload and payload['actions']:row['result_brush']=payload
+        else:row.pop('result_brush',None)
+        row['direct_output_signature']=clean_preview.ui_signature(row)
+        for key in ('clean_state','clean_signature','_visible_layout_boxes','_styled_ink_preview'):
+            row.pop(key,None)
+        self.preview(result_rendered=rendered);self.configure_buttons()
+        return True
+
+    def _save_translation_stroke(self,points,width):
+        row=self.current()
+        result=getattr(self,'_brush_on_result',False)
+        if (not (self._result_brush_ready(row) if result else self._translation_brush_ready(row))
+                or self._draw_kind!='translation_brush'
+                or self._translation_brush_source!=row['source'] or self.view.currentIndex()!=(3 if result else 2)):return
+        from . import roundtrip_translation_brush as brush
+        try:
+            meta=row['meta']
+            payload=brush.add(row.get('result_brush' if result else 'translation_brush'),row['registered'],meta['width'],meta['height'],
+                              self._translation_brush_kind,points,width,self._translation_brush_color,white_is_erase=not result)
+        except ValueError as exc:self.say(str(exc));return
+        if result:
+            if self._store_result_brush(row,payload):
+                self.say('结果图已更新并保存；可继续涂抹或撤销。')
+        elif self._store_translation_brush(row,payload):
+            self.say('已保存译图笔刷；继续涂抹或点应用更新成品。')
+
+    def undo_translation_brush(self):
+        row=self.current()
+        if not self._translation_brush_ready(row):return
+        p=copy.deepcopy(row.get('translation_brush'))
+        if not p or not p['actions']:return
+        p['actions'].pop()
+        if self._store_translation_brush(row,p):
+            self.say('已撤销上一笔译图编辑；点应用更新成品。')
+
+    def undo_result_brush(self):
+        row=self.current()
+        if not self._result_brush_ready(row):return
+        p=copy.deepcopy(row.get('result_brush'))
+        if not p or not p['actions']:return
+        p['actions'].pop()
+        if self._store_result_brush(row,p):
+            self.say('已撤销上一笔结果图编辑，成品已更新。')
+
+    def apply_translation_brush(self):
+        if not self._translation_brush_ready():return
+        self.end_draw()
+        self.start_direct_finish()
+
     def _sync_ink_fill(self):
         e=self.active_edit()
         row=self.current()
         combo=self.ink_fill_combo
+        batching=self._style_batch_on()
+        members=self._style_batch_members(row)
+        if batching:e=e if e in members else (members[0] if members else None)
+        self.style_multi_check.setEnabled(self._task is None and (batching or self._style_batch_available(row)))
+        self.style_multi_clear.setEnabled(bool(batching and members and self._task is None))
+        self.style_multi_label.setText((f'已选 {len(members)} 框 · 参数待应用' if self._style_batch_draft else f'已选 {len(members)} 框 · 只在点击处理时应用') if batching else '单框模式')
+        self.apply_ink_style_btn.setText('应用所选字形' if batching else '应用本框字形')
+        draft=self._style_batch_draft if batching else {}
         allowed=(self._task is None and self._project_context is None and not self.clean_repair_active()
                  and bool(e and not e.get('whole_area') and self._is_white_return(row)))
         previous=combo.blockSignals(True)
-        combo.setCurrentIndex(max(0,combo.findData((e or {}).get('ink_fill','auto'))))
+        from .roundtrip_style_preferences import resolved_fill_mode
+        combo.setCurrentIndex(max(0,combo.findData(draft.get('ink_fill',resolved_fill_mode(e or {})))))
         combo.blockSignals(previous)
         combo.setEnabled(allowed)
+        combo.close_stale_popup()
         face=self.ink_face_combo
         previous=face.blockSignals(True)
-        face.setCurrentIndex(max(0,face.findData((e or {}).get('ink_face','original'))))
+        face.setCurrentIndex(max(0,face.findData(draft.get('ink_face',(e or {}).get('ink_face','original')))))
         face.blockSignals(previous)
         face.setEnabled(allowed)
+        face.close_stale_popup()
+        self.ink_palette_btn.setEnabled(allowed)
+        self.ink_palette_btn.setText('自定义填色与描边…' + (' · 已设置' if (e or {}).get('ink_palette') else ''))
         self.white_face_preset.setEnabled(allowed)
         self.full_white_preset.setEnabled(allowed)
-        from .roundtrip_translation_guide import open_region
-        region=next((r for r in ((row or {}).get('meta') or {}).get('regions',())
-                     if e and r.get('id')==e.get('id')),None)
-        self.inner_edge_preset.setEnabled(bool(allowed and region and region.get('export_kind')=='tight_sfx' and open_region(region)))
+        self.pure_black_preset.setEnabled(allowed)
+        self.inner_edge_preset.setEnabled(allowed)
+        self.contrast_ink_preset.setEnabled(allowed)
+        self.contrast_ink_preset.setText('取消贴字白边' if ((bool(members) and all(x.get('ink_palette',{}).get('contrast')=='adaptive' for x in members)) if batching else (e or {}).get('ink_palette',{}).get('contrast')=='adaptive') else '清晰强化·贴字白边')
+        self.block_ink_preset.setEnabled(allowed)
+        self.block_ink_preset.setText('取消连片白底' if ((bool(members) and all(x.get('ink_palette',{}).get('contrast')=='block' for x in members)) if batching else (e or {}).get('ink_palette',{}).get('contrast')=='block') else '清晰强化·连片白底')
+        self.remove_ink_fill_btn.setEnabled(allowed)
+        self.remove_ink_outline_btn.setEnabled(allowed)
+        output=self._edit_result_path(row)
+        reset_ok=bool(allowed and not batching and e and not e.get('no_paste')
+                      and e['id'] not in (row or {}).get('direct_excluded',set()))
+        if reset_ok and output:
+            # Do not alias duplicate boxes or trigger a full-page fallback.
+            reset_ok=e['id'] in self._result_boxes(row,output)
+            try:
+                reset_ok=bool(reset_ok and json.loads(service.workspace_sidecar(self.dest,output).read_text(encoding='utf-8')).get('full_sheet_lettering'))
+            except (OSError,ValueError,TypeError,AttributeError):reset_ok=False
+        self.reset_frame_btn.setEnabled(reset_ok)
         spin=self.ink_outline_px
         previous=spin.blockSignals(True)
-        width=(e or {}).get('white_outline_px')
+        width=draft.get('white_outline_px',(e or {}).get('white_outline_px'))
         spin.setValue(-1 if width is None else width)
         spin.blockSignals(previous)
         spin.setEnabled(allowed)
-        self.apply_ink_style_btn.setEnabled(allowed and bool(self._edit_result_path(row)))
+        self.apply_ink_style_btn.setEnabled(allowed)
         self.result_donor_btn.setVisible(self.view.currentIndex()==3)
-        self.result_donor_btn.setEnabled(allowed and bool(self._edit_result_path(row)))
-        self.donor_extension_btn.setEnabled(bool(allowed and self._can_explicit_extension(row,e)))
+        self.result_donor_btn.setEnabled(not batching and allowed and bool(self._edit_result_path(row)))
+        self.donor_extension_btn.setEnabled(bool(not batching and allowed and self._can_explicit_extension(row,e)))
+        group=(e or {}).get('ink_style_group')
+        members=[item for item in (row or {}).get('edits',[])
+                 if group and item.get('ink_style_group')==group]
+        previous=self.ink_style_sync_checkbox.blockSignals(True)
+        self.ink_style_sync_checkbox.setChecked(bool((e or {}).get('ink_style_sync')))
+        self.ink_style_sync_checkbox.blockSignals(previous)
+        self.ink_style_sync_checkbox.setEnabled(bool(not batching and allowed and len(members)>=2))
+        self.ink_style_group_btn.setEnabled(bool(not batching and allowed and row and len(row.get('edits',[]))>=2))
+        self.ink_style_group_btn.setText('拆分样式组' if len(members)>=2 else '合并选框样式…')
+        self.ink_style_group_btn.setToolTip('拆开当前框的颜色/填充同步组；只改变样式同步关系。'
+                                            if len(members)>=2 else
+                                            '选择多个框，仅同步其颜色、填充和描边；框的位置和取字范围不会合并。')
+
+    def configure_ink_style_group(self):
+        active=self.active_edit()
+        token=(active or {}).get('ink_style_group')
+        if token and sum(item.get('ink_style_group')==token for item in (self.current() or {}).get('edits',[]))>=2:
+            self.split_ink_style_group()
+        else:
+            self.merge_ink_style_group()
+
+    def merge_ink_style_group(self):
+        row=self.current();active=self.active_edit()
+        if (not row or not active or self._task is not None or self._project_context is not None
+                or not self._is_white_return(row) or active.get('whole_area')):
+            self.say('请选择可编辑的白底译图文字框后再合并样式。');return
+        dlg=QDialog(self);dlg.setWindowTitle('合并字形样式')
+        layout=QVBoxLayout(dlg)
+        note=QLabel('选择 2–16 个框后，这些框仍各自保留位置和取字范围，只共享颜色、填充和描边。')
+        note.setWordWrap(True);layout.addWidget(note)
+        choices=QListWidget(dlg);layout.addWidget(choices)
+        indexes={};current=active['id']
+        for i,edit in enumerate(row['edits']):
+            if edit.get('whole_area') or edit.get('no_paste'):continue
+            item=QListWidgetItem(f'{i+1}　{edit["id"]}　{edit.get("label","")}',choices)
+            item.setData(ITEM_ROLE,edit['id'])
+            item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(CHECKED if edit['id']==current else UNCHECKED)
+            indexes[edit['id']]=i
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(buttons);buttons.accepted.connect(dlg.accept);buttons.rejected.connect(dlg.reject)
+        accept=buttons.button(QDialogButtonBox.StandardButton.Ok);accept.setText('合并样式')
+        def selected():
+            return tuple(choices.item(i).data(ITEM_ROLE) for i in range(choices.count())
+                         if choices.item(i).checkState()==CHECKED)
+        def update(*_):accept.setEnabled(2<=len(selected())<=16)
+        choices.itemChanged.connect(update);update()
+        if dlg.exec()!=QDialog.DialogCode.Accepted:return
+        keys=selected()
+        if not 2<=len(keys)<=16:return
+        edits=copy.deepcopy(row['edits'])
+        old_groups={item.get('ink_style_group') for item in edits
+                    if item['id'] in keys and item.get('ink_style_group')}
+        # Re-group only what the user selected. Any old groups touched by this
+        # selection are cleared first, so no hidden member keeps stale sync.
+        for item in edits:
+            if item.get('ink_style_group') in old_groups:
+                item.pop('ink_style_group',None);item.pop('ink_style_sync',None)
+        token=uuid.uuid4().hex
+        for item in edits:
+            if item['id'] in keys:item.update(ink_style_group=token,ink_style_sync=True)
+        before=row['edits'];row['edits']=edits
+        try:self.save_row_review(row)
+        except (OSError,ValueError) as exc:
+            row['edits']=before;self.say(f'未能保存样式组：{exc}');return
+        self.refresh_table(indexes[current]);self.configure_buttons()
+        self.say(f'已合并 {len(keys)} 个框的样式联动；各框原有样式和位置不变。')
+
+    def _toggle_ink_style_sync(self,enabled):
+        row=self.current();active=self.active_edit();token=(active or {}).get('ink_style_group')
+        members=[item for item in (row or {}).get('edits',[])
+                 if token and item.get('ink_style_group')==token]
+        if len(members)<2:
+            previous=self.ink_style_sync_checkbox.blockSignals(True)
+            self.ink_style_sync_checkbox.setChecked(False)
+            self.ink_style_sync_checkbox.blockSignals(previous)
+            return
+        before=[item.copy() for item in members]
+        for item in members:
+            item['ink_style_sync']=bool(enabled)
+        try:self.save_row_review(row)
+        except (OSError,ValueError) as exc:
+            for item,old in zip(members,before):item.clear();item.update(old)
+            self._sync_ink_fill();self.say(f'无法保存样式同步设置：{exc}');return
+        self.say('已开启组内样式同步。' if enabled else '已关闭组内同步；之后仅修改当前框。')
+
+    def split_ink_style_group(self):
+        row=self.current();active=self.active_edit();token=(active or {}).get('ink_style_group')
+        if not row or not active or not token:return
+        members=[item for item in row['edits'] if item.get('ink_style_group')==token]
+        if len(members)<2:return
+        before=[item.copy() for item in members]
+        for item in members:
+            item.pop('ink_style_group',None);item.pop('ink_style_sync',None)
+        try:self.save_row_review(row)
+        except (OSError,ValueError) as exc:
+            for item,old in zip(members,before):item.clear();item.update(old)
+            self.say(f'无法拆分样式组：{exc}');return
+        self.refresh_table(self.table.currentRow());self.configure_buttons()
+        self.say('已拆分样式组；每个框可独立设置颜色和填充。')
 
     def _can_explicit_extension(self,row,edit):
-        if (not row or not edit or self._task is not None or self.clean_repair_active()
+        if (not row or not edit or edit.get('donor_only') or self._task is not None or self.clean_repair_active()
                 or self._project_context is not None or not self._is_white_return(row)):
             return False
         from .roundtrip_translation_guide import open_region
         region=next((r for r in (row.get('meta') or {}).get('regions',[])
                      if r['id']==edit['id']),None)
-        return bool(region and not region.get('focus_review') and (open_region(region) or (region.get('export_kind')=='koharu_bubble'
-                         and row.get('direct_unchecked') and row.get('imported_clean')))
+        return bool(region and not region.get('focus_review') and (open_region(region) or (
+                         row.get('direct_unchecked') and row.get('imported_clean')))
                     and not edit.get('whole_area') and not edit.get('no_paste')
                     and edit['id'] not in row.get('direct_excluded',set()))
 
@@ -4604,42 +6015,138 @@ class RoundtripPage(QWidget):
     def _apply_existing_scope(self,row,edit,changes):
         output=self._edit_result_path(row)
         if not output or not self._is_white_return(row) or self._task is not None:return False
-        key=edit['id'] if 'donor' in changes else self._result_owner(row,output,edit['id'])
+        receipt_path=service.workspace_sidecar(self.dest,output)
+        try:full_sheet=json.loads(receipt_path.read_text(encoding='utf-8')).get('full_sheet_lettering')
+        except (OSError,ValueError,TypeError,AttributeError):full_sheet=False
+        key=edit['id'] if full_sheet or 'donor' in changes else self._result_owner(row,output,edit['id'])
         is_placed=key in self._result_boxes(row,output)
         may_add=bool(changes.get('allow_donor_extension') and self._shown_direct_result(row)
-                     and edit['id'] in self._direct_eligible(row)
+                     and (row.get('imported_clean') or edit['id'] in self._direct_eligible(row))
                      and edit['id'] not in row.get('direct_excluded',set()))
-        if not is_placed and not may_add:return False
+        if not is_placed and not may_add and not full_sheet:return False
         self.leave_live_ink()
+        # An appearance action must show the updated result, not leave the
+        # old registered source visible and make both modes look identical.
+        prior_mode=(edit.get('ink_palette') or {}).get('contrast')
+        next_mode=(changes.get('ink_palette') or {}).get('contrast')
+        contrast_edit=prior_mode in ('adaptive','block') or next_mode in ('adaptive','block')
+        self._scope_requested_view=3 if contrast_edit or changes.get('reset_frame') else self.view.currentIndex()
+        self._scope_frame_reset=False
+        self._scope_changes_donor='donor' in changes
         self._scope_fill_unavailable=False
         self._scope_fill_owner=None
         self._scope_new_ink=False
+        self._scope_batch_count=0;self._scope_batch_unavailable=[]
+        self._scope_full_sheet=False
         self.begin('live_scope_apply',[(self._clean_job(),(row['source'],row['return'],
                    copy.deepcopy(row['registered']),copy.deepcopy(row['meta']),self.dest,
                    output,key,changes))])
         return self._task is not None
 
+    def _apply_style_batch(self,row,updates):
+        members=self._style_batch_members(row)
+        if not members or self._task is not None:return
+        selected={e['id'] for e in members}
+        if set(updates)!=selected:return
+        updates=copy.deepcopy(updates)
+        for patch in updates.values():
+            if 'ink_fill' in patch:patch['ink_hollow_lock']=patch['ink_fill']=='hollow'
+        output=self._edit_result_path(row)
+        if output and Path(output).is_file():
+            try:full_sheet=bool(json.loads(service.workspace_sidecar(self.dest,Path(output)).read_text()).get('full_sheet_lettering'))
+            except(OSError,ValueError,TypeError,AttributeError):full_sheet=False
+            if not full_sheet:
+                self.say('旧成品缺少整页独立译字层，请先直接回贴整页，再批量修图。原成品未改。');return
+            if self._apply_existing_scope(row,members[0],{'ink_batch_updates':updates}):
+                self._scope_requested_view=3
+                self._style_batch_draft.clear()
+            return
+        old=[copy.deepcopy(e) for e in members]
+        for e in members:e.update(updates[e['id']])
+        try:self.save_row_review(row)
+        except (ValueError,OSError) as exc:
+            for e,prior in zip(members,old):e.clear();e.update(prior)
+            self._sync_ink_fill();self.say(f'批量字形未保存：{exc}');return
+        self._style_batch_draft.clear()
+        row.pop('clean_state',None);row.pop('clean_signature',None)
+        self.refresh_table(self.table.currentRow());self.configure_buttons()
+        if self.view.currentIndex()==4:self.preview()
+        self.say(f'已保存 {len(members)} 框样式，首次回贴时应用；各框保持独立。')
+
     def _change_ink_appearance(self,field,value,default):
         row=self.current();edit=self.active_edit()
-        if not row or not edit or edit.get(field,default)==value:return
+        if self._style_batch_on():
+            if self._style_batch_members(row):
+                self._style_batch_draft[field]=value
+                self.style_multi_label.setText(f'已选 {len(self._style_batch_members(row))} 框 · 参数待应用')
+            return
+        if not row or not edit:return
+        from .roundtrip_style_preferences import resolved_fill_mode
+        prior=resolved_fill_mode(edit) if field=='ink_fill' else edit.get(field,default)
+        if prior==value:return
         self._apply_ink_appearance(row,edit,{field:value})
 
     def _apply_ink_appearance(self,row,edit,changes):
+        if self._style_batch_on():
+            self._apply_style_batch(row,{e['id']:changes for e in self._style_batch_members(row)})
+            return
+        if 'ink_fill'  in changes:
+            changes=dict(changes,ink_hollow_lock=changes['ink_fill']=='hollow')
         if self._apply_existing_scope(row,edit,changes):return
-        old=edit.copy()
-        edit.update(changes)
+        token=edit.get('ink_style_group') if edit.get('ink_style_sync') else None
+        targets=[item for item in row['edits'] if token and item.get('ink_style_group')==token] or [edit]
+        old=[item.copy() for item in targets]
+        for item in targets:item.update(copy.deepcopy(changes))
         try:self.save_row_review(row)
         except (ValueError,OSError) as exc:
-            edit.clear();edit.update(old)
+            for item,prior in zip(targets,old):item.clear();item.update(prior)
             self._sync_ink_fill()
             self.say(f'字形设置未保存：{exc}');return
         row.pop('clean_state',None);row.pop('clean_signature',None)
         self.refresh_table(self.table.currentRow())
         self.configure_buttons()
-        self.say('已保存本框的字形设置，将在首次回贴时应用。')
+        if self.view.currentIndex()==4:self.preview()
+        self.say('已更新组内透明译字；首次回贴时使用这些样式。' if len(targets)>1
+                 else '已更新本框透明译字；首次回贴时使用此样式。')
+
+    def reset_frame_ink(self):
+        row,edit=self.current(),self.active_edit()
+        if not row or not edit or not self.reset_frame_btn.isEnabled():return
+        output=self._edit_result_path(row)
+        if output:
+            if self._apply_existing_scope(row,edit,{'reset_frame':True}):
+                self._scope_requested_view=3
+            else:self.say('请选择一个有独立译字层的框；未修改成品。')
+            return
+        # Before first paste, the same initialization only touches the
+        # selected review row, not synchronized styles or detector geometry.
+        old=copy.deepcopy(edit)
+        edit.update(ink_face='original',ink_fill='auto',ink_palette={},white_outline_px=None,
+                    ink_hollow_lock=False,ink_style_sync=False,paste_offset=[0,0],paste_scale=100)
+        try:self.save_row_review(row)
+        except (ValueError,OSError) as exc:
+            edit.clear();edit.update(old);self._sync_ink_fill()
+            self.say(f'初始化未保存：{exc}');return
+        row.pop('clean_state',None);row.pop('clean_signature',None)
+        self.refresh_table(self.table.currentRow());self.configure_buttons()
+        if self.view.currentIndex()==4:self.preview()
+        self.say('已初始化本框，未修改其他框。')
+
+    def remove_ink_fill(self):
+        row=self.current();edit=self.active_edit()
+        if row and edit and self.remove_ink_fill_btn.isEnabled():
+            self._apply_ink_appearance(row,edit,{'ink_fill':'hollow'})
+
+    def remove_ink_outline(self):
+        row=self.current();edit=self.active_edit()
+        if row and edit and self.remove_ink_outline_btn.isEnabled():
+            self._apply_ink_appearance(row,edit,{'white_outline_px':0})
 
     def apply_current_ink_appearance(self):
         row=self.current();edit=self.active_edit()
+        if self._style_batch_on():
+            if not self._style_batch_draft:self.say('请先调整下拉参数或白边宽度，再点击应用。');return
+            self._apply_style_batch(row,{e['id']:self._style_batch_draft for e in self._style_batch_members(row)});return
         if row and edit:
             self._apply_ink_appearance(row,edit,{'ink_face':self.ink_face_combo.currentData(),
                                                  'ink_fill':self.ink_fill_combo.currentData(),
@@ -4649,28 +6156,114 @@ class RoundtripPage(QWidget):
         row=self.current();edit=self.active_edit()
         if row and edit and self.inner_edge_preset.isEnabled():
             current=self.ink_outline_px.value()
-            self._apply_ink_appearance(row,edit,{'ink_face':'original','ink_fill':'hollow',
+            from .roundtrip_style_preferences import resolved_fill_mode
+            if self._style_batch_on():
+                self._apply_style_batch(row,{e['id']:{'ink_face':'original','ink_fill':resolved_fill_mode(e),'ink_palette':{'sides':'both'},'white_outline_px':current if current>=2 else 3} for e in self._style_batch_members(row)});return
+            self._apply_ink_appearance(row,edit,{'ink_face':'original','ink_fill':resolved_fill_mode(edit),'ink_palette':{'sides':'both'},
                                                   'white_outline_px':current if current>=2 else 3})
+
+    def apply_contrast_ink_preset(self):
+        self._apply_contrast_mode('adaptive',self.contrast_ink_preset)
+
+    def apply_block_ink_preset(self):
+        self._apply_contrast_mode('block',self.block_ink_preset)
+
+    def _apply_contrast_mode(self,mode,button):
+        row=self.current();edit=self.active_edit()
+        if not row or not edit or not button.isEnabled():return
+        from .roundtrip_style_preferences import resolved_fill_mode
+        if self._style_batch_on():
+            members=self._style_batch_members(row)
+            cancel=bool(members) and all(e.get('ink_palette',{}).get('contrast')==mode for e in members)
+            updates={}
+            for e in members:
+                p=dict(e.get('ink_palette') or {})
+                if cancel:
+                    for name in ('contrast','outline','sides'):p.pop(name,None)
+                else:p.update(contrast=mode,outline='#FFFFFF',sides='both')
+                updates[e['id']]={'ink_palette':p,'white_outline_px':None if cancel else 8,'ink_fill':resolved_fill_mode(e)}
+            self._apply_style_batch(row,updates);return
+        fill=resolved_fill_mode(edit)
+        palette=dict(edit.get('ink_palette') or {})
+        if palette.pop('contrast',None)==mode:
+            palette.pop('outline',None);palette.pop('sides',None)
+            self._apply_ink_appearance(row,edit,{'ink_palette':palette,'white_outline_px':None,'ink_fill':fill})
+        else:
+            palette.update(contrast=mode,outline='#FFFFFF',sides='both')
+            self._apply_ink_appearance(row,edit,{'ink_palette':palette,'white_outline_px':8,'ink_fill':fill})
 
     def apply_white_face_preset(self):
         row=self.current();edit=self.active_edit()
         if row and edit and self.white_face_preset.isEnabled():
-            self._apply_ink_appearance(row,edit,{'ink_face':'white_rim','ink_fill':'auto',
+            self._apply_ink_appearance(row,edit,{'ink_face':'white_rim','ink_fill':'auto','ink_palette':{},
                                                   'white_outline_px':max(3,self.ink_outline_px.value())})
+
+    def apply_pure_black_preset(self):
+        row=self.current();edit=self.active_edit()
+        if row and edit and self.pure_black_preset.isEnabled():
+            self._apply_ink_appearance(row,edit,{'ink_face':'original','ink_fill':'hollow',
+                                                  'ink_palette':{'face':'#000000'},'white_outline_px':0})
 
     def apply_full_white_preset(self):
         row=self.current();edit=self.active_edit()
         if row and edit and self.full_white_preset.isEnabled():
-            self._apply_ink_appearance(row,edit,{'ink_face':'white','ink_fill':'solid_white',
+            self._apply_ink_appearance(row,edit,{'ink_face':'white','ink_fill':'solid_white','ink_palette':{},
                                                   'white_outline_px':max(3,self.ink_outline_px.value())})
 
-    def change_ink_face(self,_index):
-        if self.ink_face_combo.isEnabled():
-            self._change_ink_appearance('ink_face',self.ink_face_combo.currentData(),'original')
+    def edit_ink_palette(self):
+        from .roundtrip_palette_dialog import InkPaletteDialog
+        row=self.current();edit=self.active_edit()
+        if self._style_batch_on():
+            members=self._style_batch_members(row)
+            edit=edit if edit in members else (members[0] if members else None)
+        if not row or not edit or not self.ink_palette_btn.isEnabled():
+            return
+        selected=edit['id'];batch_context=tuple(e['id'] for e in self._style_batch_members(row)) if self._style_batch_on() else None
+        dialog=InkPaletteDialog(edit,self)
+        if (dialog.exec()==QDialog.DialogCode.Accepted and row is self.current()
+                and ((batch_context is not None and batch_context==tuple(e['id'] for e in self._style_batch_members(row))) or
+                     (batch_context is None and self.active_edit() and self.active_edit()['id']==selected)) and dialog.changes):
+            from .roundtrip_style_preferences import resolved_fill_mode
+            changes=dialog.changes if self._style_batch_on() else {k:v for k,v in dialog.changes.items()
+                     if (resolved_fill_mode(edit) if k=='ink_fill' else edit.get(k))!=v}
+            if changes:self._apply_ink_appearance(row,edit,changes)
 
-    def change_ink_fill(self,_index):
-        if self.ink_fill_combo.isEnabled():
-            self._change_ink_appearance('ink_fill',self.ink_fill_combo.currentData(),'auto')
+    def _ink_combo_context(self):
+        row=self.current();edit=self.active_edit()
+        return (id(row),edit.get('id'),tuple(sorted(self._style_batch_ids)) if self._style_batch_on() else ()) if row is not None and edit is not None else None
+
+    def _queue_ink_combo(self,combo,index,field,default):
+        context=self._ink_combo_context()
+        if not combo.isEnabled() or context is None or not 0<=index<combo.count():return
+        # Capture the explicit selection rather than reading currentData
+        # later (configure_buttons can resync the combobox). Never rebuild
+        # the layout, change page/view or start a worker from inside a
+        # native popup's triggered/activated signal stack.
+        self._pending_ink_combo=(context,combo,field,combo.itemData(index),default)
+        self._ink_combo_timer.start(0)
+
+    def _commit_ink_combo(self):
+        request=self._pending_ink_combo
+        if request is None:return
+        context,combo,field,value,default=request
+        if combo._stable_popup is not None:
+            # User selection has committed, but platform hide/destruction
+            # may be a turn later. Do not start a worker until the menu is
+            # closed; hide outside the menu activation callback.
+            combo.hidePopup()
+            self._ink_combo_timer.start(0)
+            return
+        self._pending_ink_combo=None
+        if self._task is not None or not combo.isEnabled() or context!=self._ink_combo_context():
+            self._sync_ink_fill()
+            return
+        self._change_ink_appearance(field,value,default)
+
+    def change_ink_face(self,index):
+        self._queue_ink_combo(self.ink_face_combo,index,'ink_face','original')
+
+    def change_ink_fill(self,index):
+        self._queue_ink_combo(self.ink_fill_combo,index,'ink_fill','auto')
 
     def change_ink_outline(self,value):
         if self.ink_outline_px.isEnabled():
@@ -4700,6 +6293,7 @@ class RoundtripPage(QWidget):
         self._draw_kind='restore_original'
         self.canvas.set_mode(mode,'clear')
         self.brush_width.setVisible(mode=='brush')
+        if mode=='brush':self.canvas.set_live_brush_width(self.brush_width.value())
         self.overlay()
         self.say('在结果图上圈选要恢复的原字。选中的像素会换回原图，区外不变；Esc 可取消。')
 
@@ -4737,6 +6331,7 @@ class RoundtripPage(QWidget):
             self.table.scrollToItem(self.table.item(index,0),QAbstractItemView.ScrollHint.EnsureVisible)
 
     def overlay(self):
+        self.canvas.free_placement=bool((self._live_ink or {}).get('free_placement'))
         i=self.view.currentIndex()
         raw=i==0
         sources=raw and self.mark_origins.isChecked()
@@ -4748,6 +6343,9 @@ class RoundtripPage(QWidget):
             self.canvas.boxes([],-1)
             return
         spills=((row.get('registered') or {}).get('metrics') or {}).get('spill_boxes',[]) if i==2 else []
+        if i in (2,3) and self._draw_kind in ('translation_brush','add_donor_only'):
+            self.canvas.boxes([],-1)
+            return
         if i==3 and self._draw_kind=='restore_original':
             self.tip.setText('圈选要恢复的原图文字；选区外不会改动。')
             self.canvas.boxes([],-1)
@@ -4766,7 +6364,7 @@ class RoundtripPage(QWidget):
                 indices.append(j)
             self.tip.setText('绿色 ✓ 回贴，橙色 □ 保留原样。点图或清单即可切换。')
             selected=indices.index(self.table.currentRow()) if self.table.currentRow() in indices else -1
-            self.canvas.boxes(boxes,selected,pick_key='direct',table_indices=indices)
+            self.canvas.boxes(boxes,selected,pick_key='direct',table_indices=indices,style_indices=self._style_batch_indices())
             return
         clean_state=self._current_clean(row) if i==6 else None
         placement_rows=[];placement_indices=[]
@@ -4802,7 +6400,7 @@ class RoundtripPage(QWidget):
                    if guard else '这框没有通过清底核验，请在右侧选择其他框。')
         if i==5:guide='回传原件：未配准，仅查看；调整译字范围请切到导入图。'
         if i==4:
-            guide='只显示透明中文字层，不含回传背景。调整复核框后请重新提取；暂未清理原日文。'
+            guide='只显示透明译字。选一个框可直接填色或描边；清底和原画不会参与字形计算。'
         self.pick_donor_check.setVisible(i==2 and self._is_white_return(row))
         self.tip.setText(guide+(' 橙虚线：回传图超出原导出的内容，不会自动回贴。' if spills else ''))
         edits=row.get('edits',[]) if i in (0,2) else []
@@ -4814,7 +6412,7 @@ class RoundtripPage(QWidget):
                       if j in self._area_proposal else e for j,e in enumerate(edits)]
             scoped=with_bubble_scopes(proposed,regions)
             edits=[{k:v for k,v in e.items() if k!='whole_area'} if j in self._area_proposal else e for j,e in enumerate(scoped)]
-        output=self._edit_result_path(row) if i==3 and self._is_white_return(row) else None
+        output=self._edit_result_path(row) if i in (3,4) and self._is_white_return(row) else None
         if output and self._result_preview_path(row)==output:
             from .roundtrip_live_layout import box_at
             output=Path(output)
@@ -4822,15 +6420,18 @@ class RoundtripPage(QWidget):
             session=self._live_ink if self._live_ink and self._live_ink['dst']==output else None
             placement_rows=[];placement_indices=[]
             for idx,edit in enumerate(row.get('edits',[])):
-                if edit['id'] not in boxes:continue
+                if self._result_owner(row,output,edit['id'])!=edit['id']:continue
+                missing=edit['id'] not in boxes
+                if missing and (not self._shown_direct_result(row) or edit.get('focus_review')
+                                or edit['id'] in row.get('direct_excluded',set())):continue
                 is_group=bool(session and session.get('members') and edit['id']==session['key'])
                 if session and edit['id']==session['key']:
                     shape=box_at(session)
                 elif session and edit['id'] in session.get('members',{}):
                     member=session['members'][edit['id']]
                     shape=box_at(member,[member['offset'][0]+session['offset'][0],member['offset'][1]+session['offset'][1]])
-                else:shape=boxes[edit['id']] or geo.bounds(edit['donor'])
-                placement_rows.append({'id':edit['id'],'clear':edit['clear'],'placement':shape,'layout_group':is_group})
+                else:shape=boxes.get(edit['id']) or geo.bounds(edit['donor'])
+                placement_rows.append({'id':edit['id'],'clear':edit['clear'],'placement':shape,'layout_group':is_group,'unplaced':missing})
                 placement_indices.append(idx)
             active=self.active_edit()
             selected_key=(session['key'] if session else
@@ -4843,15 +6444,16 @@ class RoundtripPage(QWidget):
                                  else '紫框内拖动可移位，四角可等比缩放。相邻框可用「组合移动」。')
             else:
                 if self.canvas.target=='placement':self.canvas.set_mode('pan')
-                self.tip.setText('紫框是已回贴的译字。双击框可调整，也可从右侧选编号；按住 Alt／Option 单击可切换重叠框。')
-            self.canvas.boxes(placement_rows,selected,pick_key='placement',table_indices=placement_indices)
+                if i==3:self.tip.setText('紫框可双击移动或缩放。棕虚框尚无独立译字，选中后点「独立取字」；Alt／Option 单击切换重叠框。')
+            self.canvas.boxes(placement_rows,selected,pick_key='placement',table_indices=placement_indices,style_indices=self._style_batch_indices())
         elif i==6 and placement_rows:
             selected=placement_indices.index(self.table.currentRow()) if self.table.currentRow() in placement_indices else -1
-            self.canvas.boxes(placement_rows,selected,pick_key='placement',table_indices=placement_indices)
+            self.canvas.boxes(placement_rows,selected,pick_key='placement',table_indices=placement_indices,style_indices=self._style_batch_indices())
         else:
             self.canvas.boxes(edits,self.table.currentRow(),mark_sources=sources,show_outlines=(not raw or sources),
                               spill_boxes=spills,proposal=self._area_proposal,
-                              pick_key='donor' if i==2 and self.pick_donor_check.isChecked() else 'clear')
+                              pick_key='donor' if i==2 and self.pick_donor_check.isChecked() else 'clear',style_indices=self._style_batch_indices())
+        if self._style_batch_on():self.tip.setText('多选修图：点框或右侧清单选中／取消，青色标记为批量选择；最后点击修图按钮。')
         if i==6 and self.clean_repair_active() and guard:
             self.canvas.show_repair_guard(*guard)
 
@@ -4859,6 +6461,12 @@ class RoundtripPage(QWidget):
         if self._edits_loading or item.column()!=0:return
         row=self.current()
         if not row:return
+        if self._style_batch_on():
+            previous=self.table.blockSignals(True)
+            if not row.get('direct_unchecked') and 0<=item.row()<len(row['edits']):
+                item.setCheckState(CHECKED if row['edits'][item.row()].get('approved') else UNCHECKED)
+            self.table.blockSignals(previous)
+            self.refresh_review_status();return
         if self.clean_repair_active():
             previous=self.table.blockSignals(True)
             item.setCheckState(CHECKED if row['edits'][item.row()].get('approved') else UNCHECKED)
@@ -4979,8 +6587,12 @@ class RoundtripPage(QWidget):
 
     def begin_draw(self,key,mode='rectangle'):
         row=self.current()
-        if not row or (key!='add' and self.active_edit() is None):return
-        self.view.setCurrentIndex(2 if key=='donor' and row.get('registered') else 0)
+        if not row or (key not in ('add','add_donor_only') and self.active_edit() is None):return
+        if key=='add_donor_only' and not (row.get('imported_clean') and row.get('export') and
+              row.get('registered') and self._is_white_return(row) and self._task is None
+              and self._project_context is None and not self.clean_repair_active()):
+            self.say('请先导入可核验的整页清底图、白底译图，再框选未检测译字。');return
+        self.view.setCurrentIndex(2 if key in ('donor','add_donor_only') and row.get('registered') else 0)
         self._scope_extension_target=None
         self._draw_kind=key
         self._canvas_tool_mode=mode
@@ -4988,12 +6600,16 @@ class RoundtripPage(QWidget):
         self.canvas.set_mode(mode,key)
         self.overlay()
         self.brush_width.setVisible(mode=='brush')
+        if mode=='brush':self.canvas.set_live_brush_width(self.brush_width.value())
         self.say({'polygon':'点选轮廓，回车或点首点闭合；右键退一步，Esc 取消。','brush':'按住拖动涂抹，松开生成一个区域；删除选中框可撤销范围，Esc 取消。'}.get(mode,'在预览拖出矩形；Esc 取消。'))
 
     def end_draw(self):
+        if self._draw_kind in ('translation_brush','cleanfix'):
+            self.canvas.set_live_brush_width(self.brush_width.value())
         self._draw_kind=None
         self._scope_extension_target=None
         self.brush_width.hide()
+        self.canvas.translation_brush_preview_color=None
         self.canvas.set_draw(False)
         if hasattr(self,'canvas_tools'):self._sync_canvas_tools()
 
@@ -5103,6 +6719,15 @@ class RoundtripPage(QWidget):
                 self.begin('clean_repair',[(self._clean_job(),(state,target,value,method,fill,expand))])
             else:self.say('该框没有通过清底核验，请选另一个框。')
             return
+        if key=='add_donor_only':
+            try:
+                from .roundtrip_donor_pick import select
+                edit,meta=select(row,self._direct_edits(row),self.dest,value)
+                self.end_draw()
+                edits=copy.deepcopy(row['edits'])+[edit]
+                self._commit_separation(row,edits,meta,len(edits)-1,description='已新增独立译字层（未更改清底）')
+            except (OSError,ValueError) as exc:self.say(str(exc))
+            return
         if key!='add':
             if self.change_shape(key,value):self.end_draw();self.overlay()
             return
@@ -5124,10 +6749,12 @@ class RoundtripPage(QWidget):
         self.paint_queue(row['source'].stem.casefold())
         self.refresh_table(len(row['edits'])-1);self.configure_buttons()
 
-    def _commit_separation(self,row,edits,meta,index,*,description,exclude=None):
+    def _commit_separation(self,row,edits,meta,index,*,description,exclude=None,open_layout=False):
         # Keep verified source/return and authorization manifest intact.
         # The previous image remains on disk; its layout signature is now stale.
         before=(row['edits'],row['meta'])
+        was={k:row[k] for k in ('output','direct_output_signature','direct_unchecked',
+                                'direct_excluded','separation_undo') if k in row}
         direct_before=row.get('direct_unchecked')
         self.leave_live_ink()
         old_excluded=set(row.get('direct_excluded',set()))
@@ -5145,22 +6772,43 @@ class RoundtripPage(QWidget):
         self.paint_queue(self._clean_job())
         self.refresh_table(index)
         self.configure_buttons()
-        if row.get('direct_output'):self.start_direct_finish()
+        if row.get('direct_output'):
+            if open_layout:self._direct_reopen_key=row['edits'][index]['id']
+            self._pending_separation=(row,before,was,index)
+            self.start_direct_finish()
+            if self._task is None:
+                self._direct_reopen_key=None
+                self._rollback_separation()
+                return False
         else:self.say(description+'；点击「直接回贴」即可应用。')
         return True
+
+    def _rollback_separation(self):
+        pending=getattr(self,'_pending_separation',None)
+        self._pending_separation=None
+        if not pending:return
+        row,before,was,index=pending
+        row.update(edits=before[0],meta=before[1])
+        for k in ('output','direct_output_signature','direct_unchecked','direct_excluded','separation_undo'):
+            row.pop(k,None)
+        row.update(was)
+        try:self.save_row_review(row)
+        except (OSError,ValueError) as error:
+            self.say(f'旧成品未改，但复核记录回退失败：{error}')
+        self.refresh_table(index);self.preview();self.configure_buttons()
 
     def _can_separate(self,row,edit):
         return bool(row and edit and row.get('return') and self._is_white_return(row)
                     and row.get('imported_clean') and self._task is None
                     and self._project_context is None and not self.clean_repair_active()
-                    and not edit.get('focus_review') and edit['id'] not in row.get('direct_excluded',set()))
+                    and not edit.get('focus_review') and not edit.get('donor_only') and edit['id'] not in row.get('direct_excluded',set()))
 
     @staticmethod
     def _clear_group(edit):
         for field in ('whole_area','whole_area_scope','auto_covered','auto_group','no_paste','layered_issue'):
             edit.pop(field,None)
 
-    def separate_donor(self,checked=False):
+    def separate_donor(self,checked=False,*,open_layout=False):
         row=self.current();edit=self.active_edit();idx=self.table.currentRow()
         if not self._can_separate(row,edit):
             self.say('分离需本页已导入清底图及白底译图，且该框未排除。');return False
@@ -5169,6 +6817,7 @@ class RoundtripPage(QWidget):
         token=target.get('whole_area')
         for item in edits:
             if item is target or token and item.get('whole_area')==token:self._clear_group(item)
+        target.pop('split_ink_mask',None)
         target.update(independent_donor=True,approved=False,kind='layered_ink')
         if target.get('label')=='sfx' and not target.get('allow_donor_extension'):
             from .roundtrip_split import complete_sfx_bounds
@@ -5180,7 +6829,7 @@ class RoundtripPage(QWidget):
             except (OSError,ValueError) as exc:
                 self.say(str(exc));return False
         return self._commit_separation(row,edits,copy.deepcopy(row['meta']),idx,
-                                       description='已设为独立取字，清底图未改')
+                                       description='已设为独立取字，清底图未改',open_layout=open_layout)
 
     def choose_split_box(self,checked=False):
         row=self.current();edit=self.active_edit()
@@ -5195,34 +6844,55 @@ class RoundtripPage(QWidget):
     def split_box(self,axis,percent):
         row=self.current();edit=self.active_edit();idx=self.table.currentRow()
         if not self._can_separate(row,edit):return False
-        from .roundtrip_split import divide
+        from .roundtrip_split import divide, exact_partition
         meta=copy.deepcopy(row['meta']);w,h=meta['width'],meta['height']
+        exact=None;pose={}
+        result=self._shown_direct_result(row)
         try:
+            if result:
+                if clean_preview.stale_full_sheet(self.dest,result):
+                    self._direct_split_after_rebuild=(row,edit['id'],axis,percent)
+                    row.pop('clean_state',None);row.pop('clean_signature',None)
+                    self.start_direct_finish()
+                    if self._task is None:self._direct_split_after_rebuild=None
+                    return self._task is not None
+                receipt=json.loads(service.workspace_sidecar(self.dest,Path(result)).read_text(encoding='utf-8'))
+                if receipt.get('full_sheet_lettering'):
+                    from .roundtrip_layer_archive import load
+                    _,archive=load(self.dest,Path(result),receipt,(h,w))
+                    if not archive:raise ValueError('请先重新回贴当前页，恢复独立译字层。')
+                    exact=exact_partition(archive,edit['id'],axis,percent)
+                    entry=next(e for e in receipt['regions'] if e['id']==edit['id'])
+                    pose={k:entry[k] for k in ('paste_offset','paste_scale') if k in entry}
+                    if pose:
+                        pose['split_anchor_xy']=entry.get('paste_anchor_xy') or archive['base'][edit['id']][3]
             original=next(r for r in meta['regions'] if r['id']==edit['id'])
             cbox=geo.bounds(edit['clear'])
             dim=0 if axis=='x' else 1
             cut_edge=round(cbox[dim]+(cbox[dim+2]-cbox[dim])*percent/100)
             clears=divide(edit['clear'],axis,percent,w,h,edge=cut_edge)
             donor_shape=edit['donor']
-            if edit.get('label')=='sfx' and not edit.get('allow_donor_extension') and not edit.get('independent_donor'):
+            if not exact and edit.get('label')=='sfx' and not edit.get('allow_donor_extension') and not edit.get('independent_donor'):
                 from .roundtrip_split import complete_sfx_bounds
                 aligned=Path(row['registered']['path'])
                 if sha(aligned)!=row['registered']['aligned_sha256']:
                     raise ValueError('配准预览已变化，请重新导入译图。')
                 donor_shape=complete_sfx_bounds(read(aligned),donor_shape)
             dbox=geo.bounds(donor_shape)
-            donors=divide(donor_shape,axis,percent,w,h,
+            donors=exact[0] if exact else divide(donor_shape,axis,percent,w,h,
                           edge=cut_edge if dbox[dim]<cut_edge<dbox[dim+2] else None)
         except (ValueError,OSError,StopIteration) as exc:self.say(str(exc) or '未找到原框。');return False
         existing={r['id'] for r in meta['regions']}
         new='m'+str(1+max([int(k[1:]) for k in existing if re.fullmatch(r'm\d+',k)] or [0]))
         children=[];regions=[]
-        for key,clear,donor in zip((edit['id'],new),clears,donors):
+        for i,(key,clear,donor) in enumerate(zip((edit['id'],new),clears,donors)):
             part=copy.deepcopy(edit);self._clear_group(part)
             part.update(id=key,clear=clear,donor=donor,origin='koharu_edited' if edit.get('origin')=='koharu' else edit.get('origin','manual'),
                         independent_donor=True,approved=False,kind='layered_ink')
             part.pop('allow_donor_extension',None)
             part.pop('paste_offset',None);part.pop('paste_scale',None)
+            part.pop('split_ink_mask',None);part.pop('split_anchor_xy',None)
+            if exact:part.update(split_ink_mask=exact[1][i],**copy.deepcopy(pose))
             children.append(part)
             region=copy.deepcopy(original)
             region.update(id=key,shape=clear,bbox_xyxy=geo.bounds(clear),origin=part['origin'],split_parent=original.get('split_parent',original['id']))
@@ -5232,6 +6902,9 @@ class RoundtripPage(QWidget):
         if token:
             for item in edits:
                 if item.get('whole_area')==token:self._clear_group(item)
+        if exact:
+            for part in edits:
+                if part['id'] in exact[2]:part['split_ink_mask']=exact[2][part['id']]
         edits[idx:idx+1]=children
         pos=meta['regions'].index(original);meta['regions'][pos:pos+1]=regions
         return self._commit_separation(row,edits,meta,idx,description='已拆成两个独立取字框，清底图未改')
@@ -5239,6 +6912,8 @@ class RoundtripPage(QWidget):
     def change_shape(self,key,val):
         row=self.current();e=self.active_edit()
         if not row or e is None:return False
+        if e.get('donor_only'):
+            self.say('独立译字层，仅在结果图修改位置及样式；可删除后重新选取。');return False
         if e.get('whole_area'):
             self.say('请先点「拆回检测框」，再调整框的形状。');return False
         try:
@@ -5249,8 +6924,10 @@ class RoundtripPage(QWidget):
             val=geo.validate(val,*dims)
         except ValueError as exc:
             self.say(str(exc));self.overlay();return False
-        manual_extension=(key=='donor' and self._scope_extension_target==(row['source'],e['id'])
-                          and self._can_explicit_extension(row,e))
+        manual_extension=(key=='donor' and self._can_explicit_extension(row,e) and (
+            self._scope_extension_target==(row['source'],e['id']) or
+            bool(row.get('imported_clean') and self._shown_direct_result(row))))
+
         if val!=e[key] or manual_extension:
             changes={'donor':val}
             if manual_extension or 'allow_donor_extension' in e:
@@ -5314,6 +6991,13 @@ class RoundtripPage(QWidget):
     def delete_row(self):
         row=self.current();i=self.table.currentRow()
         if row and 0<=i<len(row['edits']):
+            if row['edits'][i].get('donor_only'):
+                key=row['edits'][i]['id']
+                edits=[copy.deepcopy(e) for e in row['edits'] if e['id']!=key]
+                meta=copy.deepcopy(row['meta'])
+                meta['regions']=[r for r in meta['regions'] if r['id']!=key]
+                self._commit_separation(row,edits,meta,min(i,len(edits)-1),description='已还原未归属译字（未更改清底）')
+                return
             if row['edits'][i].get('whole_area'):
                 self.say('请先拆回检测框，再删除单个检测框。');return
             self.checkpoint(row);row['edits'].pop(i)

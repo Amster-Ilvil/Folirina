@@ -24,7 +24,7 @@ IMAGE_DIR, RECORD_DIR = "图片", "记录"
 STORAGE_ROOTS = (IMAGE_DIR, RECORD_DIR)
 _REQUIRED_DIRS = (SECTIONS[0], *STORAGE_ROOTS)
 NEW_PROJECT_REQUIRED = "只支持新版「提取与回贴」工作区，请新建工作区后导入原图。原文件不会改动。"
-RECORD_EXTENSIONS = {".json", ".txt"}
+RECORD_EXTENSIONS = {".json", ".txt", ".npz"}
 
 
 def artifact_relative(root: Path, relative: Path) -> Path:
@@ -98,6 +98,29 @@ def require_manifest(path: Path) -> dict:
     return data
 
 
+
+def resolve_project_folder(path: Path) -> Path:
+    """Accept the workspace itself or one of its known storage folders only."""
+    selected = Path(path).expanduser().resolve()
+    for candidate in (selected, *selected.parents):
+        marker = candidate / MARKER
+        if not marker.exists() and not marker.is_symlink():
+            continue
+        relative = selected.relative_to(candidate)
+        allowed = not relative.parts or (
+            len(relative.parts) == 1 and relative.parts[0] in _REQUIRED_DIRS
+        ) or (
+            len(relative.parts) == 2 and relative.parts[0] in STORAGE_ROOTS
+            and relative.parts[1] in SECTIONS[1:]
+        )
+        if not allowed:
+            break
+        require_manifest(candidate)
+        return candidate
+    # Keep the specific errors for malformed projects or the wrong workflow.
+    require_manifest(selected)
+    return selected
+
 def write_queue(root: Path, originals) -> None:
     root = Path(root).resolve()
     data = require_manifest(root)
@@ -111,6 +134,36 @@ def write_queue(root: Path, originals) -> None:
         names.append(p.name)
         seen.add(stem_key(p))
     data.update(pages=names, updated_at=_now_iso())
+    save_json(root / MARKER, data)
+
+
+def resume_index(path: Path, originals: list[Path]) -> int:
+    """Restore by original filename, not a potentially reordered row number."""
+    if not originals:
+        return -1
+    data = require_manifest(path)
+    name = data.get("last_page")
+    if isinstance(name, str):
+        for i, source in enumerate(originals):
+            if source.name == name:
+                return i
+    index = data.get("last_page_index", 0)
+    if type(index) is not int:
+        index = 0
+    return max(0, min(index, len(originals) - 1))
+
+
+def remember_page(path: Path, source: Path) -> None:
+    """Write only the project cursor, preserving its queue and other fields."""
+    root = Path(path).resolve()
+    data = require_manifest(root)
+    source = Path(source)
+    if source.parent.resolve() != root / SECTIONS[0] or source.name not in data["pages"]:
+        return
+    index = data["pages"].index(source.name)
+    if data.get("last_page") == source.name and data.get("last_page_index") == index:
+        return
+    data.update(last_page=source.name, last_page_index=index)
     save_json(root / MARKER, data)
 
 
@@ -185,6 +238,19 @@ def list_projects(root: Path, extra=()) -> list[Path]:
     return sorted(results, key=lambda p: (results[p], p.name.casefold()), reverse=True)
 
 
+def rename_project(workspace_root: Path,path: Path,name: str) -> Path:
+    from .workspace_rename import rename_workspace
+    original=Path(path).expanduser()
+    group=Path(workspace_root).expanduser().resolve()/GROUP
+    if original.is_symlink() or group.is_symlink():
+        raise ValueError("不能改名链接指向的项目。")
+    project=original.resolve()
+    if project==group or group.is_relative_to(project):
+        raise ValueError("这是工作区容器，不是独立项目。")
+    require_manifest(project)
+    return rename_workspace(project,name,marker=MARKER,sections=(RECORD_DIR,),reserved=(GROUP,'projects'))
+
+
 def reset_processing(path: Path) -> Path:
     original = Path(path).expanduser()
     if original.is_symlink():
@@ -254,6 +320,7 @@ def _page_file_owners(relative: Path) -> set[str]:
     suffixes = {
         ("03_回贴成品", ".png"): ("-直接回贴",),
         ("03_回贴成品", ".json"): ("-直接回贴",),
+        ("03_回贴成品", ".npz"): ("-直接回贴",),
         ("07_清底预览", ".png"): ("-直接", "-检测清底", "-检测清底-范围"),
         ("07_清底预览", ".json"): ("-检测清底",),
         ("09_白底翻译图", ".txt"): ("-翻译说明",),

@@ -176,7 +176,109 @@ def _paired_mark_cavities(contours, tree, choices, distance, shape, shift):
     return tuple(choices)
 
 
-def bounded_white_fill(donor, window, scope, *, glyphs=None, pad=32, legacy=False):
+def nested_glyph_counter_cluster(contours, tree, hole):
+    """Distinguish aligned, solid internal counters from text on paper.
+
+    Outlined CJK radicals can contain many small black divider bars. Their
+    number alone cannot establish a balloon. Require several parallel,
+    rectangular counters, sparse aggregate area, a shaped (non-paper)
+    cavity, and another substantial thin-rim chamber on the SAME keyline.
+    This is geometric evidence, not a whitelist of characters.
+    """
+    contour=contours[hole]
+    area=cv.contourArea(contour)
+    parent=tree[hole,3]
+    if parent<0 or area<200:return False
+    x,y,w,h=cv.boundingRect(contour)
+    if min(w,h)<12 or area/max(1.,cv.contourArea(cv.convexHull(contour)))>.93:return False
+    outer=contours[parent]
+    outer_area=cv.contourArea(outer)
+    if not .24<=area/max(1.,outer_area)<=.88:return False
+    islands=[]
+    child=tree[hole,2]
+    while child>=0:
+        a=cv.contourArea(contours[child])
+        if a>=max(5,.0015*area):islands.append((child,a))
+        child=tree[child,0]
+    if not 4<=len(islands)<=24:return False
+    sizes=np.asarray([a for _,a in islands])
+    if sizes.max()>.055*area or sizes.sum()>.22*area:return False
+    bars=[]
+    for child,a in islands:
+        box=cv.boxPoints(cv.minAreaRect(contours[child]))
+        vectors=np.roll(box,-1,axis=0)-box
+        lengths=np.linalg.norm(vectors,axis=1)
+        short,long=float(lengths.min()),float(lengths.max())
+        if short<1.5 or not 1.7<=long/short<=10 or a<.65*short*long:continue
+        # Rectangular solid bars are the common counter form; a small
+        # nested cut is also fine, but full outlined letters are not bars.
+        sub=tree[child,2]
+        if sub>=0 and cv.contourArea(contours[sub])>.24*a:continue
+        axis=vectors[int(np.argmax(lengths))]
+        angle=float(np.arctan2(axis[1],axis[0]))%np.pi
+        bars.append((angle,short,long,np.mean(box,axis=0)))
+    if len(bars)<max(4,.70*len(islands)):return False
+    aligned=[]
+    for angle,*_ in bars:
+        compatible=[b for b in bars if abs((b[0]-angle+np.pi/2)%np.pi-np.pi/2)<=np.deg2rad(14)]
+        if len(compatible)>len(aligned):aligned=compatible
+    if len(aligned)<max(4,.70*len(islands)):return False
+    paired=set()
+    for i,(_,thin,long,center) in enumerate(aligned):
+        for j,(_,thin2,long2,center2) in enumerate(aligned[i+1:],i+1):
+            if (.63<=thin/thin2<=1.58 and .64<=long/long2<=1.56
+                and .15*max(long,long2)<=np.linalg.norm(center-center2)<=1.9*max(long,long2)):
+                paired.update((i,j))
+    if len(paired)<4:return False
+    # A single speech bubble with repeated printed marks is not an outlined
+    # radical. Validate the sibling chamber and thin, real outer keyline.
+    ox,oy,ow,oh=cv.boundingRect(outer)
+    if ow*oh>2_500_000:return False
+    shape=(oh,ow);shift=(-ox,-oy)
+    shell=cv.drawContours(np.zeros(shape,np.uint8),contours,parent,1,cv.FILLED,offset=shift)
+    dist=cv.distanceTransform(np.pad(shell,1),cv.DIST_L2,5)[1:-1,1:-1]
+    limit=max(3.5,.095*min(w,h))
+    rim=cv.drawContours(np.zeros(shape,np.uint8),contours,hole,1,1,offset=shift)>0
+    near=float(np.quantile(dist[rim],.15))
+    if near>limit:return False
+    sibling=tree[parent,2]
+    while sibling>=0:
+        if sibling!=hole and cv.contourArea(contours[sibling])>=.10*outer_area:
+            edge=cv.drawContours(np.zeros(shape,np.uint8),contours,sibling,1,1,offset=shift)>0
+            if float(np.quantile(dist[edge],.15))<=max(3.,1.8*near):
+                return True
+        sibling=tree[sibling,0]
+    return False
+
+
+def lettering_container_hole(contours, tree, hole):
+    """Recognize a balloon/panel cavity with several disconnected ink islands."""
+    _,_,width,height=cv.boundingRect(contours[hole])
+    if min(width,height)<60 or cv.contourArea(contours[hole])<6000:
+        return False
+    if nested_glyph_counter_cluster(contours,tree,hole):
+        return False
+    child=tree[hole,2]
+    islands=[]
+    while child!=-1:
+        area=cv.contourArea(contours[child])
+        if area>=13:
+            islands.append((child,area))
+            if len(islands)>=7:return True
+        child=tree[child,0]
+    if len(islands)<3:
+        return False
+    space=cv.contourArea(contours[hole])
+    # Several small hollow islands in a compact cavity can be the nested
+    # strokes of a single outlined ideograph, not text inside a balloon.
+    # The solid, similarly sized dividers of 嘩 are a typical example.
+    micro_counters=(space<18000 and
+                    all(tree[j,2]!=-1 and area<=.045*space for j,area in islands) and
+                    max(area for _,area in islands)<=3.2*min(area for _,area in islands))
+    return not micro_counters
+
+
+def bounded_white_fill(donor, window, scope, *, glyphs=None, pad=32, legacy=False, lettering_only=False):
     """Use untouched return pixels as read-only contour evidence.
 
     Resized redraws can cross the original detector margin. Evaluate whether a
@@ -191,10 +293,23 @@ def bounded_white_fill(donor, window, scope, *, glyphs=None, pad=32, legacy=Fals
     permit[box]=scope
     accepted=np.zeros_like(permit)
     accepted[box]=(perceptible_ink(donor[window]) if glyphs is None else glyphs)&scope
-    return outlined_white_fill(donor[b:d,a:c],permit,evidence=accepted,legacy=legacy)[box]
+    # Keep a small synthetic paper margin even when the authorized crop touches
+    # the physical page edge. Without it, a usable outlined glyph clipped by
+    # the page boundary is rejected as an open contour. Padded pixels remain
+    # unauthorized; they supply contour context only.
+    edge_pad=4 if (x<=4 or y<=4 or u>=w-4 or v>=h-4) else 0
+    context=(cv.copyMakeBorder(donor[b:d,a:c],edge_pad,edge_pad,edge_pad,edge_pad,
+                               cv.BORDER_CONSTANT,value=(255,255,255))
+             if edge_pad else donor[b:d,a:c])
+    padded_permit=np.pad(permit,edge_pad) if edge_pad else permit
+    padded_evidence=np.pad(accepted,edge_pad) if edge_pad else accepted
+    recovered=outlined_white_fill(context,padded_permit,evidence=padded_evidence,legacy=legacy,
+                                 lettering_only=lettering_only)
+    recovered=recovered[edge_pad:edge_pad+d-b,edge_pad:edge_pad+c-a]
+    return recovered[box]
 
 
-def outlined_white_fill(donor, scope, *, gray_base=None, evidence=None, legacy=False):
+def outlined_white_fill(donor, scope, *, gray_base=None, evidence=None, legacy=False, lettering_only=False):
     """Bounded, bright innermost stroke interiors; skip nested counters and paper."""
     gray=cv.cvtColor(donor,cv.COLOR_RGB2GRAY)
     safe_scope=cv.erode(scope.astype(np.uint8),np.ones((3,3),np.uint8))!=0
@@ -206,8 +321,18 @@ def outlined_white_fill(donor, scope, *, gray_base=None, evidence=None, legacy=F
     tree=tree[0]
     max_area=(.34 if gray_base is not None else .56)*int(scope.sum())
     for i,outer in enumerate(contours):
-        if tree[i,3]!=-1 or tree[i,2]==-1:
+        if tree[i,2]==-1:
             continue
+        parent=tree[i,3]
+        if parent!=-1:
+            if not lettering_only:
+                continue
+            depth=0
+            while parent!=-1:
+                depth+=1
+                parent=tree[parent,3]
+            if depth%2:
+                continue
         x,y,w,h=cv.boundingRect(outer)
         area=cv.contourArea(outer)
         if area<20 or area>max_area or x==0 or y==0 or x+w==scope.shape[1] or y+h==scope.shape[0]:
@@ -252,8 +377,22 @@ def outlined_white_fill(donor, scope, *, gray_base=None, evidence=None, legacy=F
                 choices[j]=True
         choices=_interior_labels(contours,tree,tree[i,2],choices,
                                   joined=evidence is not None and gray_base is None and not legacy)
+        if lettering_only:
+            # An outlined word can form a single connected silhouette. A
+            # larger attached radical may exceed the thin-rim heuristic on
+            # its own; comparable proven sibling strokes support it.
+            supported=[cv.contourArea(contours[j]) for j,yes in choices.items()
+                       if yes and cv.contourArea(contours[j])>=100
+                       and not lettering_container_hole(contours,tree,j)]
+            if supported and area<=24_000:
+                typical=float(np.median(supported))
+                for j,yes in choices.items():
+                    if (not yes and tree[j,2]!=-1 and
+                            .55*typical<=cv.contourArea(contours[j])<=3.5*typical
+                            and not lettering_container_hole(contours,tree,j)):
+                        choices[j]=True
         for j,eligible in choices.items():
-            if eligible:
+            if eligible and not (lettering_only and lettering_container_hole(contours,tree,j)):
                 cv.drawContours(candidate,contours,j,1,-1,offset=shift)
                 k=tree[j,2]
                 while k!=-1:
@@ -263,7 +402,10 @@ def outlined_white_fill(donor, scope, *, gray_base=None, evidence=None, legacy=F
         inner=(candidate!=0)&(edges[roi]==0)
         if gray_base is None:
             inner &= donor[roi].min(axis=2)>=188
-        if inner.sum()<max(8,(.34 if gray_base is not None else .08)*area):
+        # A short outlined mark can touch a much larger balloon perimeter.
+        # Its own verified cavity, not the balloon area, sets its size floor.
+        minimum=8 if lettering_only else max(8,(.34 if gray_base is not None else .08)*area)
+        if inner.sum()<minimum:
             continue
         allowed=inner & scope[roi]
         if evidence is not None:
@@ -275,6 +417,38 @@ def outlined_white_fill(donor, scope, *, gray_base=None, evidence=None, legacy=F
             if np.any(patch.astype(bool)&~(scope[roi] if gray_base is not None else safe_scope[roi])):
                 continue
         fill[roi]|=allowed
+    if lettering_only and evidence is not None:
+        # A slanted punctuation stroke can touch a balloon outline, whose
+        # large parent contour is not reliable evidence. Its closed white
+        # capsule has its own tight, overwhelmingly selected rim instead.
+        kernel=np.ones((3,3),np.uint8)
+        for i,contour in enumerate(contours):
+            if tree[i,3]<0:
+                continue
+            area=cv.contourArea(contour)
+            if not 35<=area<=4800 or lettering_container_hole(contours,tree,i):
+                continue
+            parent=tree[i,3]
+            depth=0
+            while parent!=-1:
+                depth+=1
+                parent=tree[parent,3]
+            if depth%2==0:
+                continue  # Dark islands inside white cavities are not fill.
+            _,(u,v),_=cv.minAreaRect(contour)
+            short,long=sorted((u,v))
+            if short<2.5 or long<2.4*short or area<.46*short*long:
+                continue
+            x,y,w,h=cv.boundingRect(contour)
+            a,b,c,d=max(0,x-2),max(0,y-2),min(scope.shape[1],x+w+2),min(scope.shape[0],y+h+2)
+            roi=np.s_[b:d,a:c]
+            closed=cv.drawContours(np.zeros((d-b,c-a),np.uint8),contours,i,1,-1,offset=(-a,-b))>0
+            rim=(cv.dilate(np.uint8(closed),kernel)>0)&~closed
+            if not rim.any() or np.count_nonzero(rim&evidence[roi])<.65*rim.sum():
+                continue
+            bright=closed & (donor[roi].min(axis=2)>=188)
+            if bright.sum()>=.64*area and np.count_nonzero(bright & scope[roi])>=.85*bright.sum():
+                fill[roi]|=bright & scope[roi]
     return fill!=0
 
 
@@ -317,6 +491,32 @@ def original_ink_keyline(donor, face):
     tint*=min(1.,155./max(1.,float(tint.max())))
     weight=np.where(support,np.clip((2.7-distance)/1.65,0,1),0).astype(np.float32)
     return weight,tint
+
+
+def explicit_letter_counters(glyph, permitted):
+    """Opaque fill for the enclosed pockets of this glyph, from its own alpha.
+
+    Do not use page luminance or the blended image. The flood isolates each
+    cavity from the exterior, including narrow counters larger than the
+    search limits used for *automatic* color inference.
+    """
+    ink=np.asarray(glyph,dtype=bool)
+    free=np.pad(np.uint8(~ink),1,constant_values=1)
+    cv.floodFill(free,None,(0,0),2,flags=4)
+    enclosed=free[1:-1,1:-1]==1
+    count,labels,stats,_=cv.connectedComponentsWithStats(np.uint8(enclosed),connectivity=4)
+    result=np.zeros_like(ink)
+    for key,(x,y,w,h,area) in enumerate(stats[1:],1):
+        if area<1:
+            continue
+        win=np.s_[y:y+h,x:x+w]
+        pocket=labels[win]==key
+        # A pocket cut by another owned layer or a protected balloon border
+        # isn't safe to fill; don't bridge the gap or paint over neighbors.
+        if np.any(pocket & ~permitted[win]):
+            continue
+        result[win]|=pocket
+    return result
 
 
 def solid_white_counters(donor, scope, glyphs):
