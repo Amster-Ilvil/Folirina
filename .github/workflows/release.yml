@@ -29,6 +29,8 @@ jobs:
     name: Core quality gate
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +40,8 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: pyproject.toml
+      - name: Install Linux Qt runtime dependencies
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 libxcb-xinerama0 libx11-xcb1 libfontconfig1
       - name: Install audit dependencies
         run: |
           python -m pip install -U pip wheel setuptools

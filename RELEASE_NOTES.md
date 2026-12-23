@@ -1,12 +1,13 @@
-# Folirina v3.1.3
+# Folirina v3.2.0
 
 **跨平台漫画高清重制与中文文字迁移工作台**
 
-本次发布基于 Folirina `main` 的 3.1.3 版本，在 v3.0.0 基础上更新桌面工作区、图像处理及网页版。
+本次发布基于 Folirina `main` 的 3.2.0 版本，在 v3.0.0 基础上更新桌面工作区、图像处理及网页版。
 
 ## 主要更新
 
-- **提取与回贴**：增加独立的文字区域提取、导入、配准、修复与回贴流程，并完善手动复核和工作区状态管理。
+- **提取与回贴**：完善独立文字区域提取、整页导入与配准，以及回贴、修复和人工复核工作区。
+- **回贴图层**：更新可编辑文字图层、填充与描边、样式分组、文字画笔、原图恢复及整页修复相关运行时。
 - **文字迁移与图像处理**：改善区域边界、字形保护、局部修复及彩色背景、深色气泡和网点纹理的处理。
 - **人工复核**：完善选区、局部修复、文字重排、局部对比及项目状态保存。
 - **批量与模型运行时**：完善页级缓存、继续处理、Koharu 检测及可选 LaMa 修复路径。
@@ -16,10 +17,10 @@
 
 | 平台 | 文件 |
 | --- | --- |
-| macOS Apple Silicon (arm64) | `Folirina_3.1.3_macOS_AppleSilicon.dmg`、`.app.zip` |
-| macOS Intel (x86_64) | `Folirina_3.1.3_macOS_Intel.dmg`、`.app.zip` |
-| Windows x64 | `Folirina_3.1.3_Windows_x64.zip` |
-| Linux x64 | `Folirina_3.1.3_Linux_x64.tar.gz` |
+| macOS Apple Silicon (arm64) | `Folirina_3.2.0_macOS_AppleSilicon.dmg`、`.app.zip` |
+| macOS Intel (x86_64) | `Folirina_3.2.0_macOS_Intel.dmg`、`.app.zip` |
+| Windows x64 | `Folirina_3.2.0_Windows_x64.zip` |
+| Linux x64 | `Folirina_3.2.0_Linux_x64.tar.gz` |
 
 另附 `SHA256SUMS.txt` 和 `BUILD-INFO.txt`，可校验安装包及对应构建提交。
 
