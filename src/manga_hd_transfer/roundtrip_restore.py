@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import unicodedata
 from pathlib import Path
 
 from . import roundtrip_service as service, roundtrip_geometry as geo
@@ -45,7 +46,7 @@ class RestoreState:
         if key not in cache:
             from .roundtrip_workspace import artifact_directory
             directory=artifact_directory(self.dest,section,records=records)
-            try:cache[key]={item.name for item in directory.iterdir()}
+            try:cache[key]={unicodedata.normalize('NFC',item.name) for item in directory.iterdir()}
             except FileNotFoundError:cache[key]=set()
             except OSError:cache[key]=None
         return cache[key]
@@ -53,7 +54,7 @@ class RestoreState:
     def _artifact_file(self,section,name,*,records=False):
         """Skip known-missing names; resolve present or unknown paths securely."""
         names=RestoreState._section_names(self,section,records=records)
-        if names is not None and name not in names:return None
+        if names is not None and unicodedata.normalize('NFC',name) not in names:return None
         return service.workspace_path(self.dest,Path(section)/name)
 
     def _draft_path(self,row):

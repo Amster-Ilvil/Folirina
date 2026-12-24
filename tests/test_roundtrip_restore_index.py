@@ -1,3 +1,6 @@
+import json
+import unicodedata
+
 from PIL import Image
 import pytest
 
@@ -71,3 +74,36 @@ def test_borrowed_restore_helpers_fall_back_without_batch_index(tmp_path):
 
     assert "imported_clean" not in row
     assert "imported_clean_error" not in row
+
+
+def test_workspace_restore_matches_decomposed_unicode_artifact_names(monkeypatch, tmp_path):
+    root = workspace.create(tmp_path, "restore-hfs-normalization")
+    source = root / "00_原图" / "café.png"
+    Image.new("RGB", (16, 16), "white").save(source)
+    workspace.write_queue(root, [source])
+    export_dir = root / "图片" / "01_透明导出"
+    record_dir = root / "记录" / "01_透明导出"
+    export_dir.mkdir(parents=True)
+    record_dir.mkdir(parents=True)
+    exported = export_dir / unicodedata.normalize("NFD", source.name)
+    Image.new("RGBA", (16, 16), (255, 255, 255, 0)).save(exported)
+    metadata = dict(width=16, height=16, regions=[],
+                    source_sha256=service.sha(source), export_sha256=service.sha(exported))
+    record = record_dir / unicodedata.normalize("NFD", f"{source.stem}.json")
+    record.write_text(json.dumps(metadata), encoding="utf-8")
+
+    original_workspace_path = service.workspace_path
+
+    def hfs_workspace_path(path_root, relative):
+        path = original_workspace_path(path_root, relative)
+        if path.exists():
+            return path
+        decomposed = path.with_name(unicodedata.normalize("NFD", path.name))
+        return decomposed if decomposed.exists() else path
+
+    monkeypatch.setattr(service, "workspace_path", hfs_workspace_path)
+    state = RestoreState(root, include_sfx=True)
+    row = {"source": source, "edits": [], "message": "待检测"}
+
+    assert state.restore_page(source.stem, row) == "found"
+    assert row["export"].name == exported.name
