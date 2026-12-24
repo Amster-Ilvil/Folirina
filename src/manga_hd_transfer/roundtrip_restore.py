@@ -35,6 +35,24 @@ class RestoreState:
         self.dest=root
         self.include_sfx=include_sfx
         self._project_context=None
+        self._artifact_names={}
+
+    def _section_names(self,section,*,records=False):
+        """Cache a section's names for one restore pass, not one path per page."""
+        key=(section,records)
+        if key not in self._artifact_names:
+            from .roundtrip_workspace import artifact_directory
+            directory=artifact_directory(self.dest,section,records=records)
+            try:self._artifact_names[key]={item.name for item in directory.iterdir()}
+            except FileNotFoundError:self._artifact_names[key]=set()
+            except OSError:self._artifact_names[key]=None
+        return self._artifact_names[key]
+
+    def _artifact_file(self,section,name,*,records=False):
+        """Skip known-missing names; resolve present or unknown paths securely."""
+        names=self._section_names(section,records=records)
+        if names is not None and name not in names:return None
+        return service.workspace_path(self.dest,Path(section)/name)
 
     def _draft_path(self,row):
         return service.workspace_path(self.dest,Path('检测草稿')/f"{row['source'].stem}.json")
@@ -47,11 +65,13 @@ class RestoreState:
 
     def restore_page(self,key,row):
         try:
-            p=service.workspace_path(self.dest,Path('01_透明导出')/f"{row['source'].stem}.png")
-            meta_path=service.workspace_path(self.dest,Path('01_透明导出')/f"{row['source'].stem}.json")
-            draft=self._draft_path(row)
-            use_draft=draft.is_file()
-            if use_draft and p.is_file() and meta_path.is_file():
+            stem=row['source'].stem
+            p=self._artifact_file('01_透明导出',f'{stem}.png')
+            meta_path=self._artifact_file('01_透明导出',f'{stem}.json',records=True)
+            draft=self._artifact_file('检测草稿',f'{stem}.json',records=True)
+            use_draft=draft is not None and draft.is_file()
+            if (use_draft and p is not None and p.is_file()
+                    and meta_path is not None and meta_path.is_file()):
                 saved=json.loads(draft.read_text(encoding='utf-8'))
                 prior=json.loads(meta_path.read_text(encoding='utf-8'))
                 # Older versions wrote an empty detection draft over an active
@@ -62,22 +82,26 @@ class RestoreState:
                     use_draft=False
             if use_draft:
                 self._restore_draft(key,row,draft)
-                review=self.review_path(row)
-                if review.is_file() and json.loads(review.read_text(encoding='utf-8')).get('metrics',{}).get('origin')=='same_name_preview':
-                    self.load_review_state(row)
+                review=self._artifact_file('复核记录',f'{stem}.json',records=True)
+                if (review is not None and review.is_file()
+                        and json.loads(review.read_text(encoding='utf-8')).get('metrics',{}).get('origin')=='same_name_preview'):
+                    self.load_review_state(row,review)
                 self._restore_early_path(row)
                 return "draft"
-            review=self.review_path(row)
-            if not meta_path.is_file() and review.is_file() and json.loads(review.read_text(encoding='utf-8')).get('direct_return'):
+            review=self._artifact_file('复核记录',f'{stem}.json',records=True)
+            if (meta_path is None or not meta_path.is_file()) and review is not None and review.is_file() and json.loads(review.read_text(encoding='utf-8')).get('direct_return'):
                 row['meta']=service.manual_meta(row['source'])
-                self.load_review_state(row)
+                self.load_review_state(row,review)
                 if row.get('registered'):
                     self._restore_early_path(row)
                     return "found"
                 row.pop('meta',None)
-            if not p.is_file() and not meta_path.is_file():
+            if ((p is None or not p.is_file())
+                    and (meta_path is None or not meta_path.is_file())):
                 self._restore_early_path(row)
                 return "ready"
+            if p is None or meta_path is None:
+                raise ValueError()
             data=json.loads(meta_path.read_text(encoding='utf-8'))
             if not p.is_file() or data['source_sha256']!=sha(row['source']):raise ValueError()
             if data.get('export_sha256') and data['export_sha256']!=sha(p):raise ValueError()
@@ -86,7 +110,8 @@ class RestoreState:
                 if 'shape' in r:geo.validate(r['shape'],data['width'],data['height'])
                 if 'export_outline' in r:geo.validate(r['export_outline'],data['width'],data['height'])
             self._install_export_state(row,data,p)
-            self.load_review_state(row);self._restore_early_path(row);return "found"
+            if review is not None and review.is_file():self.load_review_state(row,review)
+            self._restore_early_path(row);return "found"
         except (OSError,ValueError,KeyError,TypeError,AttributeError,IndexError):
             row['message']='记录损坏或版本不符 · 请复核'
             return 'invalid'
@@ -117,9 +142,9 @@ class RestoreState:
         for field in ('export','registered','return','output'):row.pop(field,None)
         row.update(meta=meta,edits=edits,undo=[],message=f'已恢复草稿 · {len(edits)} 框')
 
-    def load_review_state(self,row):
+    def load_review_state(self,row,path=None):
         try:
-            s=json.loads(self.review_path(row).read_text(encoding='utf-8'))
+            s=json.loads((path or self.review_path(row)).read_text(encoding='utf-8'))
             if s['source_sha256']!=row['meta']['source_sha256']:return
             if ((row.get('export') or not s.get('direct_return'))
                     and s.get('export_revision')!=row['meta'].get('export_revision')):return
@@ -295,6 +320,9 @@ class RestoreState:
         if not self.dest or self._project_context is not None:return
         row.pop('imported_clean',None)
         row.pop('imported_clean_error',None)
+        name=f"{row['source'].stem}.json"
+        names=self._section_names('08_手动清底图',records=True)
+        if names is not None and name not in names:return
         try:
             plate=imported_clean.load(row['source'],self.dest)
             if plate:row['imported_clean']=plate
@@ -305,6 +333,9 @@ class RestoreState:
         if not self.dest:return
         self._restore_imported_clean(row)
         try:
+            name=f"{row['source'].stem}-检测清底.png"
+            path=self._artifact_file('07_清底预览',name)
+            if path is None or not path.is_file():return
             if not detect_clean.paths(self.dest,row['source'])[0].is_file():return
             meta=self._early_meta(row)
             state=detect_clean.load(row['source'],meta,self.dest) or detect_clean.load(row['source'],meta,self.dest,free_only=True)
@@ -326,4 +357,3 @@ class RestoreState:
         row.update(meta=meta,export=p,edits=self.edit_rows(meta),undo=[],message=f"已导出 · {len(meta['regions'])} 框" + (' · 有超大框待复核' if any(r.get('focus_review') for r in meta['regions']) else ''))
         for k in ('return','registered','output','direct_output','direct_output_signature','direct_excluded','direct_unchecked','translation_brush','result_brush'):
             row.pop(k,None)
-
