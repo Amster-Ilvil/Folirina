@@ -11,6 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from manga_hd_transfer import roundtrip_service as svc
+from manga_hd_transfer import roundtrip_workspace as workspace
 from manga_hd_transfer.roundtrip_composite import read
 from manga_hd_transfer.roundtrip_direct_white import masks_and_matte, render
 from manga_hd_transfer.roundtrip_registration import _support, LAYERED_RETURN
@@ -44,9 +45,11 @@ class SelectionTests(unittest.TestCase):
             root=Path(name)
             p=RoundtripPage(SimpleNamespace(state=SimpleNamespace(config=SimpleNamespace(bubbles=SimpleNamespace(model_copy=lambda **_:None))),_busy_running=lambda:False))
             p.resize(1280,850);p.show()
-            p.dest=root
-            src=root/'00_原图'/'p.png'; exp=root/'01_透明导出'/'p.png'
-            aligned=root/'02_配准预览'/'p.png';ret=root/'02_导入回传'/'p.png'
+            p.dest=workspace.create(root,'selection-test')
+            src=p.dest/'00_原图'/'p.png'
+            exp=svc.workspace_path(p.dest,Path('01_透明导出')/'p.png')
+            aligned=svc.workspace_path(p.dest,Path('02_配准预览')/'p.png')
+            ret=svc.workspace_path(p.dest,Path('02_导入回传')/'p.png')
             for path in (src,exp,aligned,ret):path.parent.mkdir(exist_ok=True)
             source=np.full((260,220,3),205,np.uint8)
             donor=np.full_like(source,255)
@@ -56,7 +59,7 @@ class SelectionTests(unittest.TestCase):
             Image.fromarray(np.dstack((source,_support(source,r)))).save(exp)
             meta=dict(width=220,height=260,regions=r,source_sha256=svc.sha(src),
                       export_sha256=svc.sha(exp),export_revision='sample-1')
-            svc.save_document(exp.with_suffix('.json'),meta)
+            svc.save_document(svc.workspace_sidecar(p.dest,exp),meta)
             # Populate from the app's workspace path/indexing code, without running registration.
             if not p.pages:
                 from PySide6.QtWidgets import QListWidgetItem
@@ -101,7 +104,7 @@ class SelectionTests(unittest.TestCase):
             self.assertEqual(p.view.currentIndex(),3)
             # Existing merged direct result is editable without another paste.
             from manga_hd_transfer.roundtrip_live_layout import open_edit
-            clean=root/'07_清底预览'/'p-直接.png'
+            clean=svc.workspace_path(p.dest,Path('07_清底预览')/'p-直接.png')
             original_clean_sha=svc.sha(clean)
             direct_path=row['direct_output']
             tile=next(r['placement'] for r in p.canvas._pick_rows if r['id']=='q001')
@@ -133,7 +136,7 @@ class SelectionTests(unittest.TestCase):
             self.assertTrue(np.array_equal(moved[150:215,135:200],img[150:215,135:200]))
             self.assertEqual(svc.sha(clean),original_clean_sha)
             self.assertFalse(any(e.get('paste_offset') for e in row['edits']))
-            again=open_edit(src,ret,row['registered'],meta,root,direct_path,'q001')
+            again=open_edit(src,ret,row['registered'],meta,p.dest,direct_path,'q001')
             self.assertEqual((again['offset'],again['scale']),([8,1],80))
             # Restore original position and size via the GUI; other areas remain intact.
             p.live_reset_btn.click();QTest.qWait(270);wait_edit()
