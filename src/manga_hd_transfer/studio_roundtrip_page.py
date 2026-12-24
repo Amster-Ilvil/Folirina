@@ -4760,6 +4760,7 @@ class RoundtripPage(QWidget):
     def ended(self):
         t=self._task
         if t is None:return
+        t.wait()
         cancelled=getattr(t,'interrupted',False) or t.isInterruptionRequested() or bool(
             self._mode=='batch_direct_finish' and (self._batch_direct_run or {}).get('stop_requested'))
         self._task=None;t.deleteLater()
