@@ -155,6 +155,7 @@ class RoundtripTask(QThread):
         self.jobs=jobs
         self.out=out
         self.model=model
+        self.interrupted=False
 
     def _detect_and_clean(self):
         try:session=service.model_session(*self.model)
@@ -202,15 +203,21 @@ class RoundtripTask(QThread):
 
     def run(self):
         if self.mode=='detect':
-            self._detect_and_clean();return
+            self._detect_and_clean()
+            self.interrupted=self.isInterruptionRequested()
+            return
         try:
             session=service.model_session(*self.model) if self.mode in {'detect','pair_detect'} else None
         except Exception as exc:
-            self.fault.emit('',str(exc));return
+            self.fault.emit('',str(exc))
+            self.interrupted=self.isInterruptionRequested()
+            return
         total=len(self.jobs)
         restore_state=None
         for i,(key,args) in enumerate(self.jobs):
-            if self.isInterruptionRequested():break
+            if self.isInterruptionRequested():
+                self.interrupted=True
+                break
             self.progress.emit(i,total,key)
             try:
                 if self.mode=='restore_workspace':
@@ -404,6 +411,7 @@ class RoundtripTask(QThread):
             except Exception as exc:
                 self.fault.emit(key,str(exc))
             self.progress.emit(i+1,total,key)
+        self.interrupted=self.interrupted or self.isInterruptionRequested()
 
 
 class RoundtripCanvas(QGraphicsView):
@@ -4447,6 +4455,7 @@ class RoundtripPage(QWidget):
         row=self.pages[key]
         if self._mode=='restore_workspace':
             row.update(val['restored_row'])
+            row.pop('needs_restore',None)
             status=val['status']
             self._restore_tally[status]=self._restore_tally.get(status,0)+1
             self.paint_queue(key)
@@ -4749,16 +4758,19 @@ class RoundtripPage(QWidget):
     def ended(self):
         t=self._task
         if t is None:return
-        cancelled=t.isInterruptionRequested() or bool(
+        cancelled=getattr(t,'interrupted',False) or t.isInterruptionRequested() or bool(
             self._mode=='batch_direct_finish' and (self._batch_direct_run or {}).get('stop_requested'))
         self._task=None;t.deleteLater()
         if self._mode=='restore_workspace':
+            pending_restore=False
             if cancelled:
                 for key,row in self.pages.items():
                     if row.get('message')=='正在读取…':
+                        pending_restore=True
                         row['message']='读取已暂停 · 可重新读取'
                         row['needs_restore']=True
                         self.paint_queue(key)
+            cancelled=pending_restore
             queued,self._queued_workspace=self._queued_workspace,None
             if queued is not None:
                 # The old QThread has delivered all of its signals. Only now
