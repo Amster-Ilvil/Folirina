@@ -51,3 +51,23 @@ def test_workspace_restore_index_still_rejects_symlink_artifacts(tmp_path):
     state = RestoreState(root, include_sfx=True)
     row = {"source": source, "edits": [], "message": "待检测"}
     assert state.restore_page(source.stem, row) == "invalid"
+
+
+def test_borrowed_restore_helpers_fall_back_without_batch_index(tmp_path):
+    root = workspace.create(tmp_path, "borrowed-restore")
+    source = root / "00_原图" / "page.png"
+    Image.new("RGB", (16, 16), "white").save(source)
+
+    class Borrower:
+        dest = root
+        _project_context = None
+        _restore_imported_clean = RestoreState._restore_imported_clean
+        _restore_early_path = RestoreState._restore_early_path
+
+    borrower = Borrower()
+    row = {"source": source, "imported_clean": {"stale": True},
+           "imported_clean_error": "stale"}
+    borrower._restore_early_path(row)
+
+    assert "imported_clean" not in row
+    assert "imported_clean_error" not in row

@@ -39,18 +39,20 @@ class RestoreState:
 
     def _section_names(self,section,*,records=False):
         """Cache a section's names for one restore pass, not one path per page."""
+        cache=getattr(self,"_artifact_names",None)
+        if not isinstance(cache,dict):return None
         key=(section,records)
-        if key not in self._artifact_names:
+        if key not in cache:
             from .roundtrip_workspace import artifact_directory
             directory=artifact_directory(self.dest,section,records=records)
-            try:self._artifact_names[key]={item.name for item in directory.iterdir()}
-            except FileNotFoundError:self._artifact_names[key]=set()
-            except OSError:self._artifact_names[key]=None
-        return self._artifact_names[key]
+            try:cache[key]={item.name for item in directory.iterdir()}
+            except FileNotFoundError:cache[key]=set()
+            except OSError:cache[key]=None
+        return cache[key]
 
     def _artifact_file(self,section,name,*,records=False):
         """Skip known-missing names; resolve present or unknown paths securely."""
-        names=self._section_names(section,records=records)
+        names=RestoreState._section_names(self,section,records=records)
         if names is not None and name not in names:return None
         return service.workspace_path(self.dest,Path(section)/name)
 
@@ -321,7 +323,7 @@ class RestoreState:
         row.pop('imported_clean',None)
         row.pop('imported_clean_error',None)
         name=f"{row['source'].stem}.json"
-        names=self._section_names('08_手动清底图',records=True)
+        names=RestoreState._section_names(self,'08_手动清底图',records=True)
         if names is not None and name not in names:return
         try:
             plate=imported_clean.load(row['source'],self.dest)
@@ -334,7 +336,7 @@ class RestoreState:
         self._restore_imported_clean(row)
         try:
             name=f"{row['source'].stem}-检测清底.png"
-            path=self._artifact_file('07_清底预览',name)
+            path=RestoreState._artifact_file(self,'07_清底预览',name)
             if path is None or not path.is_file():return
             if not detect_clean.paths(self.dest,row['source'])[0].is_file():return
             meta=self._early_meta(row)
