@@ -137,9 +137,19 @@ def page_colored_sfx_scope(donor, coverage, region, edit, regions, *, free_manua
     if manual and not explicit:return None
     requested_shape=shape if explicit else pad(ctx,w,h,radius)
     l,t,r,v=pad(bounds(requested_shape),w,h,14)
+    if manual and free_manual:
+        from .roundtrip_area_budget import budget_error_message,within_roi_budget
+        if not within_roi_budget(r-l,v-t):
+            raise ValueError(budget_error_message('拟声词取字范围'))
     win=np.s_[t:v,l:r]
     request=_local_requested(requested_shape,win)
-    if manual and request.sum()>(8_000_000 if free_manual else min(8_000_000,max(2400,6*(c-a)*(d-b)))):return None
+    if manual:
+        if free_manual:
+            from .roundtrip_area_budget import roi_pixel_budget
+            limit=roi_pixel_budget()
+        else:
+            limit=min(8_000_000,max(2400,6*(c-a)*(d-b)))
+        if request.sum()>limit:return None
     anchor=np.zeros_like(request)
     ox,oy,ex,ey=max(a,l),max(b,t),min(c,r),min(d,v)
     if ox<ex and oy<ey:

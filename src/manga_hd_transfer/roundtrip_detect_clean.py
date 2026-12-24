@@ -33,12 +33,29 @@ def free_selection(shape,w,h):
     shape=validate(shape,w,h)
     a,b,c,d=bounds(shape)
     if not within_roi_budget(c-a,d-b):
-        raise ValueError('选区超过安全内存预算（800万像素），请分段处理。')
+        from .roundtrip_area_budget import budget_error_message
+        raise ValueError(budget_error_message())
     window=np.s_[b:d,a:c]
     shift=[a,b] if np.ndim(shape)==2 else [a,b,a,b]
     mask=mask_for((d-b,c-a),(np.asarray(shape,np.int32)-shift).tolist())>0
     if not mask.any():raise ValueError('未圈出可修补的像素。')
     return shape,window,mask
+
+
+def _validate_saved_free_selection(shape,labels,validated):
+    """Validate persisted edits without rechecking the current ROI budget."""
+    shape=validate(shape,labels.shape[1],labels.shape[0])
+    left,top,right,bottom=bounds(shape)
+    if np.ndim(shape)==2:
+        cv.fillPoly(validated,[np.asarray(shape,np.int32)],FREE_LABEL)
+    else:
+        validated[top:bottom,left:right]=FREE_LABEL
+    # `validated` is already a page-sized work array. Clear the temporary
+    # raster outside persisted free labels, retaining exact OpenCV edge pixels.
+    for y in range(top,bottom):
+        row=validated[y,left:right]
+        stale=(row==FREE_LABEL)&(labels[y,left:right]!=FREE_LABEL)
+        row[stale]=0
 
 
 def start_manual(src, data, root):
@@ -386,17 +403,15 @@ def load(src,data,root,*,editable=False,free_only=False):
         keys=doc['regions']; guards={};expand_guards={};expanded={};validated=np.zeros_like(labels)
         native=doc.get('native')
         if native not in {None,NATIVE_ID} or (native and keys):return None
-        if native and not free_only:validated[labels==NATIVE_LABEL]=NATIVE_LABEL
         fixes=doc.get('fixes',[])
         if not isinstance(fixes,list) or len(fixes)>MAX_FIXES:return None
         by_action={}; free_actions=[]
         for action in fixes:
             if not isinstance(action,dict):return None
             if action.get('id')==FREE_KEY:
-                _,window,mask=free_selection(action['gesture'],w,h)
-                part=(labels[window]==FREE_LABEL)&mask
-                validated[window][part]=FREE_LABEL
+                _validate_saved_free_selection(action['gesture'],labels,validated)
                 free_actions.append(action)
+        if native and not free_only:validated[labels==NATIVE_LABEL]=NATIVE_LABEL
         if free_only:
             free=labels==FREE_LABEL
             if not free.any() or not np.array_equal(free,validated==FREE_LABEL):return None

@@ -18,6 +18,12 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e '.[dev]'
+      - name: Install Linux Qt runtime dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1 libxcb-cursor0 libxkbcommon-x11-0 libxcb-xinerama0 libx11-xcb1 libfontconfig1
+      - name: Set Qt offscreen platform
+        if: runner.os == 'Linux'
+        run: echo "QT_QPA_PLATFORM=offscreen" >> "$GITHUB_ENV"
+      - run: python -m pip install -e '.[dev,gui]'
       - run: pytest
       - run: mhd-transfer selftest

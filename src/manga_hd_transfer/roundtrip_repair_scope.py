@@ -66,7 +66,9 @@ def manual_guard(region,regions,w,h,*,window=None,coverage=None,approved=None):
 def gesture_mask(shape,crop,guard,w,h):
     shape=validate(shape,w,h)
     a,b,c,d=bounds(shape)
-    if not within_roi_budget(c-a,d-b):raise ValueError('选区超过安全内存预算（800万像素），请分段处理。')
+    if not within_roi_budget(c-a,d-b):
+        from .roundtrip_area_budget import budget_error_message
+        raise ValueError(budget_error_message())
     y,x=crop
     return (mask_for(guard.shape,_local(shape,x.start,y.start))>0)&guard
 

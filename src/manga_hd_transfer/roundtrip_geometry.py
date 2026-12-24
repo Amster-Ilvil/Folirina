@@ -94,8 +94,9 @@ def brush_shape(points, width, w, h):
     y0=max(0,min(y for _,y in points)-rad-2)
     x1=min(w,max(x for x,_ in points)+rad+3)
     y1=min(h,max(y for _,y in points)+rad+3)
-    if (x1-x0)*(y1-y0)>8_000_000:
-        raise ValueError('涂抹范围过大，请分开涂抹。')
+    from .roundtrip_area_budget import budget_error_message, within_roi_budget
+    if not within_roi_budget(x1-x0,y1-y0):
+        raise ValueError(budget_error_message('涂抹范围'))
     mask=np.zeros((y1-y0,x1-x0),np.uint8)
     pts=np.asarray(points,np.int32)-np.asarray([x0,y0],np.int32)
     for v in pts:
