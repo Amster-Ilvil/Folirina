@@ -197,8 +197,8 @@ def extract_page(src, donor, registered, meta, edits, root, *, stopped=lambda:Fa
                   and a==b==valid[key].get('shape',valid[key].get('bbox_xyxy'))
                   and not isinstance(a[0],(tuple,list)) else 0)
             x,y,r,t=max(0,min(z[0],u[0])-grow),max(0,min(z[1],u[1])-grow),min(w,max(z[2],u[2])+grow),min(h,max(z[3],u[3])+grow)
-            from .roundtrip_area_budget import within_roi_budget
-            if not within_roi_budget(r-x,t-y):raise ValueError('取字选区超过安全内存预算（800万像素）')
+            from .roundtrip_area_budget import budget_error_message, within_roi_budget
+            if not within_roi_budget(r-x,t-y):raise ValueError(budget_error_message('取字选区'))
             sl=np.s_[y:t,x:r]
             def local(p):
                 if isinstance(p[0],(list,tuple)):return [[xx-x,yy-y] for xx,yy in p]

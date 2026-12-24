@@ -30,6 +30,9 @@ def manual_direct_donor_scope(source, donor, coverage, region, edit, *, imported
     if not shape or shape == old_shape:
         return None
     x,y,u,v = region['gemini_context_bbox_xyxy']
+    from .roundtrip_area_budget import budget_error_message,within_roi_budget
+    if not within_roi_budget(u-x,v-y):
+        raise ValueError(budget_error_message('取字范围'))
     window = np.s_[y:v,x:u]
     local_shape = lambda q: (np.asarray(q,np.int32) - ([x,y] if is_polygon(q) else [x,y,x,y])).tolist()
     crop = donor[window]
@@ -219,6 +222,10 @@ def expanded_direct_donor_scope(source, donor, coverage, region, edit, regions, 
         window=np.s_[yy:vv,xx:uu]
     else:
         xx,yy,uu,vv=x,y,u,v
+    if opted and free:
+        from .roundtrip_area_budget import budget_error_message,roi_pixel_budget,within_roi_budget
+        if not within_roi_budget(uu-xx,vv-yy):
+            raise ValueError(budget_error_message('取字范围'))
     requested=_local_requested(shape,window)
     original=np.zeros_like(requested)
     i,j,k,m=max(l,xx),max(t,yy),min(r,uu),min(b,vv)
@@ -230,7 +237,7 @@ def expanded_direct_donor_scope(source, donor, coverage, region, edit, regions, 
         # If the selected shape goes beyond the bounded local allowance, make
         # the invalid edit fail instead of silently pasting the old position.
         if (a<x or c<y or d>u or e>v or not requested.any()
-                or requested.sum()>(8_000_000 if free else min(8_000_000,max(2400,6*(r-l)*(b-t))))):
+                or requested.sum()>(roi_pixel_budget() if free else min(8_000_000,max(2400,6*(r-l)*(b-t))))):
             return window,original,np.zeros_like(requested)
     elif not np.any(requested & original):
         return None

@@ -33,7 +33,8 @@ def free_selection(shape,w,h):
     shape=validate(shape,w,h)
     a,b,c,d=bounds(shape)
     if not within_roi_budget(c-a,d-b):
-        raise ValueError('选区超过安全内存预算（800万像素），请分段处理。')
+        from .roundtrip_area_budget import budget_error_message
+        raise ValueError(budget_error_message())
     window=np.s_[b:d,a:c]
     shift=[a,b] if np.ndim(shape)==2 else [a,b,a,b]
     mask=mask_for((d-b,c-a),(np.asarray(shape,np.int32)-shift).tolist())>0

@@ -307,8 +307,8 @@ def _fix_bounds(state, key, shape, *, clip=False, expand=False):
         raise ValueError('当前框不支持扩展修补。' if expand else '请选一个已进入本次清底预览的框。')
     shape=validate(shape,w,h)
     x,y,u,v=bounds(shape)
-    from .roundtrip_area_budget import within_roi_budget
-    if not within_roi_budget(u-x,v-y):raise ValueError('选区超过安全内存预算（800万像素），请分段处理。')
+    from .roundtrip_area_budget import budget_error_message, within_roi_budget
+    if not within_roi_budget(u-x,v-y):raise ValueError(budget_error_message())
     window=np.s_[y:v,x:u]
     authorized=np.zeros((v-y,u-x),bool)
     crop,guard=current_scope

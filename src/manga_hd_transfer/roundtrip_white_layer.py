@@ -300,9 +300,9 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             y = max(0, min(box[1] for box in boxes)-rim_pad)
             u = min(w, max(box[2] for box in boxes)+rim_pad)
             v = min(h, max(box[3] for box in boxes)+rim_pad)
-            from .roundtrip_area_budget import within_roi_budget
+            from .roundtrip_area_budget import budget_error_message, within_roi_budget
             if not within_roi_budget(u-x,v-y):
-                raise ValueError('取字选区超过安全内存预算（800万像素）')
+                raise ValueError(budget_error_message('取字选区'))
             crop = np.s_[y:v, x:u]
 
             def local(shape):
