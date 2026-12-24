@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from pathlib import Path
 
 from manga_hd_transfer import roundtrip_area_budget as budget
 from manga_hd_transfer import roundtrip_detect_clean as clean
@@ -92,3 +93,20 @@ def test_cgroup_v1_memory_hierarchy_is_supported(tmp_path):
     mountinfo = f"29 23 0:27 / {root} rw,nosuid - cgroup cgroup rw,memory\n"
 
     assert budget._read_cgroup_memory_available(cgroup, mountinfo) == GIB // 4
+
+
+def test_unicode_cgroup_mount_path_does_not_break_roi_budget(monkeypatch, tmp_path):
+    root = tmp_path / "cgroup-用户"
+    child = root / "slice" / "worker"
+    child.mkdir(parents=True)
+    (child / "memory.max").write_text(str(GIB), encoding="ascii")
+    (child / "memory.current").write_text(str(GIB // 2), encoding="ascii")
+    cgroup_file = tmp_path / "self.cgroup"
+    cgroup_file.write_text("0::/slice/worker\n", encoding="utf-8")
+    mountinfo_file = tmp_path / "self.mountinfo"
+    mountinfo_file.write_text(
+        f"29 23 0:27 / {root} rw,nosuid - cgroup2 cgroup rw\n", encoding="utf-8")
+    monkeypatch.setattr(budget, "PROC_CGROUP_PATH", cgroup_file)
+    monkeypatch.setattr(budget, "PROC_MOUNTINFO_PATH", mountinfo_file)
+
+    assert budget._read_cgroup_memory_available() == GIB // 2

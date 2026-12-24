@@ -11,6 +11,15 @@ MAX_ROI_PIXELS = 32_000_000
 ROI_TEMP_BYTES_PER_PIXEL = 128
 ROI_MEMORY_FRACTION = 0.25
 ROI_MEMORY_RESERVE_BYTES = 512 * 1024 * 1024
+PROC_CGROUP_PATH = "/proc/self/cgroup"
+PROC_MOUNTINFO_PATH = "/proc/self/mountinfo"
+
+
+def _read_proc_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return ""
 
 
 def _unescape_mount_path(value):
@@ -117,15 +126,9 @@ def _read_cgroup_root_available():
 
 def _read_cgroup_memory_available(cgroup_text=None, mountinfo_text=None):
     if cgroup_text is None:
-        try:
-            cgroup_text = Path("/proc/self/cgroup").read_text(encoding="ascii")
-        except OSError:
-            cgroup_text = ""
+        cgroup_text = _read_proc_text(PROC_CGROUP_PATH)
     if mountinfo_text is None:
-        try:
-            mountinfo_text = Path("/proc/self/mountinfo").read_text(encoding="ascii")
-        except OSError:
-            mountinfo_text = ""
+        mountinfo_text = _read_proc_text(PROC_MOUNTINFO_PATH)
     available = []
     for membership_kind, membership in _cgroup_memberships(cgroup_text):
         for mount_kind, mountpoint, mount_root in _cgroup_mounts(mountinfo_text):
