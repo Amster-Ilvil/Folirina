@@ -43,19 +43,19 @@ def free_selection(shape,w,h):
 
 
 def _validate_saved_free_selection(shape,labels,validated):
-    """Validate persisted edits in bounded tiles, independent of current RAM."""
+    """Validate persisted edits without rechecking the current ROI budget."""
     shape=validate(shape,labels.shape[1],labels.shape[0])
     left,top,right,bottom=bounds(shape)
-    for y in range(top,bottom,1024):
-        y1=min(bottom,y+1024)
-        for x in range(left,right,1024):
-            x1=min(right,x+1024)
-            shift=[x,y] if np.ndim(shape)==2 else [x,y,x,y]
-            local=(np.asarray(shape,np.int32)-shift).tolist()
-            window=np.s_[y:y1,x:x1]
-            mask=mask_for((y1-y,x1-x),local)>0
-            part=(labels[window]==FREE_LABEL)&mask
-            validated[window][part]=FREE_LABEL
+    if np.ndim(shape)==2:
+        cv.fillPoly(validated,[np.asarray(shape,np.int32)],FREE_LABEL)
+    else:
+        validated[top:bottom,left:right]=FREE_LABEL
+    # `validated` is already a page-sized work array. Clear the temporary
+    # raster outside persisted free labels, retaining exact OpenCV edge pixels.
+    for y in range(top,bottom):
+        row=validated[y,left:right]
+        stale=(row==FREE_LABEL)&(labels[y,left:right]!=FREE_LABEL)
+        row[stale]=0
 
 
 def start_manual(src, data, root):

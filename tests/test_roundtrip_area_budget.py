@@ -36,14 +36,16 @@ def test_large_manual_selection_is_bounded_to_its_page_region(monkeypatch):
 
 
 def test_saved_large_free_repair_remains_loadable_after_memory_drop(monkeypatch):
-    monkeypatch.setattr(budget, "_available_memory_bytes", lambda: 0)
-    shape = [10, 10, 3010, 3010]
-    assert not budget.within_roi_budget(3000, 3000)
-    with pytest.raises(ValueError):
-        free_selection(shape, 3020, 3020)
+    shape = [[40, 75], [3040, 1050], [880, 3040]]
+    monkeypatch.setattr(budget, "_available_memory_bytes", lambda: 16 * GIB)
+    _, window, mask = free_selection(shape, 3200, 3200)
+    labels = np.zeros((3200, 3200), np.uint8)
+    labels[window][mask] = clean.FREE_LABEL
 
-    labels = np.zeros((3020, 3020), np.uint8)
-    labels[10:3010, 10:3010] = clean.FREE_LABEL
+    monkeypatch.setattr(budget, "_available_memory_bytes", lambda: 0)
+    assert not budget.within_roi_budget(3001, 2966)
+    with pytest.raises(ValueError):
+        free_selection(shape, 3200, 3200)
     validated = np.zeros_like(labels)
     clean._validate_saved_free_selection(shape, labels, validated)
 
