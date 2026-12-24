@@ -208,6 +208,7 @@ class RoundtripTask(QThread):
         except Exception as exc:
             self.fault.emit('',str(exc));return
         total=len(self.jobs)
+        restore_state=None
         for i,(key,args) in enumerate(self.jobs):
             if self.isInterruptionRequested():break
             self.progress.emit(i,total,key)
@@ -215,7 +216,9 @@ class RoundtripTask(QThread):
                 if self.mode=='restore_workspace':
                     source,sfx=args
                     row={'source':source,'edits':[],'message':'待检测'}
-                    status=RestoreState(self.out,sfx).restore_page(key,row)
+                    if restore_state is None or restore_state.include_sfx!=sfx:
+                        restore_state=RestoreState(self.out,sfx)
+                    status=restore_state.restore_page(key,row)
                     value={'restored_row':row,'status':status}
                 elif self.mode=='pair_prepare':
                     pair,cfg,record=args
