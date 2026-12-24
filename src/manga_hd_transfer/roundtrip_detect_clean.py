@@ -42,6 +42,22 @@ def free_selection(shape,w,h):
     return shape,window,mask
 
 
+def _validate_saved_free_selection(shape,labels,validated):
+    """Validate persisted edits in bounded tiles, independent of current RAM."""
+    shape=validate(shape,labels.shape[1],labels.shape[0])
+    left,top,right,bottom=bounds(shape)
+    for y in range(top,bottom,1024):
+        y1=min(bottom,y+1024)
+        for x in range(left,right,1024):
+            x1=min(right,x+1024)
+            shift=[x,y] if np.ndim(shape)==2 else [x,y,x,y]
+            local=(np.asarray(shape,np.int32)-shift).tolist()
+            window=np.s_[y:y1,x:x1]
+            mask=mask_for((y1-y,x1-x),local)>0
+            part=(labels[window]==FREE_LABEL)&mask
+            validated[window][part]=FREE_LABEL
+
+
 def start_manual(src, data, root):
     state=load(src,data,root,editable=True) or load(src,data,root,editable=True,free_only=True)
     if state:return state
@@ -394,9 +410,7 @@ def load(src,data,root,*,editable=False,free_only=False):
         for action in fixes:
             if not isinstance(action,dict):return None
             if action.get('id')==FREE_KEY:
-                _,window,mask=free_selection(action['gesture'],w,h)
-                part=(labels[window]==FREE_LABEL)&mask
-                validated[window][part]=FREE_LABEL
+                _validate_saved_free_selection(action['gesture'],labels,validated)
                 free_actions.append(action)
         if free_only:
             free=labels==FREE_LABEL

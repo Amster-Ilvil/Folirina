@@ -1,4 +1,8 @@
+import numpy as np
+import pytest
+
 from manga_hd_transfer import roundtrip_area_budget as budget
+from manga_hd_transfer import roundtrip_detect_clean as clean
 from manga_hd_transfer.roundtrip_detect_clean import free_selection
 
 
@@ -29,3 +33,20 @@ def test_large_manual_selection_is_bounded_to_its_page_region(monkeypatch):
     assert window == (slice(40, 3040), slice(40, 3040))
     assert mask.shape == (3000, 3000)
     assert mask.all()
+
+
+def test_saved_large_free_repair_remains_loadable_after_memory_drop(monkeypatch):
+    monkeypatch.setattr(budget, "_available_memory_bytes", lambda: 0)
+    shape = [10, 10, 3010, 3010]
+    assert not budget.within_roi_budget(3000, 3000)
+    with pytest.raises(ValueError):
+        free_selection(shape, 3020, 3020)
+
+    labels = np.zeros((3020, 3020), np.uint8)
+    labels[10:3010, 10:3010] = clean.FREE_LABEL
+    validated = np.zeros_like(labels)
+    clean._validate_saved_free_selection(shape, labels, validated)
+
+    assert np.array_equal(validated, labels)
+    assert not validated[0].any()
+    assert not validated[:, 0].any()
