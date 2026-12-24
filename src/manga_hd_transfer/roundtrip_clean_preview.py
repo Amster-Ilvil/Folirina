@@ -30,6 +30,7 @@ def ui_signature(row):
     result=(bool(row.get('direct_unchecked')),str(row.get('source')),str(row.get('return')),reg.get('return_sha256'),
             reg.get('aligned_sha256'),meta.get('export_sha256'),
             [{**{k:r.get(k) for k in REVIEW_FIELDS},
+              **({'resample_revision':r['resample_revision']} if r.get('resample_revision') else {}),
               **({'ink_fill':r['ink_fill']} if r.get('ink_fill','auto')!='auto' else {}),
               **({'ink_hollow_lock':True} if r.get('ink_hollow_lock') is True else {}),
               **({'white_outline_px':r['white_outline_px']} if r.get('white_outline_px') is not None else {}),
@@ -146,7 +147,7 @@ def _check(state):
         raise ValueError('清底预览文件已变化；请重新生成清底预览。')
 
 
-def _write_preview(state, *, stopped=lambda:False):
+def _write_preview(state, *, stopped=lambda:False, imported_pixels=None):
     if state.get('early'):
         from .roundtrip_detect_clean import save
         return save(state,stopped=stopped)
@@ -155,7 +156,8 @@ def _write_preview(state, *, stopped=lambda:False):
     if stopped():return None
     imported_path=state.get('imported_clean_path')
     if (imported_path is not None
-            and np.array_equal(state['prepared']['cleaned'],read(imported_path))):
+            and np.array_equal(state['prepared']['cleaned'],
+                               read(imported_path) if imported_pixels is None else imported_pixels)):
         return dict(state,path=imported_path,preview_sha256=state['imported_clean_sha256'])
     if state['prepared'].get('restored_original_ids'):
         # A previously saved result may still refer to the prior clean plate.
@@ -165,7 +167,17 @@ def _write_preview(state, *, stopped=lambda:False):
         path=service.workspace_path(state['root'],Path(SECTION)/
               f"{state['source'].stem}-直接-原字-{digest[:24]}.png")
         if path in state['files']:raise ValueError('清底预览不能覆盖输入。')
-    service.save_png(path,state['prepared']['cleaned'])
+        # Rechecking a previous selection often produces the same effective
+        # plate. Reuse its verified content, including its original encoding
+        # and checksum, instead of needlessly invalidating old receipts.
+        if path.is_file():
+            try:
+                if np.array_equal(read(path),state['prepared']['cleaned']):
+                    return dict(state,path=path,preview_sha256=service.sha(path))
+            except (ValueError,OSError):
+                pass
+    service.save_png(path,state['prepared']['cleaned'],
+                     compress_level=2 if state['prepared'].get('restored_original_ids') else 6)
     return dict(state,path=path,preview_sha256=service.sha(path))
 
 
@@ -183,6 +195,8 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
         for field in ('clear','donor'):validate(r[field],data['width'],data['height'])
     from .roundtrip_imported_clean import load as load_imported
     imported=load_imported(src,root)
+    if any(e.get('ink_palette',{}).get('contrast')=='dark_white' for e in edits) and (not direct or not imported):
+        raise ValueError('深底白字强化需要导入清底图并使用整页直接回贴；可先取消该样式。')
     original,donor,coverage,files=_fingerprints(src,returned,registered,data,root,allow_donor_only=bool(direct and imported))
     from . import roundtrip_translation_brush as brush
     brush_record=brush.read_record(root,src,registered,original.shape[1],original.shape[0])
@@ -197,6 +211,7 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
     else:
         early=load_detect_clean(src,data,root) or load_detect_clean(src,data,root,free_only=True)
     if direct:
+        imported_pixels=None
         layout_files={}
         from .roundtrip_direct_white import masks_and_matte
         if imported:
@@ -217,7 +232,8 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
                 for witness in layout_files:
                     if witness.suffix=='.json':
                         prior_aliases=json.loads(witness.read_text()).get('duplicate_caption_layers',{})
-            prepared=prepare_full_sheet(read(imported['path']),_full_sheet_donor(registered),data['regions'],analysis_edits,source=original,prior_aliases=prior_aliases)
+            imported_pixels=read(imported['path'])
+            prepared=prepare_full_sheet(imported_pixels,_full_sheet_donor(registered),data['regions'],analysis_edits,source=original,prior_aliases=prior_aliases)
             brush.apply(prepared,brush_record)
         else:
             if (brush_record and brush_record['actions']) or (result_brush and result_brush['actions']):raise ValueError('笔刷需要导入清底图。')
@@ -248,7 +264,10 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
                    imported_clean_path=imported['path'] if imported else None,
                    direct_layout_replay=(coverage,data['regions'],data['source_sha256']))
         _check(state)
-        return _write_preview(state,stopped=stopped)
+        # This direct state is immutable and its file digests are rechecked
+        # at finish. Avoid a second pair of full-canvas image decodes.
+        state['verified_render_inputs']=(original,donor)
+        return _write_preview(state,stopped=stopped,imported_pixels=imported_pixels)
     prepared=prepare_white_layer(original,donor,coverage,data['regions'],candidates,
                                  metrics.get('bubble_matches',{}),automatic=True,early=early,
                                  imported=read(imported['path']) if imported else None,
@@ -288,7 +307,8 @@ def _fix_bounds(state, key, shape, *, clip=False, expand=False):
         raise ValueError('当前框不支持扩展修补。' if expand else '请选一个已进入本次清底预览的框。')
     shape=validate(shape,w,h)
     x,y,u,v=bounds(shape)
-    if (u-x)*(v-y)>140000:raise ValueError('请缩小到一个气泡或一处底纹。')
+    from .roundtrip_area_budget import within_roi_budget
+    if not within_roi_budget(u-x,v-y):raise ValueError('选区超过安全内存预算（800万像素），请分段处理。')
     window=np.s_[y:v,x:u]
     authorized=np.zeros((v-y,u-x),bool)
     crop,guard=current_scope
@@ -457,8 +477,11 @@ def position_preview(state, key, offset, scale=None):
     positions[key]=(positions[key][0],offset)
     scales=dict(prepared.get('scales',{}))
     scales[key]=validated_paste_scale(scales.get(key,100) if scale is None else scale)
-    p=dict(prepared,placements=positions,scales=scales)
-    reviews=[dict(row,paste_offset=list(offset),paste_scale=scales[key]) if row['id']==key else row for row in state['reviews']]
+    from .roundtrip_resampling import LETTERING_RESAMPLE_REVISION
+    sampling=dict(prepared.get('resampling',{}))
+    if scales[key]!=prepared.get('scales',{}).get(key,100):sampling[key]=LETTERING_RESAMPLE_REVISION
+    p=dict(prepared,placements=positions,scales=scales,resampling=sampling)
+    reviews=[dict(row,paste_offset=list(offset),paste_scale=scales[key],**({'resample_revision':sampling[key]} if sampling.get(key) else {})) if row['id']==key else row for row in state['reviews']]
     original=read(state['source'])
     donor=read(Path(state['registered']['path']))
     layout_files={}
@@ -484,8 +507,12 @@ def finish(state, *, stopped=lambda:False):
     _check(state)
     if state.get('early'):raise ValueError('先导入 Gemini 回传，再确认贴字。')
     prepared=state['prepared']
-    original=read(state['source'])
-    donor=read(Path(state['registered']['path']))
+    verified=state.get('verified_render_inputs')
+    if verified is None:
+        original=read(state['source'])
+        donor=read(Path(state['registered']['path']))
+    else:
+        original,donor=verified
     layout_files={}
     archive=None
     free_order=[]
@@ -506,11 +533,22 @@ def finish(state, *, stopped=lambda:False):
             if absent:
                 raise ValueError('原有移动图层未能提取，本次未覆盖旧成品：'+', '.join(sorted(absent)))
             inactive=set(prepared.get('direct_excluded',[]))
-            excluded_placements={k:dict(offset=list(o),scale=sc,anchor=an)
+            # Preserve the per-layer sampler across ordinary repaste,
+            # including temporarily unchecked/moved layers.
+            from .roundtrip_resampling import entry_revision
+            resampling={}
+            if layout_files:
+                for witness in layout_files:
+                    if witness.suffix=='.json':
+                        old=json.loads(witness.read_text())
+                        resampling.update({e['id']:entry_revision(e) for e in old.get('regions',[])})
+                        resampling.update({k:entry_revision(e) for k,e in old.get('excluded_placements',{}).items()})
+            excluded_placements={k:dict(offset=list(o),scale=sc,anchor=an,
+                    **({'resample_revision':resampling[k]} if resampling.get(k) else {}))
                 for k,(o,sc,an) in placements.items() if k in inactive}
             excluded_layer_order=[k for k in free_order if k in inactive]
             if placements and not prepared.get('full_sheet'):
-                final,ink=replay_direct_layout(final,prepared['cleaned'],prepared,coverage,regions,entries,placements)
+                final,ink=replay_direct_layout(final,prepared['cleaned'],prepared,coverage,regions,entries,placements,resampling)
                 mask=(ink|prepared['clear']|prepared['fix_mask'])&~prepared['direct_protected']
             from .roundtrip_live_layout import _allocate_direct_locks
             from .roundtrip_layer_archive import from_page
@@ -531,6 +569,7 @@ def finish(state, *, stopped=lambda:False):
                         anchor=pose['split_anchor_xy']
                     else:continue
                     entry.update(paste_offset=list(offset),paste_scale=scale)
+                    if resampling.get(key):entry['resample_revision']=resampling[key]
                     if anchor is not None:entry['paste_anchor_xy']=anchor
                 compose_base=(prepared['cleaned'],archive['layers'],entries,free_order)
                 if old_restores:
@@ -595,7 +634,7 @@ def finish(state, *, stopped=lambda:False):
         imported_clean_sha256=state.get('imported_clean_sha256'),
         detection_reused_pixels=prepared['detection_reused_pixels'],
         detection_fix_actions=prepared['detection_fix_actions'],
-        review_scopes=[{k:r[k] for k in ('id','clear','donor','paste_offset','paste_scale','ink_fill','white_outline_px','allow_donor_extension','ink_face','ink_palette','ink_hollow_lock','split_ink_mask') if k in r} for r in state['reviews']])
+        review_scopes=[{k:r[k] for k in ('id','clear','donor','paste_offset','paste_scale','resample_revision','ink_fill','white_outline_px','allow_donor_extension','ink_face','ink_palette','ink_hollow_lock','split_ink_mask') if k in r} for r in state['reviews']])
     if state.get('direct'):
         # Bind first-paste checkpoints to both the registered input and the
         # original detector/transparent export revision.
@@ -607,5 +646,6 @@ def finish(state, *, stopped=lambda:False):
     if state.get('result_brush'):receipt['result_brush']=state['result_brush']
     from .roundtrip_layer_archive import commit
     result=commit(state['root'],final,dst,service.workspace_sidecar(state['root'],dst),receipt,
-                  archive=archive,stopped=stopped,check=check_revision)
+                  archive=archive,stopped=stopped,check=check_revision,
+                  png_compression=2 if prepared.get('restored_original_ids') else 6)
     return dst if result is not None else None

@@ -193,16 +193,55 @@ def _window_of(mask, pad=0):
     return (max(0, x-pad), max(0, y-pad), min(w, x+bw+pad), min(h, y+bh+pad))
 
 
-def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prior_aliases=None):
-    """Create direct-render/archive-compatible planes on the final page canvas.
+# One immutable, content-keyed page topology. This deliberately excludes
+# review-dependent ownership, style, placement and brush results: every
+# render recomputes those using the current review edits.
+import hashlib
+import json
+import threading
 
-    Alpha-bearing donor input represents a genuine straight-RGBA lettering
-    layer. Flattened/stencil inputs must be passed as their white-backed RGB.
-    """
-    source = base if source is None else source
-    if base.shape != source.shape or base.shape[:2] != donor.shape[:2] or base.shape[2] != 3:
-        raise ValueError("The lettering layer must already be aligned to the page canvas.")
-    h, w = base.shape[:2]
+_TOPOLOGY_LOCK = threading.Lock()
+_TOPOLOGY_CACHE = None
+_TOPOLOGY_MAX_BYTES = 96 * 1024 * 1024
+
+
+def _topology_key(source, donor, regions):
+    digest = hashlib.sha256()
+    for arr in (source, donor):
+        digest.update(str((arr.shape, arr.dtype.str)).encode())
+        digest.update(memoryview(np.ascontiguousarray(arr)).cast('B'))
+    def numeric(value):
+        if isinstance(value,np.generic):
+            return {'__numpy_scalar__':value.dtype.str,'value':value.item()}
+        if isinstance(value,np.ndarray):
+            return {'__numpy_array__':value.dtype.str,'shape':value.shape,'value':value.tolist()}
+        raise TypeError(type(value).__name__)
+    try:
+        digest.update(json.dumps(regions, sort_keys=True, separators=(',', ':'),
+                                 ensure_ascii=False,default=numeric).encode('utf-8'))
+    except (TypeError, ValueError, RecursionError):
+        # Unknown extension metadata must not block the renderer.
+        # It is safer to skip reuse than to guess an unstable cache key.
+        return None
+    return digest.digest()
+
+
+def _copy_topology(values):
+    # downstream ownership may modify the planes; never share a mutable
+    # copy of those with the persistent cache or another worker.
+    import copy
+    return tuple(v.copy() if isinstance(v, np.ndarray) else copy.deepcopy(v)
+                 for v in values)
+
+
+def _sheet_topology(source, donor, regions):
+    global _TOPOLOGY_CACHE
+    key = _topology_key(source, donor, regions)
+    with _TOPOLOGY_LOCK:
+        cached = _TOPOLOGY_CACHE
+    if key is not None and cached is not None and cached[0] == key:
+        return _copy_topology(cached[1])
+    h, w = source.shape[:2]
     rgb, alpha = white_matte(donor)
     # Detect and suppress verified container rims before glyph ownership.
     # Recover intersecting keylines from the original donor first.
@@ -255,9 +294,39 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
     if unlabelled.any():
         labels[unlabelled]=count
         count+=1
+    values = (rgb, alpha, guides, gray, auto_faces, auto_groups, structural,
+              paper, solid, count, labels, stats, bool(unlabelled.any()), false_faces, recovered_shells)
+    def array_bytes(value):
+        if isinstance(value,np.ndarray):return value.nbytes
+        if isinstance(value,dict):return sum(array_bytes(v) for v in value.values())
+        if isinstance(value,(list,tuple)):return sum(array_bytes(v) for v in value)
+        return 0
+    size = array_bytes(values)
+    # A single page only, with a hard array-storage limit. Do not hold
+    # a second page while editing a different project.
+    with _TOPOLOGY_LOCK:
+        _TOPOLOGY_CACHE = None
+        if key is not None and size <= _TOPOLOGY_MAX_BYTES:
+            _TOPOLOGY_CACHE = (key, _copy_topology(values))
+    return values
+
+
+def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prior_aliases=None):
+    """Create direct-render/archive-compatible planes on the final page canvas.
+
+    Alpha-bearing donor input represents a genuine straight-RGBA lettering
+    layer. Flattened/stencil inputs must be passed as their white-backed RGB.
+    """
+    source = base if source is None else source
+    if base.shape != source.shape or base.shape[:2] != donor.shape[:2] or base.shape[2] != 3:
+        raise ValueError("The lettering layer must already be aligned to the page canvas.")
+    h, w = base.shape[:2]
+    (rgb, alpha, guides, gray, auto_faces, auto_groups, structural,
+     paper, solid, count, labels, stats, has_unlabelled, false_faces, recovered_shells) = _sheet_topology(source, donor, regions)
+    donor_rgb=donor[..., :3]
     edits = {d["id"]:d for d in reviews}
     region_map = {r["id"]:r for r in regions}
-    owners, allocation = _allocation(labels, count, regions, edits, count-1 if unlabelled.any() else 0)
+    owners, allocation = _allocation(labels, count, regions, edits, count-1 if has_unlabelled else 0)
     from .roundtrip_editable_ownership import apply_exact_masks, refine, rejoin_verified_outline
     seam_locked=refine(owners,allocation,labels,stats,regions,edits,alpha,allocation[UNASSIGNED])
     # Recover actual outlined glyphs before assigning their independent
@@ -266,7 +335,7 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
         rejoin_verified_outline(owners,allocation,gray,alpha,auto_groups,regions,edits,
                                 allocation[UNASSIGNED],seam_locked=seam_locked)
     _attach_punctuation(labels,stats,owners,allocation[UNASSIGNED],donor[..., :3],solid)
-    _pin_independent_owners(owners,allocation,labels,regions,edits,count-1 if unlabelled.any() else 0)
+    _pin_independent_owners(owners,allocation,labels,regions,edits,count-1 if has_unlabelled else 0)
     apply_exact_masks(owners,allocation,alpha,edits,allocation[UNASSIGNED])
     from .roundtrip_editable_ownership import coalesce_redundant_sfx
     aliases=coalesce_redundant_sfx(owners,allocation,alpha,regions,edits,locked=seam_locked,prior_aliases=prior_aliases)
@@ -337,8 +406,11 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
         ids.append(key)
         edit = edits.get(key, {})
         palette = validated_palette(edit.get("ink_palette") or {})
+        dark_white=palette.get("contrast")=="dark_white"
         mode = resolved_fill_mode(edit)
         face = validated_ink_face(edit.get("ink_face", "original"))
+        if dark_white:
+            palette={};mode="auto";face="original"
         if face in ("white", "white_rim") and "face" not in palette:
             palette["face"] = "#FFFFFF"
         if mode in ("white", "solid_white"):
@@ -346,7 +418,7 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
         solid_black=(mode=="hollow" and face=="original" and
                      palette=={"face":"#000000"} and edit.get("white_outline_px")==0)
         contrast_mode=palette.get("contrast") in ("adaptive","block")
-        requested_width = edit.get("white_outline_px")
+        requested_width = 0 if dark_white else edit.get("white_outline_px")
         radius = outline_width(requested_width, palette)
         x, y, u, v = box
         win = np.s_[y:v,x:u]
@@ -405,7 +477,7 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
         # The chamber is an indivisible translation-layer mask. Its geometry
         # extends the rendering ROI itself rather than being clipped by it.
         render_extent=owned | complete_face if (auto_fill or explicit_fill or solid_black) and complete_face is not None else owned
-        x, y, u, v = _window_of(render_extent, max(2, radius+2))
+        x, y, u, v = _window_of(render_extent, max(5 if dark_white else 2, radius+2))
         local = np.s_[y:v,x:u]
         layer = owned[local]
         blocked=structural[local] if structural is not None else np.zeros_like(layer)
@@ -656,6 +728,18 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             sty[pure_face]=1.
             color[pure_face]=face_color
             fills[key]=int((face_fill|counters).sum()) if counters is not None else int(face_fill.sum())
+        if dark_white:
+            from .roundtrip_dark_white import render as dark_render
+            owners_local=core_owners[local]
+            dark_permit=((owners_local==0)|(owners_local==index)|
+                         ((owners_local==allocation[UNASSIGNED])&(source_alpha[local]<.14)))&~blocked
+            raw=source_alpha[local]*style_layer
+            evidence=complete_face[local] if complete_face is not None else None
+            sty,color,info=dark_render(donor_rgb[local],raw,core_rgb[local],base[local],
+                                       dark_permit,sty,color,evidence)
+            sty[keep]=source_alpha[local][keep];color[keep]=core_rgb[local][keep]
+            fills[key]=(int(fills.get(key,0))+info['recovered']) if info['outlined'] else 0
+            outlines[key]=info['outline_pixels'];faces[key]=info['face_pixels']
         hit_box=_window_of(sty>0)
         if hit_box is None:
             continue

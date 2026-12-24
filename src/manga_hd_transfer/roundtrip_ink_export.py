@@ -197,7 +197,8 @@ def extract_page(src, donor, registered, meta, edits, root, *, stopped=lambda:Fa
                   and a==b==valid[key].get('shape',valid[key].get('bbox_xyxy'))
                   and not isinstance(a[0],(tuple,list)) else 0)
             x,y,r,t=max(0,min(z[0],u[0])-grow),max(0,min(z[1],u[1])-grow),min(w,max(z[2],u[2])+grow),min(h,max(z[3],u[3])+grow)
-            if (r-x)*(t-y)>150000:raise ValueError('画框过大，请缩到单个文字组')
+            from .roundtrip_area_budget import within_roi_budget
+            if not within_roi_budget(r-x,t-y):raise ValueError('取字选区超过安全内存预算（800万像素）')
             sl=np.s_[y:t,x:r]
             def local(p):
                 if isinstance(p[0],(list,tuple)):return [[xx-x,yy-y] for xx,yy in p]
@@ -404,11 +405,8 @@ def extract_saved_result(src, donor, registered, meta, edits, result, result_sha
         x,y,u,v=box_at(dict(box=box,offset=offset,scale=scale,anchor_xy=anchor))
         if not (0<=x<u<=w and 0<=y<v<=h):raise ValueError('译字层位置超出当前画布。')
         sl=np.s_[y:v,x:u]
-        premul=c*a[...,None]
-        if a.shape!=(v-y,u-x):
-            method=cv.INTER_AREA if scale<100 else cv.INTER_LINEAR
-            premul=cv.resize(premul,(u-x,v-y),interpolation=method)
-            a=cv.resize(a,(u-x,v-y),interpolation=method)
+        from .roundtrip_resampling import resize_ink,entry_revision
+        a,premul=resize_ink(a,c,(u-x,v-y),scale,resample_revision=entry_revision(entry))
         on=a>0
         expected=np.rint(back[sl][on]*(1-a[on,None])+premul[on]).astype(np.uint8)
         if np.any(occupied[sl]&on) or not np.array_equal(expected,image[sl][on]):

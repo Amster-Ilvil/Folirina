@@ -31,7 +31,8 @@ def neutral_open_group(donor,coverage,region,edit,regions,*,free=False):
     explicit=edit.get('allow_donor_extension') is True
     if not overlap and not explicit:return None
     if not free:return None
-    if (au-ax)*(av-ay)>240000:return None
+    from .roundtrip_area_budget import within_roi_budget
+    if not within_roi_budget(au-ax,av-ay):return None
     unit=max(16,min(56,round(.41*min(ow,oh))))
     reach=max(24,min(105,round(unit*2.3)))
     # Read beyond the seed. Only complete, attributed components get alpha

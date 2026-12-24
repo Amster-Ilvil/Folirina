@@ -5,13 +5,15 @@ import cv2 as cv
 import numpy as np
 
 from .roundtrip_white_layer import scaled_box, validated_paste_offset, validated_paste_scale
+from .roundtrip_resampling import resize_ink,resize_alpha,entry_revision,LEGACY_RESAMPLE
 
 
 def valid_order(order, layers):
     return list(dict.fromkeys(i for i in order if i in layers))
 
 
-def paint(frame, layer, offset=(0,0), scale=100, anchor=None,*,brush_clip=None):
+def paint(frame, layer, offset=(0,0), scale=100, anchor=None,*,brush_clip=None,
+          resample_revision=LEGACY_RESAMPLE):
     """Source-over into the page; clipping affects only output, not layer data."""
     box, alpha, rgb, pivot=layer
     pos=list(scaled_box(box,pivot if anchor is None else anchor,offset,scale))
@@ -22,11 +24,7 @@ def paint(frame, layer, offset=(0,0), scale=100, anchor=None,*,brush_clip=None):
         window,labels,indices=brush_clip
         a,b,c,d=max(a,window[1].start),max(b,window[0].start),min(c,window[1].stop),min(d,window[0].stop)
     if a>=c or b>=d:return pos,0
-    premul=rgb*alpha[...,None]
-    if alpha.shape!=(v-y,u-x):
-        method=cv.INTER_AREA if scale<100 else cv.INTER_LINEAR
-        premul=cv.resize(premul,(u-x,v-y),interpolation=method)
-        alpha=cv.resize(alpha,(u-x,v-y),interpolation=method)
+    alpha,premul=resize_ink(alpha,rgb,(u-x,v-y),scale,resample_revision=resample_revision)
     crop=np.s_[b-y:d-y,a-x:c-x]
     dst=frame[b:d,a:c]
     z=alpha[crop]
@@ -61,8 +59,7 @@ def mark_placement(mask, layer, entry):
     h,w=mask.shape
     a,b,c,d=max(x,0),max(y,0),min(u,w),min(v,h)
     if a>=c or b>=d:return
-    if alpha.shape!=(v-y,u-x):
-        alpha=cv.resize(alpha,(u-x,v-y),interpolation=cv.INTER_AREA if scale<100 else cv.INTER_LINEAR)
+    alpha=resize_alpha(alpha,(u-x,v-y),scale,resample_revision=entry_revision(entry))
     mask[b:d,a:c]|=alpha[b-y:d-y,a-x:c-x]>0
 
 
@@ -96,7 +93,7 @@ def compose(plate,layers,entries,order=(),restores=(),original=None,*,result_bru
             box,alpha,rgb,pivot=layer
             alpha=alpha.copy();alpha[masks[key]]=0.
             layer=(box,alpha,rgb,pivot)
-        current=paint(frame,layer,offset,scale,anchor,brush_clip=brush_clip)
+        current=paint(frame,layer,offset,scale,anchor,brush_clip=brush_clip,resample_revision=entry_revision(e))
         if brush_clip is None:result[key]=current
     for key in by_order:apply(key)
     if restores:

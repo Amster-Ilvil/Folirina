@@ -73,7 +73,8 @@ def extract_verified_white(original, donor, coverage, region, edit, peers):
             raise ValueError('新选框没有足够的本区位置证据')
         radius=max(14,min(36,round(.14*min(cr-cx,ct-cy))))
     x,y,r,t=max(0,cx-radius),max(0,cy-radius),min(w,cr+radius),min(h,ct+radius)
-    if not (0<=x<r<=w and 0<=y<t<=h) or (r-x)*(t-y)>310000:
+    from .roundtrip_area_budget import within_roi_budget
+    if not (0<=x<r<=w and 0<=y<t<=h) or not within_roi_budget(r-x,t-y):
         raise ValueError('请缩到单个文字组')
     win=np.s_[y:t,x:r]
     patch=donor[win]

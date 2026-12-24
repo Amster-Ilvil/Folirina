@@ -139,7 +139,7 @@ def page_colored_sfx_scope(donor, coverage, region, edit, regions, *, free_manua
     l,t,r,v=pad(bounds(requested_shape),w,h,14)
     win=np.s_[t:v,l:r]
     request=_local_requested(requested_shape,win)
-    if manual and request.sum()>(240000 if free_manual else min(240000,max(2400,6*(c-a)*(d-b)))):return None
+    if manual and request.sum()>(8_000_000 if free_manual else min(8_000_000,max(2400,6*(c-a)*(d-b)))):return None
     anchor=np.zeros_like(request)
     ox,oy,ex,ey=max(a,l),max(b,t),min(c,r),min(d,v)
     if ox<ex and oy<ey:

@@ -289,7 +289,8 @@ def capture_result_poses(payload,layers,entries):
             alpha=layer[1]
             if alpha.shape!=(v-y,u-x):
                 scale=entries.get(key,{}).get('paste_scale',100)
-                alpha=cv.resize(alpha,(u-x,v-y),interpolation=cv.INTER_AREA if scale<100 else cv.INTER_LINEAR)
+                from .roundtrip_resampling import resize_alpha,entry_revision
+                alpha=resize_alpha(alpha,(u-x,v-y),scale,resample_revision=entry_revision(entries.get(key,{})))
             if np.any(local_hit & (alpha[b-y:d-y,a-x:c-x]>0)):
                 poses[key]=pose
         action['layer_poses']=poses

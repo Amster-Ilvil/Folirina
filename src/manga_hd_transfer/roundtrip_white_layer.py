@@ -51,9 +51,10 @@ def scaled_box(box, pivot, offset, percent):
     return a,b,a+max(1,round((u-x)*f)),b+max(1,round((v-y)*f))
 
 
-def _resize_patch(value, target, percent):
+def _resize_patch(value, target, percent, resample_revision=0):
+    from .roundtrip_resampling import resize_plane
     w,h=target[2]-target[0],target[3]-target[1]
-    return cv.resize(value,(w,h),interpolation=cv.INTER_AREA if percent<100 else cv.INTER_LINEAR)
+    return resize_plane(value,(w,h),percent,resample_revision=resample_revision)
 
 
 def _shift(image, offset, fill):
@@ -299,8 +300,9 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             y = max(0, min(box[1] for box in boxes)-rim_pad)
             u = min(w, max(box[2] for box in boxes)+rim_pad)
             v = min(h, max(box[3] for box in boxes)+rim_pad)
-            if (u-x)*(v-y) > 240000:
-                raise ValueError('请缩小到一个文字组')
+            from .roundtrip_area_budget import within_roi_budget
+            if not within_roi_budget(u-x,v-y):
+                raise ValueError('取字选区超过安全内存预算（800万像素）')
             crop = np.s_[y:v, x:u]
 
             def local(shape):
@@ -466,7 +468,7 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
         # still come from the original and the registered return, not the plate.
         changed=np.any(imported!=source,axis=2)
         return {'cleaned':imported.copy(),'clear':changed,'plans':plans,'pending':pending,'caption_owners':applied_owners,
-                'guards':guards,'placements':placements,'scales':scales,'fills':fills,'outlines':outlines,'faces':faces,'face_keylines':keylines,'ink_palettes':{r['id']:r.get('ink_palette',{}) for r in reviews},'toned':dict.fromkeys((p[0] for p in plans),0),
+                'guards':guards,'placements':placements,'scales':scales,'resampling':{r['id']:r.get('resample_revision',0) for r in reviews},'fills':fills,'outlines':outlines,'faces':faces,'face_keylines':keylines,'ink_palettes':{r['id']:r.get('ink_palette',{}) for r in reviews},'toned':dict.fromkeys((p[0] for p in plans),0),
                 'inference':{'real_inference':False,'backend':'manual-clean-plate'},
                 'proof_coverage':coverage.copy(),'free_placement':True,
                 'fixes':[],'detection_reused_pixels':0,'detection_fix_actions':[],
@@ -514,7 +516,7 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             count += restore_colored_plane(source[crop], cleaned[crop], old)
         toned[key] = count
     return {'cleaned':cleaned, 'clear':clear, 'plans':plans, 'pending':pending,
-            'guards':guards, 'placements':placements, 'scales':scales,'fills':fills,'outlines':outlines,'faces':faces,'face_keylines':keylines,'ink_palettes':{r['id']:r.get('ink_palette',{}) for r in reviews}, 'toned':toned, 'inference':inference, 'fixes':[],
+            'guards':guards, 'placements':placements, 'scales':scales,'resampling':{r['id']:r.get('resample_revision',0) for r in reviews},'fills':fills,'outlines':outlines,'faces':faces,'face_keylines':keylines,'ink_palettes':{r['id']:r.get('ink_palette',{}) for r in reviews}, 'toned':toned, 'inference':inference, 'fixes':[],
             'detection_reused_pixels':int(reused.sum()),'detection_fix_actions':reused_actions,
             'fix_mask':np.zeros_like(clear), 'donor_container_mask':container_mask}
 
@@ -580,6 +582,7 @@ def render_white_layer(source, donor, prepared):
         use=_grow(glyphs,2)&new
         allowed,offset=prepared.get('placements',{}).get(key,(new,(0,0)))
         scale=validated_paste_scale(prepared.get('scales',{}).get(key,100))
+        sampling=prepared.get('resampling',{}).get(key,0)
         transformed=(offset!=(0,0) or scale!=100)
         safe=ink
         mapping=None
@@ -601,7 +604,7 @@ def render_white_layer(source, donor, prepared):
                     raise ValueError(f'{key}：缩放会切掉译字，请缩小或移回。')
                 destination=np.s_[y:v,x:u]
                 safe=np.zeros_like(ink)
-                safe[destination]=_resize_patch(ink[source_box].astype(np.float32),target,scale)>0
+                safe[destination]=_resize_patch(ink[source_box].astype(np.float32),target,scale,sampling)>0
                 mapping=(source_box,destination,target)
             if np.any(safe & ~allowed):
                 raise ValueError(f'{key}：译字或描边超出本区原导出范围，请往回移或缩小。')
@@ -613,6 +616,7 @@ def render_white_layer(source, donor, prepared):
                 raise ValueError(f'{key}：译字与其它复核区重叠，请往回移或缩小。')
             touched[crop]|=scope
     for key,crop,old,glyphs,new,color,low,halo,style,ink,use,safe,mapping,offset,scale in jobs:
+        sampling=prepared.get('resampling',{}).get(key,0)
         from .roundtrip_ink_palette import pigment as swatch
         palette=prepared.get('ink_palettes',{}).get(key,{})
         body=swatch(palette,'face'); stroke=swatch(palette,'outline'); counter=swatch(palette,'counter')
@@ -626,7 +630,7 @@ def render_white_layer(source, donor, prepared):
             else:
                 box,destination,target=mapping
                 outlined=np.zeros_like(outline)
-                outlined[destination]=_resize_patch(outline[box],target,scale)
+                outlined[destination]=_resize_patch(outline[box],target,scale,sampling)
             outlined=np.where(safe,outlined,0)
         face=prepared.get('faces',{}).get(key)
         white_face_pixels=0
@@ -636,7 +640,7 @@ def render_white_layer(source, donor, prepared):
             else:
                 box,destination,target=mapping
                 pigment=np.zeros_like(face)
-                pigment[destination]=_resize_patch(face[box],target,scale)
+                pigment[destination]=_resize_patch(face[box],target,scale,sampling)
             pigment=np.where(safe,np.clip(pigment,0.,1.),0.)
             white_face_pixels=int(np.count_nonzero(pigment))
             shades=pigment if outlined is None else pigment+outlined*(1.-pigment)
@@ -656,7 +660,7 @@ def render_white_layer(source, donor, prepared):
                 else:
                     box,destination,target=mapping
                     line=np.zeros_like(face)
-                    line[destination]=_resize_patch(keyline[box],target,scale)
+                    line[destination]=_resize_patch(keyline[box],target,scale,sampling)
                 pix-=pigment[pasted,None]*np.clip(line[pasted,None],0.,1.)*(255.-tint)
             final[crop][pasted]=np.rint(np.clip(pix,0,255)).astype(np.uint8)
         elif mapping is None:
@@ -691,7 +695,7 @@ def render_white_layer(source, donor, prepared):
             lifted=decode_ink_planes(before,action)
             planes=np.zeros((*ink.shape,2),np.float32)
             planes[y:v,x:u]=lifted[:,:,:2]/255
-            scaled=_resize_patch(planes[box],target,scale)
+            scaled=_resize_patch(planes[box],target,scale,sampling)
             a,h=scaled[:,:,:1],scaled[:,:,1:2]
             pasted=np.zeros_like(ink)
             pasted[destination]=np.max(scaled,axis=2)>0
@@ -706,9 +710,9 @@ def render_white_layer(source, donor, prepared):
                 sat=np.ptp(sampled,axis=2)
                 chroma=np.clip((sat.astype(np.float32)-18)/48,0,1)
                 chroma *= (_grow(glyphs,2) & (planes.max(2)>0))
-                weight=_resize_patch(chroma[box],target,scale)[:,:,None]
-                premult=_resize_patch((sampled*chroma[:,:,None])[box],target,scale)
-                result=result*(1-weight)+premult
+                from .roundtrip_resampling import resize_ink
+                weight,premult=resize_ink(chroma[box],sampled[box],(target[2]-target[0],target[3]-target[1]),scale,resample_revision=sampling)
+                result=result*(1-weight[...,None])+premult
             final[crop][destination]=np.rint(np.clip(result,0,255)).astype(np.uint8)
         fill=prepared.get('fills',{}).get(key)
         white_pixels=0
@@ -718,7 +722,7 @@ def render_white_layer(source, donor, prepared):
             else:
                 box,destination,target=mapping
                 filled=np.zeros_like(fill)
-                filled[destination]=_resize_patch(fill[box].astype(np.float32),target,scale)>.75
+                filled[destination]=_resize_patch(fill[box].astype(np.float32),target,scale,sampling)>.75
             filled &= safe
             if outlined is not None and palette.get('sides') in ('inner','both'):
                 edge=outlined[filled,None]
@@ -732,6 +736,7 @@ def render_white_layer(source, donor, prepared):
         write[crop]|=pasted
         changed=np.any(final[crop]!=source[crop],axis=2)&(old|pasted)
         entries.append(dict(id=key,mode='layered_ink',style=style,paste_offset=list(offset),paste_scale=scale,
+                            **({'resample_revision':sampling} if sampling else {}),
                             changed_px=int(changed.sum()),old_mask_pixels=int(old.sum()),
                             donor_ink_pixels=int(pasted.sum()),white_fill_pixels=white_pixels,
                             white_outline_pixels=0 if outlined is None else int(np.count_nonzero(outlined)),white_face_pixels=white_face_pixels,

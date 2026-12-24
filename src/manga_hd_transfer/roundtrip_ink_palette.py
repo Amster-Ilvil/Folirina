@@ -5,10 +5,12 @@ import re
 import cv2 as cv
 import numpy as np
 
+from .roundtrip_stroke_geometry import oriented_extent, opposing_channel_mask, representative_ink, preserve_open_channels
+
 from .roundtrip_ink_fill import (glyph_white_outline, glyph_inner_white_outline,
                                 validated_white_outline_px)
 
-FIELDS = frozenset({'face', 'outline', 'counter', 'sides', 'contrast'})
+FIELDS = frozenset({'face', 'outline', 'counter', 'sides', 'contrast', 'before_dark_contrast'})
 SIDES = ('auto','outer','inner','both')
 WHITE = np.full(3,255,dtype=np.float32)
 HEX = re.compile(r'#[0-9a-fA-F]{6}\Z')
@@ -24,11 +26,25 @@ def validated_palette(palette):
             if v not in SIDES:
                 raise ValueError('描边位置不正确。')
         elif k=='contrast':
-            if v not in ('adaptive','block'):raise ValueError('无效的清晰强化模式。')
+            if v not in ('adaptive','block','dark_white'):raise ValueError('无效的清晰强化模式。')
+        elif k=='before_dark_contrast':
+            if v not in ('none','adaptive','block') or p.get('contrast')!='dark_white':
+                raise ValueError('无效的深底白字样式恢复记录。')
         elif not isinstance(v,str) or HEX.fullmatch(v) is None:
             raise ValueError('颜色必须为 #RRGGBB。')
         else:
             p[k]=v.upper()
+    return p
+
+
+def without_dark_white(palette):
+    """Restore the previously selected contrast mode without touching other
+    palette settings, or simply remove the new preset."""
+    p=dict(palette or {})
+    if p.get('contrast')=='dark_white':
+        prior=p.pop('before_dark_contrast','none')
+        p.pop('contrast',None)
+        if prior!='none':p['contrast']=prior
     return p
 
 
@@ -154,9 +170,7 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
     cap=validated_white_outline_px(radius)
     if not cap or not glyph.any():
         return np.zeros(glyph.shape,np.float32)
-    strong=np.asarray(solid if solid is not None else glyph,dtype=bool)&glyph
-    if not strong.any():
-        strong=glyph
+    strong=representative_ink(glyph,solid)
     # Distance labels index the nearest connected black/colored ink
     # component; no bbox or background image controls the component radius.
     dist,near=cv.distanceTransformWithLabels(np.uint8(~strong),cv.DIST_L2,5,
@@ -174,9 +188,27 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
         # stay legible, thin lines get a usable rim, and wide outlined
         # lettering needs its larger silhouette to separate from art.
         halfstroke=float(np.percentile(thick[slot][cc],75))
-        size=min(w,h)
-        width=min(cap,max(2.,round(max(.085*size,1.15*halfstroke+1.5))))
-        if size<=3 or n<8:width=min(cap,1.5)
+        span,size=oriented_extent(cc)
+        # A long thin stroke is not a dot, even when its minor dimension
+        # is only two or three pixels. Treating such strokes as punctuation
+        # formerly capped their keyline at 1.5 px, leaving the spaces
+        # between parallel letter strokes exposed to the artwork.
+        elongated=(span>=14 and span>=3*size and n>=14)
+        width=min(cap,max(2.,round(max(.13*size,1.15*halfstroke+1.5))))
+        if elongated:
+            width=min(cap,max(width,3.,round(.16*span)))
+        elif span<=3 or n<8:
+            width=min(cap,1.5)
+        elif size>=14:
+            # A compact, multi-counter ideograph has fine adjacent lines
+            # even though its own ink component is relatively small.
+            # Give the external keyline a little more contrast; the
+            # counter-aware ring below still preserves meaningful holes.
+            cavity=np.pad(np.uint8(~cc),1,constant_values=1)
+            cv.floodFill(cavity,None,(0,0),2,flags=4)
+            _,_,props,_=cv.connectedComponentsWithStats(np.uint8(cavity==1),connectivity=4)
+            if np.count_nonzero(props[1:,4]>=4)>=2:
+                width=min(cap,max(width,round(.18*size)))
         # Small punctuation, outline-only symbols and other thin hollow
         # marks need less backing than a full ideograph. Their weak matte
         # must not manufacture a white dot or a bridge to the preceding text.
@@ -185,7 +217,7 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
         small_mark=(min(w,h)<=10 and n<=110)
         thin_symbol=(max(w,h)<=52 and n<=.26*w*h and enclosed>=1.8*n
                      and halfstroke<=2.0)
-        if small_mark or thin_symbol:
+        if not elongated and (small_mark or thin_symbol):
             # Components embedded inside an ideograph are not punctuation:
             # require a real inter-component gap on every side. The bbox
             # test is conservative for diagonally neighboring strokes.
@@ -205,6 +237,7 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
     # Preserve a gap around separately positioned small symbols. A dense
     # ideograph's separate strokes generally overlap in one or both axes;
     # do not thin those. Restrict only separable neighboring components.
+    spacing_pairs=set()
     for i in compact:
         x,y,w,h,_=stats[i]
         for j,(xx,yy,ww,hh,_) in enumerate(stats[1:],1):
@@ -219,7 +252,12 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
             if max_a+max_b>gap-1.:
                 limit=max(1.,(gap-1.)/2.)
                 lookup[a]=np.minimum(lookup[a],limit)
-                lookup[b]=np.minimum(lookup[b],limit)
+                # The small mark may trim its own halo, but a single
+                # nearby dot must not globally shrink a whole ideograph.
+                # Keep only their local separating corridor clear.
+                if j in compact:
+                    lookup[b]=np.minimum(lookup[b],limit)
+                spacing_pairs.add(tuple(sorted((i,j))))
     local=lookup[near]
     # Use the shared counter-aware ring; restrict its extent with the local
     # distance radius. Preserve all accepted pigment with source-over.
@@ -233,16 +271,33 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
     # Keep big counters and all exterior letter/line spacing transparent.
     if outer:
         out[glyph&permit]=1.
+        for i,j in spacing_pairs:
+            x,y,w,h,_=stats[i];xx,yy,ww,hh,_=stats[j]
+            l,t=max(0,min(x,xx)-cap),max(0,min(y,yy)-cap)
+            r,b=min(glyph.shape[1],max(x+w,xx+ww)+cap),min(glyph.shape[0],max(y+h,yy+hh)+cap)
+            win=np.s_[t:b,l:r]
+            ca,cb=components[win]==i,components[win]==j
+            da=cv.distanceTransform(np.uint8(~ca),cv.DIST_L2,cv.DIST_MASK_PRECISE)
+            db=cv.distanceTransform(np.uint8(~cb),cv.DIST_L2,cv.DIST_MASK_PRECISE)
+            mid=(np.abs(da-db)<=.72)&(da<=cap)&(db<=cap)&~glyph[win]
+            # Clear only the actual bisector between adjacent marks.
+            out[win][mid]=0.
     if inner:
         free=np.pad(np.uint8(~strong),1,constant_values=1)
         cv.floodFill(free,None,(0,0),2,flags=4)
         holes=free[1:-1,1:-1]==1
-        _,ids,stats,_=cv.connectedComponentsWithStats(np.uint8(holes),connectivity=4)
-        for k,(x,y,w,h,n) in enumerate(stats[1:],1):
+        _,ids,hole_stats,_=cv.connectedComponentsWithStats(np.uint8(holes),connectivity=4)
+        for k,(x,y,w,h,n) in enumerate(hole_stats[1:],1):
             win=np.s_[y:y+h,x:x+w]
             hole=ids[win]==k
             if n>=2 and float(dist[win][hole].max())<=2.2:
                 out[win][hole&permit[win]]=1.
+        # Preserve actual opposed contour channels at any orientation,
+        # including curved channels in a *single* connected character.
+        # This replaces the axis-aligned parallel rectangle heuristic.
+        seam=opposing_channel_mask(strong, (out>0)&permit&~glyph, cap)
+        out[seam]=0.
+        preserve_open_channels(strong,glyph,out,seam,cap)
     return out
 
 def _tight_text_chamber(mask,closing=2):
@@ -308,8 +363,7 @@ def connected_text_backing(glyph, permit, radius, *, solid=None):
     """
     cap=validated_white_outline_px(radius)
     if not cap or not glyph.any():return np.zeros(glyph.shape,np.float32)
-    strong=glyph if solid is None else (solid&glyph)
-    if not strong.any():strong=glyph
+    strong=representative_ink(glyph,solid)
     n,components,stats,_=cv.connectedComponentsWithStats(np.uint8(strong),connectivity=8)
     sizes=[max(int(w),int(h)) for x,y,w,h,area in stats[1:] if area>=12]
     typ=float(np.median(sizes)) if sizes else 8.

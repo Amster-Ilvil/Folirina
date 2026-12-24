@@ -223,7 +223,7 @@ def _allocate_direct_locks(prep,coverage,regions):
     return prep,owners,allocation
 
 
-def replay_direct_layout(final, base, prep, coverage, regions, entries, stored):
+def replay_direct_layout(final, base, prep, coverage, regions, entries, stored, resampling=None):
     """Reapply authenticated direct-result placements to the new glyph masks."""
     work=final.copy()
     _,owners,allocation=_allocate_direct_locks(prep,coverage,regions)
@@ -249,7 +249,8 @@ def replay_direct_layout(final, base, prep, coverage, regions, entries, stored):
                    alpha=prep['direct_alpha'][crop]*selected[crop],rgb=prep['direct_rgb'][crop],
                    protected=prep['direct_protected'])
         if anchor is not None:state['anchor_xy']=anchor
-        pixels,mask=_render(state,offset,scale)
+        pixels,mask=_render(state,offset,scale,resample_revision=(resampling or {}).get(key,0))
+        if (resampling or {}).get(key):entry['resample_revision']=resampling[key]
         moved.append((entry,pixels,mask,box_at(state,offset,scale),offset,scale,anchor))
         work[selected]=base[selected]
         occupied[selected]=False
@@ -493,7 +494,7 @@ def _cached_stroke(root,dst,receipt_path,record_path,paths,receipt,record,plate,
     ink=archive['strokes'][key]
     old_pal=saved.get('ink_palette',{})
     p=changes.get('ink_palette',old_pal)
-    if 'block' in (p.get('contrast'),old_pal.get('contrast')):return None
+    if any(x in ('block','dark_white') for x in (p.get('contrast'),old_pal.get('contrast'))):return None
     old_fill=saved.get('ink_fill','auto')
     if changes.get('ink_fill',old_fill)!=old_fill:
         from .roundtrip_layer_archive import raw_alpha,same_core
@@ -541,7 +542,11 @@ def box_at(state, offset=None, scale=None):
                    state['offset'] if offset is None else offset,state['scale'] if scale is None else scale))
 
 
-def _render(state,offset,scale):
+def _render(state,offset,scale,*,resample_revision=None):
+    from .roundtrip_resampling import resize_ink,entry_revision
+    if resample_revision is None:
+        entry=next((e for e in (state.get('receipt') or {}).get('regions',[]) if e['id']==state.get('key')),{})
+        resample_revision=entry_revision(entry)
     if state.get('direct'):
         plate=state['local']['cleaned']
         h,w=plate.shape[:2]
@@ -549,13 +554,7 @@ def _render(state,offset,scale):
         if not (0<=x<u<=w and 0<=y<v<=h):
             raise ValueError('译字超出了页面，请移回或缩小。')
         window=np.s_[y:v,x:u]
-        alpha=state['alpha']; rgb=state['rgb']
-        if (v-y,u-x)!=alpha.shape:
-            method=cv.INTER_AREA if scale<100 else cv.INTER_LINEAR
-            premul=cv.resize(rgb*alpha[...,None],(u-x,v-y),interpolation=method)
-            alpha=cv.resize(alpha,(u-x,v-y),interpolation=method)
-        else:
-            premul=rgb*alpha[...,None]
+        alpha,premul=resize_ink(state['alpha'],state['rgb'],(u-x,v-y),scale,resample_revision=resample_revision)
         ink=alpha>0
         mask=np.zeros((h,w),dtype=bool);mask[window]=ink
         if np.any(mask & state['protected']):
@@ -566,7 +565,7 @@ def _render(state,offset,scale):
         return layer,mask
     key=state['key']; local=state['local']
     grant,_=local['placements'][key]
-    variant=dict(local,placements={key:(grant,tuple(offset))},scales={key:scale})
+    variant=dict(local,placements={key:(grant,tuple(offset))},scales={key:scale},resampling={key:resample_revision})
     layer,mask,_,_=render_white_layer(local['cleaned'],state['donor'],variant)
     return layer,mask
 
@@ -606,9 +605,20 @@ def _apply_free_edit(state,offset,scale,stopped):
     if receipt.get('result_brush'):
         from .roundtrip_translation_brush import raise_result_layers
         raise_result_layers(receipt['result_brush'],moves)
+    from .roundtrip_resampling import entry_revision,revision,LETTERING_RESAMPLE_REVISION
+    restored_resampling=state.get('_restore_resampling',{})
     for entry in entries:
         if entry['id'] in moves:
+            previous_scale=entry.get('paste_scale',100)
             entry['paste_offset'],entry['paste_scale']=moves[entry['id']]
+            # An existing linear-raster revision remains exactly authentic
+            # on pure moves. Explicit size changes adopt the improved
+            # sampler; undo restores the historic revision as well.
+            mode=entry_revision(entry)
+            if entry['id'] in restored_resampling:mode=revision(restored_resampling[entry['id']])
+            elif previous_scale!=entry['paste_scale']:mode=LETTERING_RESAMPLE_REVISION
+            if mode:entry['resample_revision']=mode
+            else:entry.pop('resample_revision',None)
     restored_order=state.get('_restore_layer_order')
     if restored_order is None:
         order=[k for k in order if k not in moves]
@@ -630,6 +640,7 @@ def _apply_free_edit(state,offset,scale,stopped):
     result=dict(state,offset=offset,scale=scale,frame=frame,paths=paths,receipt=receipt,record=record,
                 stack_order=order,member_offsets={k:dict(paste_offset=v[0],paste_scale=v[1]) for k,v in moves.items()})
     result.pop('_restore_layer_order',None)
+    result.pop('_restore_resampling',None)
     return result
 
 
@@ -641,8 +652,13 @@ def apply_edit(state,offset,scale,snap=False,*,stopped=lambda:False):
     if state.get('members'):
         if scale!=100:raise ValueError('组合暂只支持平移；缩放请单独调整各框。')
         return _apply_group(state,offset,stopped)
-    old_pixels,old_ink=_render(state,state['offset'],state['scale'])
-    new_pixels,new_ink=_render(state,offset,scale)
+    from .roundtrip_resampling import entry_revision,revision,LETTERING_RESAMPLE_REVISION
+    prior_entry=next(e for e in state['receipt']['regions'] if e['id']==state['key'])
+    old_sampling=entry_revision(prior_entry)
+    new_sampling=state.get('_restore_resampling',{}).get(state['key'], LETTERING_RESAMPLE_REVISION if scale!=state['scale'] else old_sampling)
+    new_sampling=revision(new_sampling)
+    old_pixels,old_ink=_render(state,state['offset'],state['scale'],resample_revision=old_sampling)
+    new_pixels,new_ink=_render(state,offset,scale,resample_revision=new_sampling)
     prior=state['frame'][state['crop']]
     plate=state['local']['cleaned']
     if np.any(prior[old_ink]!=old_pixels[old_ink]):
@@ -662,7 +678,7 @@ def apply_edit(state,offset,scale,snap=False,*,stopped=lambda:False):
                 if candidate==state['offset']:continue
                 if not len(xx) or yy.min()+dy<0 or xx.min()+dx<0 or yy.max()+dy>=free.shape[0] or xx.max()+dx>=free.shape[1]:continue
                 if free[yy+dy,xx+dx].any():continue
-                try:pixels,mask=_render(state,candidate,scale)
+                try:pixels,mask=_render(state,candidate,scale,resample_revision=new_sampling)
                 except ValueError:continue
                 if np.any(prior[mask & ~old_ink]!=plate[mask & ~old_ink]):continue
                 snapped_from,offset,new_pixels,new_ink=offset,candidate,pixels,mask
@@ -681,12 +697,16 @@ def apply_edit(state,offset,scale,snap=False,*,stopped=lambda:False):
         for entry in group:
             if entry['id']==key:
                 entry.update(paste_offset=offset,paste_scale=scale)
+                if new_sampling:entry['resample_revision']=new_sampling
+                else:entry.pop('resample_revision',None)
     entry=next(e for e in receipt['regions'] if e['id']==key)
     entry.update(layout_xyxy=box_at(state,offset,scale),donor_ink_pixels=int(new_ink.sum()))
     if state.get('anchor_xy') is not None:entry['paste_anchor_xy']=list(state['anchor_xy'])
     paths=_commit(state,frame,receipt,record,stopped)
     if paths is None:return None
-    return dict(state,offset=offset,scale=scale,frame=frame,paths=paths,receipt=receipt,record=record,snapped_from=snapped_from)
+    result=dict(state,offset=offset,scale=scale,frame=frame,paths=paths,receipt=receipt,record=record,snapped_from=snapped_from)
+    result.pop('_restore_resampling',None)
+    return result
 
 
 def _apply_group(state,offset,stopped):
@@ -813,6 +833,8 @@ def _apply_full_sheet_scope(src,ret,registered,meta,root,dst,key,changes,*,stopp
                 or any(next(e for e in edits if e['id']==member).get('whole_area')
                        for member in requested_members)):
             raise ValueError('样式组合框与当前页面不符。')
+    from .roundtrip_resampling import entry_revision
+    resampling={e['id']:entry_revision(e) for e in receipt['regions']}
     placements={}
     for entry in receipt['regions']:
         offset=clean.validated_paste_offset(entry.get('paste_offset',[0,0]))
@@ -853,6 +875,7 @@ def _apply_full_sheet_scope(src,ret,registered,meta,root,dst,key,changes,*,stopp
             if entry['id'] in placements:
                 offset,scale,anchor=placements[entry['id']]
                 entry.update(paste_offset=list(offset),paste_scale=scale)
+                if resampling.get(entry['id']):entry['resample_revision']=resampling[entry['id']]
                 if anchor is not None:entry['paste_anchor_xy']=anchor
         _,owners,allocation=_allocate_direct_locks(p,coverage,meta['regions'])
         archive=from_page(p,owners,allocation,donor,meta['regions'],by_id,entries)
@@ -879,8 +902,8 @@ def _apply_full_sheet_scope(src,ret,registered,meta,root,dst,key,changes,*,stopp
     batch_updates=changes.pop('ink_batch_updates',None)
     # A contrast preset is a pure image-layer style, not a new detection.
     # Its activation and removal must never re-extract other owners.
-    before_contrast=found.get('ink_palette',{}).get('contrast') in ('adaptive','block')
-    after_contrast=changes.get('ink_palette',found.get('ink_palette',{})).get('contrast') in ('adaptive','block')
+    before_contrast=found.get('ink_palette',{}).get('contrast') in ('adaptive','block','dark_white')
+    after_contrast=changes.get('ink_palette',found.get('ink_palette',{})).get('contrast') in ('adaptive','block','dark_white')
     contrast_only=reset_frame or bool(batch_updates) or ((before_contrast or after_contrast) and set(changes)<={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'} and not group_members)
     if 'donor' in changes:
         found.pop('split_ink_mask',None)
@@ -1051,6 +1074,8 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
         if result is NotImplemented:raise ValueError('当前成品没有独立字层，未改成品。')
         return result
     existing=_document(service.workspace_sidecar(root,Path(output)))
+    if changes.get('ink_palette',{}).get('contrast')=='dark_white' and not existing.get('full_sheet_lettering'):
+        raise ValueError('深底白字强化需要整页独立译字层，请先直接回贴整页。')
     style_fields={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'}
     group_update=bool({'ink_style_group','ink_style_sync','ink_style_members'}&set(changes))
     if existing.get('full_sheet_lettering') and (

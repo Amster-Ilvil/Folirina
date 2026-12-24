@@ -230,7 +230,7 @@ def expanded_direct_donor_scope(source, donor, coverage, region, edit, regions, 
         # If the selected shape goes beyond the bounded local allowance, make
         # the invalid edit fail instead of silently pasting the old position.
         if (a<x or c<y or d>u or e>v or not requested.any()
-                or requested.sum()>(240000 if free else min(240000,max(2400,6*(r-l)*(b-t))))):
+                or requested.sum()>(8_000_000 if free else min(8_000_000,max(2400,6*(r-l)*(b-t))))):
             return window,original,np.zeros_like(requested)
     elif not np.any(requested & original):
         return None

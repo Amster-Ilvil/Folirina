@@ -15,6 +15,7 @@ from .roundtrip_color_cleanup import recover_original_rim, restore_colored_plane
 from .roundtrip_composite import mask_for, read
 from .roundtrip_focus import focus_alpha
 from .roundtrip_geometry import bounds, validate
+from .roundtrip_area_budget import within_roi_budget
 from .roundtrip_repair_scope import gesture_mask, manual_guard
 from .roundtrip_glyph_cleanup import recover_glyphs, verified_flat_color, restore_smooth_outline_paper, witnessed_model_mask, segmented_model_mask
 from .roundtrip_white_layer import _grow, _inside_components, _restore_flat_color
@@ -31,8 +32,8 @@ MAX_FIXES=500
 def free_selection(shape,w,h):
     shape=validate(shape,w,h)
     a,b,c,d=bounds(shape)
-    if (c-a)*(d-b)>min(140000,max(1024,round(w*h*.22))):
-        raise ValueError('自由修补每次只允许一小块，请缩小选区。')
+    if not within_roi_budget(c-a,d-b):
+        raise ValueError('选区超过安全内存预算（800万像素），请分段处理。')
     window=np.s_[b:d,a:c]
     shift=[a,b] if np.ndim(shape)==2 else [a,b,a,b]
     mask=mask_for((d-b,c-a),(np.asarray(shape,np.int32)-shift).tolist())>0
@@ -197,7 +198,7 @@ def prepare(src,data,root,*,stopped=lambda:False,glyph_cleanup=False):
                            and r.get('score',0)>=.25 and r.get('label') in {'text','sfx'}
                            and not (r.get('export_kind')=='koharu_bubble' and r.get('export_outline')))
             oversized = guard.sum()>145000
-            if guard.sum()<40 or (oversized and not can_segment):
+            if guard.sum()<40 or not within_roi_budget(guard.shape[1],guard.shape[0]):
                 raise ValueError('原字范围过大或过小')
             mask=None
             flat_color=None
@@ -265,8 +266,20 @@ def prepare(src,data,root,*,stopped=lambda:False,glyph_cleanup=False):
                             if not can_segment:raise
             if mask is None:
                 try:
-                    if oversized:raise ValueError('原字范围过大，改按字形逐段复核')
-                    mask,style=_source_mask(original[crop],guard,r)
+                    if oversized and can_segment:
+                        # Prefer existing segmented evidence for ambiguous large regions.
+                        try:
+                            mask,style=_source_mask(original[crop],guard,r)
+                            if style != 'paper' or not r.get('export_outline'):
+                                mask=None
+                                raise ValueError('大范围开放字形使用分段掩膜')
+                        except ValueError:
+                            mask=None
+                            raise
+                    elif oversized and not r.get('export_outline') and r.get('origin') not in {'manual','koharu_edited'}:
+                        raise ValueError('大范围自动候选需要独立字形或人工复核')
+                    else:
+                        mask,style=_source_mask(original[crop],guard,r)
                 except ValueError:
                     if not glyph_cleanup or r.get('origin')!='koharu' or r.get('score',0)<.25:
                         raise

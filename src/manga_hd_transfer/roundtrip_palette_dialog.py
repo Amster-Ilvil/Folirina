@@ -17,6 +17,9 @@ class InkPaletteDialog(QDialog):
         self.fields={}
         self.changes=None
         palette=edit.get('ink_palette',{})
+        if palette.get('contrast')=='dark_white':
+            mode_note=QLabel('当前深底白字强化生效；应用自定义样式将退出该模式。')
+            mode_note.setWordWrap(True);box.addWidget(mode_note)
         for key,label in [('face','字身及字芯颜色'),('outline','描边颜色'),('counter','封闭字孔颜色')]:
             row=QHBoxLayout()
             field=QLineEdit(palette.get(key,''));field.setPlaceholderText('#RRGGBB')

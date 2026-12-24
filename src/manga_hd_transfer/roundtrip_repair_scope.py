@@ -6,6 +6,7 @@ import numpy as np
 
 from .roundtrip_composite import mask_for
 from .roundtrip_geometry import bounds, validate
+from .roundtrip_area_budget import within_roi_budget
 
 
 def _local(shape, x, y):
@@ -43,7 +44,7 @@ def manual_guard(region,regions,w,h,*,window=None,coverage=None,approved=None):
     if window is not None:
         py,px=window
         x,y,u,v=max(x,px.start),max(y,py.start),min(u,px.stop),min(v,py.stop)
-    if u-x<5 or v-y<5 or (u-x)*(v-y)>240000:return None
+    if u-x<5 or v-y<5 or not within_roi_budget(u-x,v-y):return None
     crop=np.s_[y:v,x:u]
     dimensions=(v-y,u-x)
     if region.get('export_kind')=='koharu_bubble' and region.get('export_outline'):
@@ -65,7 +66,7 @@ def manual_guard(region,regions,w,h,*,window=None,coverage=None,approved=None):
 def gesture_mask(shape,crop,guard,w,h):
     shape=validate(shape,w,h)
     a,b,c,d=bounds(shape)
-    if (c-a)*(d-b)>140000:raise ValueError('请缩小到一个气泡或一处底纹。')
+    if not within_roi_budget(c-a,d-b):raise ValueError('选区超过安全内存预算（800万像素），请分段处理。')
     y,x=crop
     return (mask_for(guard.shape,_local(shape,x.start,y.start))>0)&guard
 
