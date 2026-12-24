@@ -110,3 +110,18 @@ def test_unicode_cgroup_mount_path_does_not_break_roi_budget(monkeypatch, tmp_pa
     monkeypatch.setattr(budget, "PROC_MOUNTINFO_PATH", mountinfo_file)
 
     assert budget._read_cgroup_memory_available() == GIB // 2
+
+
+def test_ideographic_space_in_cgroup_mount_path_preserves_container_limit(monkeypatch, tmp_path):
+    root = tmp_path / "cgroup-用户　目录"
+    child = root / "slice" / "worker"
+    child.mkdir(parents=True)
+    (child / "memory.max").write_text(str(GIB), encoding="ascii")
+    (child / "memory.current").write_text(str(GIB // 2), encoding="ascii")
+    monkeypatch.setattr(budget, "_read_cgroup_root_available", lambda: None)
+
+    available = budget._read_cgroup_memory_available(
+        "0::/slice/worker\n",
+        f"29 23 0:27 / {root} rw,nosuid - cgroup2 cgroup rw\n")
+
+    assert available == GIB // 2

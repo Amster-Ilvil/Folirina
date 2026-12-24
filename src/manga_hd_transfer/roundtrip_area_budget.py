@@ -27,6 +27,10 @@ def _unescape_mount_path(value):
             .replace("\\012", "\n").replace("\\134", "\\"))
 
 
+def _mountinfo_fields(value):
+    return [field for field in value.split(" ") if field]
+
+
 def _cgroup_memberships(content):
     result = []
     for line in content.splitlines():
@@ -45,7 +49,7 @@ def _cgroup_mounts(content):
     result = []
     for line in content.splitlines():
         before, separator, after = line.partition(" - ")
-        left, right = before.split(), after.split()
+        left, right = _mountinfo_fields(before), _mountinfo_fields(after)
         if not separator or len(left) < 6 or len(right) < 3:
             continue
         filesystem = right[0]
