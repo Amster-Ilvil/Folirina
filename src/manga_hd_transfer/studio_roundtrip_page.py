@@ -2790,15 +2790,17 @@ class RoundtripPage(QWidget):
             self._show_restored_view()
             self.page_changed()
             return
-        for row in self.pages.values():
+        pending=[(key,row) for key,row in self.pages.items() if row.get('needs_restore')]
+        items=pending or list(self.pages.items())
+        for _,row in items:
             row['message']='正在读取…'
         self.book.setUpdatesEnabled(False)
         try:
-            for key in self.pages:self.paint_queue(key)
+            for key,_ in items:self.paint_queue(key)
         finally:
             self.book.setUpdatesEnabled(True)
-        self.begin('restore_workspace',[(key,(row['source'],self.sfx_checkbox.isChecked()))
-                                        for key,row in self.pages.items()])
+        jobs=[(key,(row['source'],self.sfx_checkbox.isChecked())) for key,row in items]
+        self.begin('restore_workspace',jobs,resume_restore=bool(pending))
 
     def _show_restored_view(self):
         if self.current():
@@ -4417,7 +4419,7 @@ class RoundtripPage(QWidget):
         p=Path(active).parent if active else ws.artifact_directory(self.dest,'03_回贴成品')
         QDesktopServices.openUrl(QUrl.fromLocalFile(str((p if p.exists() else self.dest).resolve())))
 
-    def begin(self,mode,jobs):
+    def begin(self,mode,jobs,*,resume_restore=False):
         if self._task is not None:return
         if mode!='live_ink_apply' and self._live_pending():
             self.say('译字调整正在保存，请完成后再执行其他操作。');return
@@ -4436,7 +4438,7 @@ class RoundtripPage(QWidget):
         if mode=='guide_refresh_all':
             self._guide_replaced=0
             self._guide_refresh_total=len(jobs)
-        if mode=='restore_workspace':self._restore_tally={}
+        if mode=='restore_workspace' and not resume_restore:self._restore_tally={}
         self._last_error=''; self.bar.setRange(0,len(jobs));self.bar.setValue(0)
         self.end_draw()
         t=RoundtripTask(mode,jobs,self.dest,(self.model,self.studio.state.config.bubbles.model_copy(deep=True)),parent=self)
@@ -4758,6 +4760,7 @@ class RoundtripPage(QWidget):
     def ended(self):
         t=self._task
         if t is None:return
+        t.wait()
         cancelled=getattr(t,'interrupted',False) or t.isInterruptionRequested() or bool(
             self._mode=='batch_direct_finish' and (self._batch_direct_run or {}).get('stop_requested'))
         self._task=None;t.deleteLater()
