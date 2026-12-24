@@ -403,7 +403,6 @@ def load(src,data,root,*,editable=False,free_only=False):
         keys=doc['regions']; guards={};expand_guards={};expanded={};validated=np.zeros_like(labels)
         native=doc.get('native')
         if native not in {None,NATIVE_ID} or (native and keys):return None
-        if native and not free_only:validated[labels==NATIVE_LABEL]=NATIVE_LABEL
         fixes=doc.get('fixes',[])
         if not isinstance(fixes,list) or len(fixes)>MAX_FIXES:return None
         by_action={}; free_actions=[]
@@ -412,6 +411,7 @@ def load(src,data,root,*,editable=False,free_only=False):
             if action.get('id')==FREE_KEY:
                 _validate_saved_free_selection(action['gesture'],labels,validated)
                 free_actions.append(action)
+        if native and not free_only:validated[labels==NATIVE_LABEL]=NATIVE_LABEL
         if free_only:
             free=labels==FREE_LABEL
             if not free.any() or not np.array_equal(free,validated==FREE_LABEL):return None
