@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from numbers import Integral
+import os
 from pathlib import Path
+from pathlib import PurePosixPath
 
 BASE_ROI_PIXELS = 8_000_000
 MAX_ROI_PIXELS = 32_000_000
@@ -11,25 +13,133 @@ ROI_MEMORY_FRACTION = 0.25
 ROI_MEMORY_RESERVE_BYTES = 512 * 1024 * 1024
 
 
-def _read_cgroup_memory_available():
+def _unescape_mount_path(value):
+    return (value.replace("\\040", " ").replace("\\011", "\t")
+            .replace("\\012", "\n").replace("\\134", "\\"))
+
+
+def _cgroup_memberships(content):
+    result = []
+    for line in content.splitlines():
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        _, controllers, path = fields
+        if not controllers:
+            result.append(("v2", path))
+        elif "memory" in controllers.split(","):
+            result.append(("v1", path))
+    return result
+
+
+def _cgroup_mounts(content):
+    result = []
+    for line in content.splitlines():
+        before, separator, after = line.partition(" - ")
+        left, right = before.split(), after.split()
+        if not separator or len(left) < 6 or len(right) < 3:
+            continue
+        filesystem = right[0]
+        options = set(",".join([left[5], *right[2:]]).split(","))
+        if filesystem == "cgroup2":
+            kind = "v2"
+        elif filesystem == "cgroup" and "memory" in options:
+            kind = "v1"
+        else:
+            continue
+        result.append((kind, _unescape_mount_path(left[4]),
+                       _unescape_mount_path(left[3])))
+    return result
+
+
+def _cgroup_directory(mountpoint, mount_root, membership):
+    member = PurePosixPath(membership)
+    root = PurePosixPath(mount_root)
+    try:
+        relative = member.relative_to(root)
+    except ValueError:
+        if member != PurePosixPath("/"):
+            return None
+        relative = PurePosixPath(".")
+    if any(part in {".", ".."} for part in relative.parts):
+        return None
+    return Path(os.path.abspath(Path(mountpoint).joinpath(*relative.parts)))
+
+
+def _memory_available_in_hierarchy(directory, mountpoint, kind):
+    mount = Path(os.path.abspath(mountpoint))
+    current = Path(os.path.abspath(directory))
+    if not current.is_relative_to(mount):
+        return None
+    if kind == "v2":
+        limit_name, usage_name = "memory.max", "memory.current"
+    else:
+        limit_name, usage_name = "memory.limit_in_bytes", "memory.usage_in_bytes"
+    available = []
+    while True:
+        try:
+            limit_text = (current / limit_name).read_text(encoding="ascii").strip()
+            usage_text = (current / usage_name).read_text(encoding="ascii").strip()
+            if limit_text != "max":
+                limit, usage = int(limit_text), int(usage_text)
+                if 0 < limit < (1 << 60):
+                    available.append(max(0, limit - usage))
+        except (OSError, ValueError):
+            pass
+        if current == mount:
+            break
+        parent = current.parent
+        if parent == current or not parent.is_relative_to(mount):
+            break
+        current = parent
+    return min(available) if available else None
+
+
+def _read_cgroup_root_available():
     pairs = (
         ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),
         ("/sys/fs/cgroup/memory/memory.limit_in_bytes",
          "/sys/fs/cgroup/memory/memory.usage_in_bytes"),
     )
     available = []
-    for limit_path, current_path in pairs:
+    for limit_path, usage_path in pairs:
         try:
             limit_text = Path(limit_path).read_text(encoding="ascii").strip()
-            current_text = Path(current_path).read_text(encoding="ascii").strip()
-            if limit_text == "max":
-                continue
-            limit, current = int(limit_text), int(current_text)
+            usage_text = Path(usage_path).read_text(encoding="ascii").strip()
+            if limit_text != "max":
+                limit, usage = int(limit_text), int(usage_text)
+                if 0 < limit < (1 << 60):
+                    available.append(max(0, limit - usage))
         except (OSError, ValueError):
             continue
-        if 0 < limit < (1 << 60):
-            available.append(max(0, limit - current))
     return min(available) if available else None
+
+
+def _read_cgroup_memory_available(cgroup_text=None, mountinfo_text=None):
+    if cgroup_text is None:
+        try:
+            cgroup_text = Path("/proc/self/cgroup").read_text(encoding="ascii")
+        except OSError:
+            cgroup_text = ""
+    if mountinfo_text is None:
+        try:
+            mountinfo_text = Path("/proc/self/mountinfo").read_text(encoding="ascii")
+        except OSError:
+            mountinfo_text = ""
+    available = []
+    for membership_kind, membership in _cgroup_memberships(cgroup_text):
+        for mount_kind, mountpoint, mount_root in _cgroup_mounts(mountinfo_text):
+            if membership_kind != mount_kind:
+                continue
+            directory = _cgroup_directory(mountpoint, mount_root, membership)
+            if directory is None:
+                continue
+            limit = _memory_available_in_hierarchy(directory, mountpoint, mount_kind)
+            if limit is not None:
+                available.append(limit)
+    if available:
+        return min(available)
+    return _read_cgroup_root_available()
 
 
 def _available_memory_bytes():

@@ -50,3 +50,43 @@ def test_saved_large_free_repair_remains_loadable_after_memory_drop(monkeypatch)
     assert np.array_equal(validated, labels)
     assert not validated[0].any()
     assert not validated[:, 0].any()
+
+
+def test_cgroup_budget_uses_nested_process_limit_and_ancestors(tmp_path):
+    root = tmp_path / "cgroup"
+    parent = root / "slice"
+    child = parent / "worker"
+    child.mkdir(parents=True)
+    for directory, limit, current in (
+        (root, 16 * GIB, 8 * GIB),
+        (parent, 2 * GIB, 7 * GIB // 4),
+        (child, 4 * GIB, 3 * GIB),
+    ):
+        (directory / "memory.max").write_text(str(limit), encoding="ascii")
+        (directory / "memory.current").write_text(str(current), encoding="ascii")
+
+    cgroup = "0::/slice/worker\n"
+    mountinfo = f"29 23 0:27 / {root} rw,nosuid - cgroup2 cgroup rw\n"
+    available = budget._read_cgroup_memory_available(cgroup, mountinfo)
+
+    assert available == GIB // 4
+    assert budget.roi_pixel_budget(available) == budget.BASE_ROI_PIXELS
+    assert not budget.within_roi_budget(3000, 3000, available_memory_bytes=available)
+
+
+def test_cgroup_v1_memory_hierarchy_is_supported(tmp_path):
+    root = tmp_path / "memory"
+    child = root / "docker" / "container"
+    child.mkdir(parents=True)
+    for directory, limit, current in (
+        (root, 8 * GIB, 2 * GIB),
+        (root / "docker", 2 * GIB, GIB),
+        (child, GIB, 3 * GIB // 4),
+    ):
+        (directory / "memory.limit_in_bytes").write_text(str(limit), encoding="ascii")
+        (directory / "memory.usage_in_bytes").write_text(str(current), encoding="ascii")
+
+    cgroup = "5:cpu,memory:/docker/container\n"
+    mountinfo = f"29 23 0:27 / {root} rw,nosuid - cgroup cgroup rw,memory\n"
+
+    assert budget._read_cgroup_memory_available(cgroup, mountinfo) == GIB // 4
