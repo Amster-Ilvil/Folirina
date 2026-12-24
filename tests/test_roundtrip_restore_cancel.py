@@ -72,10 +72,19 @@ def test_cancelled_workspace_restore_resumes_and_clears_pending_flags(monkeypatc
             [row["message"] for row in rows], ended_state)
         assert all(row.get("needs_restore") is True for row in rows[1:])
 
-        monkeypatch.setattr(RestoreState, "restore_page", original_restore)
+        resume_calls = []
+
+        def track_resume(self, key, row):
+            resume_calls.append(key)
+            return original_restore(self, key, row)
+
+        pending_keys = {row["source"].stem for row in rows[1:]}
+        monkeypatch.setattr(RestoreState, "restore_page", track_resume)
         page.read_exports()
         pump_until(lambda: page._task is None)
 
+        assert set(resume_calls) == pending_keys
+        assert page._restore_tally.get("ready") == 3
         assert all(row["message"] == "待检测" for row in page.pages.values())
         assert all("needs_restore" not in row for row in page.pages.values())
     finally:
