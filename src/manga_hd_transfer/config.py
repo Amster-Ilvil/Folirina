@@ -11,8 +11,16 @@ class TransferModeConfig(BaseModel):
     # old project compatibility; new projects start from explicit Direct Patch.
     mode: Literal[
         "auto", "direct_patch", "mask_replace", "aligned_overlay_reveal",
-        "transparent_bubble_reveal", "hybrid", "reletter",
+        "transparent_bubble_reveal",
     ] = "direct_patch"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _retire_ocr_modes(cls, data):
+        if isinstance(data, dict) and str(data.get("mode") or "").strip().lower() == "mtu_replace":
+            data = dict(data)
+            data["mode"] = "direct_patch"
+        return data
 
 
 class RuntimeConfig(BaseModel):
@@ -543,6 +551,9 @@ class PixelTransferConfigBase(BaseModel):
     direct_white_clarity_black_boost: int = 0
     direct_white_clarity_pure_white_floor: int = 248
     direct_white_clarity_min_text_pixels: int = 18
+    # Repair only tiny white pinholes that contradict the aligned original CN
+    # ink. Never globally thicken glyphs or fill legitimate white counters.
+    direct_source_ink_pinholes_repair_enabled: bool = True
     white_container_manual_inset_min_px: int = 1
     white_container_manual_inset_max_px: int = 4
     white_container_manual_inset_ratio: float = 0.02
@@ -1181,6 +1192,8 @@ class MaskReplaceConfig(PixelTransferConfigBase):
     final SOURCE glyph pixels must remain shape-preserving.  The mask decides
     *where* pixels are allowed to write; it must never bend the glyph raster.
     """
+    # Experimental: keep disabled until final-image quality wins are established.
+    bilateral_white_completion_enabled: bool = False
     # v2.3.32 renderer ownership is explicit. Shared low-level geometry may be
     # reused, but policy/clarity/failure behaviour must resolve through this
     # namespace only.
@@ -1264,6 +1277,23 @@ class DirectPatchConfig(PixelTransferConfigBase):
     this config is intentionally *not* the mask_replace namespace. Saved projects
     can therefore tune direct-paste safety without silently changing mask mode.
     """
+    # Bounded monochrome SOURCE patches can recover paired nonwhite lettering
+    # after the standard compositor; never enabled for other transfer modes.
+    # Explicit opt-in: pair-bound, manually approved SOURCE exclusion manifests.
+    approved_source_exclusion_dir: str = ""
+    paired_nonwhite_raster_enabled: bool = True
+    # Smart Direct is default: original white surfaces stay on legacy Direct.
+    # Open text with bilateral glyph evidence uses independently repaired TARGET.
+    smart_direct_enabled: bool = True
+    # R41 keeps actual neutral donor grayscale/antialias; explicit old R40 option.
+    smart_direct_strong_core: bool = False
+    # R42 defaults to proven observed missing-stroke recovery. Legacy R41 opt-in.
+    smart_direct_legacy_gray: bool = False
+    # Optional R43 exact original donor pixels. R42 remains the default.
+    smart_direct_pixel_faithful: bool = False
+    mr_compat_direct: bool = False
+    # Explicit review output only; never removes original QA.
+    text_priority_recovery_enabled: bool = False
     strict_no_fallback: bool = True
     require_same_page_precheck: bool = True
     same_page_min_confidence: float = 0.72
@@ -1447,7 +1477,7 @@ class TransparentBubbleRevealConfig(BaseModel):
     verify_target_text_presence: bool = True  # second-stage target-side textness/seed verification for all candidates
     target_text_presence_min_components: int = 2
     target_text_presence_small_region_single_component: bool = True
-    target_text_presence_ocr_enabled: bool = False  # optional TARGET OCR verifier; never used for translation/relettering
+    target_text_presence_ocr_enabled: bool = False  # retired automatic verifier; retained for old-config parsing, ignored by renderers
     target_text_presence_ocr_min_confidence: float = 0.35
     target_text_presence_ocr_fail_open: bool = True
     # OCR is evidence, not destructive geometry authority. By default a positive
@@ -1473,7 +1503,12 @@ class TransparentBubbleRevealConfig(BaseModel):
     protect_border: bool = True
     border_protect_px: int = 2
 
-    clear_mode: str = "hybrid"  # hybrid|full_bubble|text_only; safest default for mixed/color pages
+    clear_mode: str = "cn_glyph_only"  # New default: only SOURCE CN glyph alpha holes; legacy hybrid|full_bubble|text_only remain available
+    # Optional hard write fence for user-reviewed bounded regions.  Disabled by
+    # default so existing automatic whole-bubble completion results are intact.
+    # Enable only when the selected region truly bounds all intended lettering.
+    strict_reveal_region_clip: bool = False
+    strict_reveal_region_pad_px: int = 2
     # Cross-rendition guard: when the registered SOURCE is effectively mono but
     # TARGET is a coloured edition, a whole-bubble reveal can expose grayscale
     # face/art pixels where the two bubble silhouettes differ by a few pixels.
@@ -1596,167 +1631,35 @@ class RegistrationConfig(BaseModel):
 
 
 class OCRConfig(BaseModel):
-    backend: str = "paddle"  # paddle_*|paddle|manga_ocr|baberu_ocr|ocr48px|hayai_ocr|ndlocr_lite|m6_japanese_auto|external|apple|sidecar|none
-    source_backend: str | None = None
-    target_backend: str | None = None
-    source_lang: str = "ch"
-    target_lang: str = "japan"
-    ocr_version: str = "PP-OCRv5"
-    # PaddleX model-hub source. ``auto`` retries ModelScope/BOS/AIStudio/HF
-    # before OCR starts; an explicit source disables fallback for reproducibility.
-    paddle_model_source: str = "auto"
-    # Model profile is independent from download source.  Keep legacy_v5_auto as
-    # the default so existing projects do not silently change OCR output.
-    paddle_model_profile: str = "ppocr_v6_medium"
-    # Advanced explicit PaddleX model names. Used when profile == custom.
-    paddle_text_detection_model_name: str | None = None
-    paddle_text_recognition_model_name: str | None = None
-    # Optional explicit local model directories. When both are set, PaddleOCR
-    # stays fully offline regardless of the selected hub source/profile.
-    paddle_text_detection_model_dir: str | None = None
-    paddle_text_recognition_model_dir: str | None = None
+    """Compatibility shell for older project files.
+
+    Transfer routes do not recognize text. Extra OCR engine fields from older
+    configs are ignored. Koharu layout fields remain here only so older saved
+    projects can still point at a local Koharu checkpoint.
+    """
+    backend: str = "none"
+    source_backend: str | None = "none"
+    target_backend: str | None = "none"
     min_confidence: float = 0.66
-    retry_confidence: float = 0.80
-    sidecar_suffix: str = ".ocr.json"
-    # Whole-book external OCR exports. Structured PaddleOCR-VL / PP-Structure
-    # JSON is preferred because it preserves per-block polygons. Markdown can be
-    # selected too; a matching JSON companion is discovered automatically when
-    # present. start_page is the 1-based local image ordinal corresponding to
-    # external result item 0 (e.g. pages 5-52 => start_page=5).
-    external_source_ocr_path: str | None = None
-    external_target_ocr_path: str | None = None
-    external_source_start_page: int = 1
-    external_target_start_page: int = 1
-    external_ocr_ignore_labels: list[str] = Field(default_factory=lambda: [
-        "number", "footnote", "header", "header_image", "footer", "footer_image",
-        "aside_text", "image", "figure", "chart", "formula", "table", "seal",
-    ])
-    # Koharu-compatible crop OCR engines. Whole-page recognition uses the
-    # optional Koharu Layout detector; recognize_region can call the crop model
-    # directly. Models are local/explicit and are never pulled at import time.
-    manga_ocr_model_path: str | None = None
-    baberu_ocr_model_path: str | None = None
-    coreml_onnx_backend: str = "auto"  # auto|ane|coreml|cpu
-    coreml_model_cache_dir: str | None = None
-    coreml_profile_compute_plan: bool = False
-    paddle_coreml_compute_units: str = "ane"  # ane|gpu|all|cpu; explicit Paddle ONNXRuntime bridge only
-    ocr_batch_auto: bool = True
-    ocr_batch_size: int = 8
-    # A batch failure must never fail an otherwise valid page. The current chunk
-    # is retried serially and the fallback reason is preserved in block metadata.
-    ocr_batch_serial_fallback: bool = True
-    ocr48px_model_path: str | None = None
-    # Hayai OCR 2.3 package, defaulting to the v2.5-nova checkpoint. It is an
-    # independent crop OCR beside Manga OCR / Baberu / 48px, never a replacement.
-    # The official Nova model exposes 256 / 384 / 512 NaFlex budgets; Folirina
-    # defaults to 384 as the balanced profile. LiteRT is fixed at 256 upstream.
-    hayai_ocr_model_cache_dir: str | None = None
-    hayai_ocr_quantize: str = "none"  # none|int8|int4
-    hayai_ocr_use_v2: bool = False  # compatibility switch; False => v2.5-nova
-    hayai_ocr_backend: str = "auto"  # auto|torch|litert
-    hayai_ocr_max_num_patches: int = 384  # 256|384|512; LiteRT coerces to 256
-    hayai_ocr_assumed_confidence: float = 0.74
-    # NDL OCR Lite is an optional full-page/reference OCR path. It is kept
-    # isolated from the main GUI and from Paddle; CoreML is experimental and
-    # always falls back to the official CPU execution path.
-    ndlocr_lite_runtime_path: str | None = None
-    ndlocr_lite_source_path: str | None = None
-    ndlocr_lite_coreml_auto: bool = True
-    ndlocr_lite_coreml_compute_units: str = "ane"  # ane|gpu|all|cpu
-    ndlocr_lite_assumed_confidence: float = 0.72
-    ndlocr_lite_timeout_seconds: int = 300
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired_ocr_backends(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        data["backend"] = "none"
+        data["source_backend"] = "none"
+        data["target_backend"] = "none"
+        return data
+    koharu_highres_text_threshold: float = 0.25
+    koharu_highres_sfx_threshold: float = 0.30
+    koharu_highres_bubble_threshold: float = 0.50
+    koharu_highres_panel_threshold: float = 0.40
     koharu_layout_model_path: str | None = None
     koharu_layout_text_threshold: float = 0.25
     koharu_layout_sfx_threshold: float = 0.20
     koharu_layout_shape: int = 1152
-    koharu_crop_padding_ratio: float = 0.08
-    koharu_ocr_max_new_tokens: int = 128
-    # 48px AR OCR uses a verified official checkpoint + pinned upstream network
-    # source in the isolated Torch runtime. Nothing is downloaded at startup.
-    # An external command remains an optional compatibility fallback.
-    # Placeholders: {input}, {output}. The runner writes UTF-8 text or JSON.
-    ocr48px_command: str | None = None
-    ocr48px_allow_shell: bool = False
-    ocr48px_timeout_seconds: int = 120
-    preserve_line_breaks: bool = True
-    retry_low_confidence: bool = True
-    retry_scale: float = 2.0
-    # Missing optional OCR packages must not crash Direct/Mask/Auto processing.
-    # When the requested engine is unavailable, the pipeline may fall back to a
-    # lightweight OCR already present in the current runtime instead of
-    # discarding OCR evidence entirely. Use ``none`` to keep the old Null-OCR
-    # behaviour.
-    soft_fail_missing_backend: bool = True
-    soft_fail_fallback_backend: str = "tesseract"  # tesseract|none
-    # Lightweight cloud/runtime Tesseract fallback. Manga region OCR rotates
-    # vertical crops to horizontal reading order before recognition so columns
-    # become top-to-bottom lines and can be reconstructed deterministically.
-    tesseract_rotate_vertical_regions: bool = True
-    tesseract_region_vertical_aspect: float = 1.12
-    tesseract_retry_otsu_on_empty: bool = True
-    tesseract_min_confidence: float = 0.42
-    # Hard per-process guard for cloud/headless fallback OCR. Artwork-heavy
-    # false-positive regions must never stall a whole page/book.
-    # Cloud/runtime Tesseract is a fallback, never a reason to stall a page.
-    # Bound both each subprocess call and the total work spent on one manga
-    # region; difficult false-positive art regions are then held for review.
-    tesseract_call_timeout_seconds: float = 3.0
-    tesseract_region_budget_seconds: float = 7.0
-    # Column refinement is bounded: manga text regions normally contain only a
-    # handful of vertical columns. Art/linework false positives can expose dozens
-    # of narrow bands and must never fan out into unbounded OCR calls.
-    tesseract_column_refine_enabled: bool = True
-    tesseract_max_column_retries: int = 8
-    tesseract_column_replace_conf_gain: float = 0.08
-    tesseract_consensus_min_routes: int = 2
-    tesseract_consensus_min_char_coverage: float = 0.74
-    tesseract_consensus_min_length_ratio: float = 0.88
-    tesseract_consensus_min_pairwise_agreement: float = 0.50
-    # Tesseract fallback may contain one weak vertical column even when the
-    # region median looks healthy. Cap such regions below the publication gate
-    # so the target remains intact and the GUI exposes a review item.
-    tesseract_region_review_min_child_confidence: float = 0.62
-    tesseract_region_review_min_consensus_coverage: float = 0.90
-    tesseract_region_review_min_consensus_agreement: float = 0.55
-    tesseract_region_review_confidence_cap: float = 0.64
-    # When the projected SOURCE text covers only part of the paired bubble,
-    # compare OCR on the masked and original bounded crop. A material transcript
-    # disagreement is review-only even if one route reports high confidence;
-    # this catches high-confidence common-mode errors caused by mask clipping.
-    tesseract_unmasked_compare_projection_coverage: float = 0.72
-    tesseract_unmasked_disagreement_min_ratio: float = 0.96
-    tesseract_unmasked_override_confidence_gain: float = 0.10
-    # Multi-route column consensus is reserved for genuinely suspicious columns
-    # (missing, low confidence, or PSM disagreement).  Rechecking every healthy
-    # column multiplies OCR calls without improving publication quality.
-    tesseract_max_consensus_columns: int = 3
-    tesseract_consensus_trigger_confidence: float = 0.90
-    tesseract_psm_column_conf_gain: float = 0.08
-    # Extra deterministic variants for photographed/reflective old editions.
-    photo_ocr_preprocess: bool = True
-    photo_ocr_clahe_clip: float = 2.2
-    photo_ocr_deskew_local: bool = True
-    rectify_source_with_registration: bool = True
-    rectify_min_registration_confidence: float = 0.65
-    # Preserve the old photo's sampling density during registration-assisted OCR.
-    # A 2400px phone photo must not be collapsed to an 850px master before OCR.
-    rectify_preserve_source_resolution: bool = True
-    rectify_max_scale: float = 3.0
-    rectify_max_long_side: int = 3600
-    # v0.8.9: default macOS Apple OCR follows Novel-formatter: a Swift
-    # VisionKit ImageAnalyzer/Live Text helper first, then the user's macOS
-    # ExtractText shortcut.  This path is text-only; manga bubble geometry is
-    # supplied by the paired-difference detector instead of Vision bounding boxes.
-    apple_shortcut_name: str = "ExtractText"
-    apple_live_text_timeout: float = 45.0
-    apple_live_text_assumed_confidence: float = 0.88
-    apple_live_text_region_padding_ratio: float = 0.08
-    apple_live_text_region_min_side_px: int = 28
-    apple_live_text_region_whiten_outside_mask: bool = True
-    # If both VisionKit and ExtractText are unavailable, mask_replace must still
-    # finish with its reversible low-confidence Chinese glyph candidate instead
-    # of failing every page in a long batch. QA will mark missing OCR evidence.
-    apple_live_text_soft_fail: bool = True
 
 
 class BubbleConfig(BaseModel):
@@ -1805,6 +1708,10 @@ class BubbleConfig(BaseModel):
     sam2_prompt_expand_ratio: float = 0.85
     # High-resolution text/bubble/panel instance segmentation. It is optional
     # and isolated from the stable geometric/default route.
+    koharu_highres_text_threshold: float = 0.25
+    koharu_highres_sfx_threshold: float = 0.30
+    koharu_highres_bubble_threshold: float = 0.50
+    koharu_highres_panel_threshold: float = 0.40
     koharu_layout_model_path: str | None = None
     koharu_layout_text_threshold: float = 0.25
     koharu_layout_sfx_threshold: float = 0.20
@@ -1850,6 +1757,7 @@ class MatchingConfig(BaseModel):
 
 
 class MaskingConfig(BaseModel):
+    bubble_dilation_constraint_enabled: bool = False
     dilation_ratio: float = 0.07
     min_dilation_px: int = 1
     max_dilation_px: int = 6
@@ -1860,20 +1768,6 @@ class MaskingConfig(BaseModel):
     border_guard_overlap_ratio_max: float = 0.12
     border_guard_dark_ratio_min: float = 0.22
     border_guard_max_erode_px: int = 2
-    # Reletter-only TARGET authority completion. Target-driven Region polygons are
-    # derived from the original Japanese glyph island, so a uniform white Region
-    # can be cleared as a whole rather than trusting a fragmented component mask.
-    # This prevents Japanese strokes/punctuation surviving under newly rendered
-    # Chinese while remaining clipped to the paired bubble safe interior.
-    reletter_region_full_clear_enabled: bool = True
-    # Reletter target-region polygons are layout envelopes. By default clear only
-    # detector-proven glyph components inside them; set False only for legacy
-    # compatibility with whole-region paper blanking.
-    reletter_target_region_glyph_only: bool = True
-    reletter_region_full_clear_min_white_ratio: float = 0.68
-    reletter_region_full_clear_max_spread: float = 48.0
-    reletter_region_completion_pad_ratio: float = 0.10
-    reletter_region_completion_max_pad_px: int = 14
 
 
 class InpaintingConfig(BaseModel):
@@ -1968,104 +1862,6 @@ class LetteringConfig(BaseModel):
     # bubble-aware layout concept, implemented independently in Python. Disabled
     # by default so existing Direct/Mask/Reletter output remains unchanged.
     koharu_flow_cells_enabled: bool = False
-
-
-class HybridMaskConfig(PixelTransferConfigBase):
-    """Hybrid-private high-fidelity transfer defaults.
-
-    Shared geometry/mask primitives are reused, but these defaults are not read
-    from the user-facing Precise Mask mode. Hybrid may therefore evolve without
-    silently changing Mask, and vice versa.
-    """
-    # v2.3.32 Hybrid owns a physically separate renderer policy namespace.
-    renderer_owner: str = "hybrid"
-    # Incomplete mask-stage pixels are not published; they are restored so the
-    # private Hybrid OCR/reletter fallback can own the completion cleanly.
-    incomplete_pixel_policy: str = "restore_target"  # restore_target|keep_review; any Mask candidate owns the region, automatic OCR is uncovered-only
-
-    # Hybrid uses the same glyph-integrity principle for its first stage: dense
-    # alignment may discover masks, never bend the final Chinese raster.
-    paired_diff_dense_flow_geometry_only: bool = True
-    paired_diff_render_use_global_raster: bool = True
-    paired_diff_forbid_dense_glyph_warp: bool = True
-    paired_diff_proxy_warn_iou: float = 0.08
-    paired_diff_proxy_warn_area_ratio: float = 0.02
-
-    # Damaged page-edge source regions are not valid automatic translation
-    # material. Hybrid may OCR/reletter complete missed regions, but must never
-    # invent missing text from a physically cropped source photograph.
-    photo_pair_low_confidence_candidate_enabled: bool = False
-    photo_pair_reject_edge_clipped_open_text: bool = True
-    photo_pair_reject_edge_clipped_complex_text: bool = True
-    photo_pair_edge_clipped_review_required: bool = True
-    # v2.3.67: Hybrid mirrors Precise Mask product semantics but keeps its own
-    # private config/renderer. White-bubble Chinese enhancement is opt-in and is
-    # OFF by default; OCR completion remains independent of this switch.
-    direct_white_clarity_enhance_enabled: bool = False
-    direct_white_clarity_alpha_gamma: float = 1.0
-    direct_white_clarity_black_boost: int = 0
-    direct_white_clarity_pure_white_floor: int = 248
-    direct_white_clarity_min_text_pixels: int = 18
-    # v2.3.36 Hybrid-private copy of the same product rule. These fields are
-    # intentionally separate from MaskReplaceConfig so future tuning cannot
-    # silently alter the other mode.
-    hybrid_source_structure_guard_enabled: bool = True
-    hybrid_source_structure_guard_ratio: float = 0.035
-    hybrid_source_structure_guard_min_px: int = 5
-    hybrid_source_structure_guard_max_px: int = 14
-    hybrid_source_structure_min_component_area: int = 10
-    hybrid_source_structure_min_aspect: float = 2.6
-    hybrid_source_structure_min_span_ratio: float = 0.16
-    hybrid_source_spiky_boundary_band_px: int = 14
-    # v2.3.59 Hybrid-private mirror of Precise Mask lettering/structure authority.
-    hybrid_source_lettering_relief_enabled: bool = True
-    hybrid_source_lettering_relief_dilate_px: int = 1
-    hybrid_target_structure_guard_enabled: bool = True
-    hybrid_target_structure_text_relief_enabled: bool = True
-    hybrid_target_structure_text_relief_dilate_px: int = 1
-    hybrid_target_border_probe_dilate_px: int = 4
-    hybrid_target_border_restore_fringe_px: int = 2
-    hybrid_target_immutable_band_enabled: bool = True
-    hybrid_target_ordinary_inner_band_px: int = 6
-    hybrid_target_spiky_inner_band_px: int = 18
-    hybrid_target_outer_band_px: int = 3
-    hybrid_target_band_text_margin_px: int = 3
-    hybrid_target_spiky_glyph_relief_enabled: bool = True
-    hybrid_target_spiky_glyph_relief_dilate_px: int = 1
-    hybrid_target_spiky_safe_core_ellipse_enabled: bool = True
-    hybrid_target_spiky_safe_core_inset_ratio: float = 0.045
-    hybrid_target_spiky_safe_core_min_inset_px: int = 6
-    # v2.3.59 Hybrid-private mirror of Precise Mask SOURCE completeness.
-    hybrid_raw_source_completeness_enabled: bool = True
-    hybrid_raw_source_min_coverage: float = 0.965
-    # OCR policy: automatic OCR is a fallback only for truly uncovered regions.
-    # Any region that already has a Mask-stage candidate/ownership is excluded
-    # from automatic OCR; the GUI manual OCR box may still explicitly override.
-    hybrid_auto_ocr_uncovered_only: bool = True
-    hybrid_auto_ocr_block_if_any_mask_candidate: bool = True
-    hybrid_manual_ocr_force_allowed: bool = True
-
-
-class HybridModeConfig(BaseModel):
-    """Hybrid owns private Mask-like candidates and private lettering settings.
-
-    Code primitives are shared, but mutable defaults/state are not borrowed from
-    the user-facing Mask or Reletter modes.
-    """
-    mask: HybridMaskConfig = Field(default_factory=HybridMaskConfig)
-    lettering: LetteringConfig = Field(default_factory=LetteringConfig)
-    # Hybrid is mask-first. OCR/relettering is a completion stage, not a gate
-    # that can cancel the whole page before paired visual evidence is consumed.
-    continue_with_paired_visual_evidence_when_ocr_unavailable: bool = True
-    mask_first: bool = True
-    ocr_reletter_fallback_enabled: bool = True
-    block_reletter_for_edge_clipped_source: bool = True
-
-
-class ReletterModeConfig(BaseModel):
-    """Reletter owns its candidate geometry snapshot and typography settings."""
-    candidates: PixelTransferConfigBase = Field(default_factory=PixelTransferConfigBase)
-    lettering: LetteringConfig = Field(default_factory=LetteringConfig)
 
 
 class DualSourceConfig(BaseModel):
@@ -2165,22 +1961,16 @@ class ExportConfig(BaseModel):
 class SemanticLayoutConfig(BaseModel):
     """Front-end semantic layout layer; renderers remain unchanged.
 
-    PP-DocLayoutV3 is the preferred provider.  When its runtime/model is absent,
-    the optional heuristic fallback still provides a deterministic analysis layer
-    for QA and safe semantic filtering without downloading anything silently.
+    Layout analysis uses the built-in heuristic. Extra fields from older
+    configs are ignored.
     """
     enabled: bool = False
-    backend: str = "auto"  # auto|pp_doclayout_v3|heuristic
+    backend: str = "heuristic"  # heuristic
     strategy: str = "auto"  # auto|strict|loose|analysis_only
     apply_to_reveal: bool = True
     apply_to_direct: bool = False  # hook reserved; stable renderer untouched in v2.2.0
     apply_to_mask: bool = False  # hook reserved; stable renderer untouched in v2.2.0
     fallback_heuristic: bool = True
-    paddle_model_name: str = "PP-DocLayoutV3"
-    paddle_model_dir: str | None = None
-    paddle_allow_model_downloads: bool = False
-    paddle_device: str = "cpu"
-    paddle_threshold: float = 0.30
     heuristic_min_components: int = 2
     max_blocks: int = 128
     header_top_ratio: float = 0.14
@@ -2191,32 +1981,6 @@ class SemanticLayoutConfig(BaseModel):
 
 
 class PipelineConfig(BaseModel):
-    @model_validator(mode="before")
-    @classmethod
-    def _migrate_mode_owned_settings(cls, value):
-        """Seed new per-mode state from legacy shared namespaces once.
-
-        This is a compatibility migration only. After loading, Hybrid/Reletter
-        own independent copies and subsequent edits never write back to Mask or
-        to each other.
-        """
-        if not isinstance(value, dict):
-            return value
-        data = dict(value)
-        legacy_lettering = data.get("lettering")
-        legacy_mask = data.get("mask_replace")
-        if "hybrid" not in data and (legacy_lettering is not None or legacy_mask is not None):
-            data["hybrid"] = {
-                "mask": dict(legacy_mask or {}),
-                "lettering": dict(legacy_lettering or {}),
-            }
-        if "reletter" not in data and (legacy_lettering is not None or legacy_mask is not None):
-            data["reletter"] = {
-                "candidates": dict(legacy_mask or {}),
-                "lettering": dict(legacy_lettering or {}),
-            }
-        return data
-
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     batch: BatchConfig = Field(default_factory=BatchConfig)
     cache: CacheConfig = Field(default_factory=CacheConfig)
@@ -2226,8 +1990,6 @@ class PipelineConfig(BaseModel):
     mask_replace: MaskReplaceConfig = Field(default_factory=MaskReplaceConfig)
     aligned_overlay_reveal: AlignedOverlayRevealConfig = Field(default_factory=AlignedOverlayRevealConfig)
     transparent_bubble_reveal: TransparentBubbleRevealConfig = Field(default_factory=TransparentBubbleRevealConfig)
-    hybrid: HybridModeConfig = Field(default_factory=HybridModeConfig)
-    reletter: ReletterModeConfig = Field(default_factory=ReletterModeConfig)
     semantic: SemanticLayoutConfig = Field(default_factory=SemanticLayoutConfig)
     pairing: PairingConfig = Field(default_factory=PairingConfig)
     registration: RegistrationConfig = Field(default_factory=RegistrationConfig)

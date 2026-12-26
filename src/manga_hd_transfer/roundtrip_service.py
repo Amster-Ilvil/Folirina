@@ -116,9 +116,16 @@ class NativeDetector:
         side=1920 if variant=='highres' else 1152
         self.cfg=cfg.model_copy(update={'koharu_layout_model_path':str(path),'koharu_layout_shape':side,'koharu_layout_postprocess_max_side':side})
 
-    def detect(self,rgb,*,focused=False,include_sfx=True):
+    def detect(self,rgb,*,focused=False,include_sfx=True,paired=False):
         from .layout_evidence import collect_koharu_layout_evidence
-        e=collect_koharu_layout_evidence(cv.cvtColor(rgb,cv.COLOR_RGB2BGR),self.cfg,role='roundtrip',allow_missing=False)
+        cfg=self.cfg
+        from .koharu_highres import configured_thresholds
+        thresholds=configured_thresholds(str(cfg.koharu_layout_model_path),cfg)
+        if paired:
+            cfg=cfg.model_copy(update={key:min(.15,float(getattr(cfg,key))) for key in (
+                'koharu_layout_text_threshold','koharu_layout_sfx_threshold',
+                'koharu_highres_text_threshold','koharu_highres_sfx_threshold')})
+        e=collect_koharu_layout_evidence(cv.cvtColor(rgb,cv.COLOR_RGB2BGR),cfg,role='roundtrip',allow_missing=False)
         h,w=rgb.shape[:2]
         out=[];bubbles=[]
         for j,item in enumerate(e.items):
@@ -137,6 +144,9 @@ class NativeDetector:
             if item.meta.get('foreground_mask'):
                 # Keep cleanup evidence separate from export/paste geometry.
                 out[-1]['cleanup_glyph_mask']=item.meta['foreground_mask']
+        if paired:
+            from .roundtrip_candidate_fusion import fuse_candidates
+            out=fuse_candidates(out,w,h,thresholds={'text':thresholds['text_threshold'],'sfx':thresholds['sfx_threshold']})
         if focused:
             from .roundtrip_focus import apply_focus
             return apply_focus(out,bubbles,w,h)
@@ -145,11 +155,26 @@ class NativeDetector:
 
 def model_session(path,cfg=None):
     if Path(path).is_dir():return NativeDetector(path,cfg)
+    # Official process-level opt-out must be set before importing ORT.
+    import os
+    os.environ.setdefault('ORT_DISABLE_TELEMETRY','1')
     try:import onnxruntime as ort
     except ImportError as exc:raise ValueError('这个 ONNX 模型还缺 ONNX Runtime 依赖；可改选原有 Folirina Koharu 模型目录。') from exc
     if not Path(path).is_file() or sha(Path(path))!=MODEL_SHA256:
         raise ValueError('请选择说明指定的 Koharu 1152 ONNX 文件；文件版本或校验值不匹配。')
-    options=ort.SessionOptions();options.intra_op_num_threads=4;options.inter_op_num_threads=1
+    # Apple Silicon uses the same CoreML GPU session as MR detection. CPU keeps
+    # the older allocator limits, because the 1152 masks are large.
+    from .mr_compat_direct import inference_providers, _open_onnx_session
+    if inference_providers()[0] == "CoreMLExecutionProvider":
+        try:
+            return _open_onnx_session(path)
+        except Exception:
+            pass
+    options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
+    # The large 1152 segmentation outputs exhausted the CPU allocator on
+    # constrained machines when both pages were inferred in one session.
+    options.enable_cpu_mem_arena=False;options.enable_mem_pattern=False
+    options.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
     return ort.InferenceSession(str(path),sess_options=options,providers=['CPUExecutionProvider'])
 
 
@@ -280,10 +305,10 @@ def workspace_originals(root):
 
 
 
-def detect_page(session,p,*,focused=True,include_sfx=True):
+def detect_page(session,p,*,focused=True,include_sfx=True,paired=False):
     src=read(p);h,w=src.shape[:2]
-    regions=(session.detect(src,focused=focused,include_sfx=include_sfx) if isinstance(session,NativeDetector)
-             else detect(session,src,focused=focused,include_sfx=include_sfx))
+    regions=(session.detect(src,focused=focused,include_sfx=include_sfx,paired=paired) if isinstance(session,NativeDetector)
+             else detect(session,src,focused=focused,include_sfx=include_sfx,paired=paired))
     return {'source_sha256':sha(p),'width':w,'height':h,'regions':regions}
 
 
@@ -595,10 +620,26 @@ def paired_preview(jp, cn, registered, meta, candidates, out, *, stopped=lambda:
         pending=pending, unmatched=meta.get('paired_detection',{}),outside_changed=0))
     return dst,pending
 
-def detect_paired(session, jp, aligned_cn):
+def detect_paired(session, jp, aligned_cn, include_sfx=True):
     """Suggest only mutually supported regions; isolated text remains a manual review task."""
-    t=detect_page(session,jp,focused=False)
-    c=detect_page(session,aligned_cn,focused=False)
+    t=detect_page(session,jp,focused=False,include_sfx=include_sfx,paired=True)
+    c=detect_page(session,aligned_cn,focused=False,include_sfx=include_sfx,paired=True)
+    return pair_detected_regions(t,c)
+
+
+def detect_paired_arrays(session,src,donor,*,include_sfx=False):
+    if src.shape!=donor.shape:raise ValueError('中文供图未映射到日文画布。')
+    h,w=src.shape[:2]
+    def rows(image):
+        return (session.detect(image,focused=False,include_sfx=include_sfx,paired=True) if isinstance(session,NativeDetector)
+                else detect(session,image,focused=False,include_sfx=include_sfx,paired=True))
+    return pair_detected_regions({'width':w,'height':h,'regions':rows(src)},
+                                 {'width':w,'height':h,'regions':rows(donor)})
+
+
+def pair_detected_regions(t,c):
+    # The exact R36/R39 mutual-match policy is shared by both Direct entries.
+    t=dict(t)
     w,h=t['width'],t['height']
     if (w,h)!=(c['width'],c['height']):raise ValueError('中文供图未映射到日文画布。')
     def proposal(a,b):
@@ -622,8 +663,9 @@ def detect_paired(session, jp, aligned_cn):
         ix.add(i);jx.add(j);q=pad(a['bbox_xyxy']);r=pad(b['bbox_xyxy'])
         x,y,u,v=q
         out.append(dict(a,id=f'p{i:03d}',bbox_xyxy=q,donor_shape=r,
-                        recommended_mode='lama_ink',
+                        recommended_mode='lama_ink', donor_glyph_mask=b.get('cleanup_glyph_mask'),
+                        donor_candidate_ids=b.get('candidate_ids', [b['id']]),
                         gemini_context_bbox_xyxy=[max(0,min(x,r[0])-30),max(0,min(y,r[1])-30),min(w,max(u,r[2])+30),min(h,max(v,r[3])+30)]))
     t['regions']=out
-    t['paired_detection']={'jp':len(left),'cn':len(right),'paired':len(out),'unpaired_jp':len(left)-len(ix),'unpaired_cn':len(right)-len(jx)}
+    t['paired_detection']={'revision':2,'jp':len(left),'cn':len(right),'paired':len(out),'unpaired_jp':len(left)-len(ix),'unpaired_cn':len(right)-len(jx)}
     return t

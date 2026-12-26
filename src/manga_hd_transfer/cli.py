@@ -67,9 +67,8 @@ def run_cmd(
     target_dir: Path = typer.Argument(..., help="高清日文原图目录"),
     output_dir: Path = typer.Argument(..., help="输出目录"),
     config: Optional[Path] = typer.Option(None, "--config"),
-    ocr_backend: Optional[str] = typer.Option(None, "--ocr-backend", help="paddle|m6_japanese_auto|hayai_ocr|ndlocr_lite|ocr48px|sidecar|none"),
     registration_backend: Optional[str] = typer.Option(None, "--registration-backend", help="auto|opencv|lightglue|loftr"),
-    mode: Optional[str] = typer.Option(None, "--mode", help="direct_patch|mask_replace|aligned_overlay_reveal|transparent_bubble_reveal|hybrid|reletter (legacy: auto)"),
+    mode: Optional[str] = typer.Option(None, "--mode", help="|".join(SUPPORTED_MODE_ORDER)),
     font: Optional[Path] = typer.Option(None, "--font", help="中文字体文件路径"),
     device: str = typer.Option("auto", "--device", help="auto|mps|cuda|cpu"),
     no_resume: bool = typer.Option(False, "--no-resume", help="禁用断点续跑"),
@@ -78,8 +77,6 @@ def run_cmd(
     """Run the complete transfer engine on a book/folder pair."""
     _setup_logging(verbose)
     cfg = _load_config(config)
-    if ocr_backend:
-        cfg.ocr.backend = ocr_backend
     if registration_backend:
         cfg.registration.backend = registration_backend
     if mode:
@@ -98,9 +95,7 @@ def run_cmd(
             name=Path(pair.target_path).name if pair else ""
             typer.echo(f"[{done}/{total}] {name} · {'CACHE' if cache_hit else status} · {message}")
         book = pipe.run_book(source_dir, target_dir, output_dir, progress_cb=progress, resume=not no_resume)
-    except RuntimeError as e:
-        if "Paddle" in str(e):
-            typer.echo("Paddle 运行环境未就绪。PP-OCRv6 与 VL/PP-StructureV3 使用彼此独立的 venv；可在 GUI 模型中心自动修复，或用 doctor 查看两套运行时状态；也可改用外部 OCR JSON / MD。", err=True)
+    except RuntimeError:
         raise
     typer.echo(json.dumps(book.meta, ensure_ascii=False, indent=2))
     if book.meta.get("qa_errors", 0):
@@ -145,27 +140,77 @@ def apply_review_cmd(
     typer.echo(str(out))
 
 
+@app.command("review-queue")
+def review_queue_cmd(
+    output_dir: Path,
+    preview_dir: Optional[Path] = typer.Option(None, "--preview-dir"),
+    limit: int = typer.Option(0, "--limit", min=0, help="最多生成几页对照，0 表示全部"),
+    jobs: int = typer.Option(4, "--jobs", min=1, max=8),
+):
+    """按问题优先级列出复核队列，可并行生成日文、配准中文与成品对照。"""
+    from .review_queue import collect_review_queue, write_review_previews
+
+    try:
+        queue = collect_review_queue(output_dir)
+        if preview_dir is not None:
+            write_review_previews(output_dir, queue, preview_dir, limit=limit, jobs=jobs)
+    except OSError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(queue, ensure_ascii=False, indent=2))
+
+
+@app.command("review-patch")
+def review_patch_cmd(
+    page_dir: Path,
+    candidate: Path,
+    mask: Path,
+    preview_dir: Optional[Path] = typer.Option(None, "--preview-dir"),
+    apply_preview: Optional[Path] = typer.Option(None, "--apply-preview"),
+    config: Optional[Path] = typer.Option(None, "--config"),
+):
+    """Preview a masked raster repair or commit a previously inspected preview."""
+    from .review_cli_patch import apply_patch, preview_patch
+
+    if (preview_dir is None) == (apply_preview is None):
+        raise typer.BadParameter("指定 --preview-dir 或 --apply-preview，二选一")
+    try:
+        if preview_dir is not None:
+            typer.echo(str(preview_patch(page_dir, candidate, mask, preview_dir)))
+        else:
+            result = apply_patch(page_dir, candidate, mask, apply_preview, _load_config(config))
+            typer.echo(str(result.final_reviewed))
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command("review-history")
+def review_history_cmd(
+    page_dir: Path,
+    direction: str = typer.Argument(..., help="undo 或 redo"),
+    config: Optional[Path] = typer.Option(None, "--config"),
+):
+    """Undo or redo one review edit and synchronize the page result."""
+    from .manual_review_service import apply_review_history_step
+
+    if direction not in {"undo", "redo"}:
+        raise typer.BadParameter("仅支持 undo 或 redo")
+    try:
+        result = apply_review_history_step(page_dir, direction, _load_config(config))
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(str(result.final_reviewed) if result else "没有可撤销或重做的复核操作")
+
+
 @app.command("doctor")
 def doctor_cmd():
     """Report optional backend readiness without downloading models."""
     import cv2
-    try:
-        from .paddle_runtime import runtime_status as _paddle_runtime_status
-        _paddle = _paddle_runtime_status()
-    except Exception as _paddle_exc:
-        _paddle = None
-    try:
-        from .paddle_doc_runtime import runtime_status as _paddle_doc_runtime_status
-        _paddle_doc = _paddle_doc_runtime_status()
-    except Exception as _paddle_doc_exc:
-        _paddle_doc = None
     status = {
         "opencv": cv2.__version__,
         "sift": hasattr(cv2, "SIFT_create"),
-        "paddleocr_installed": bool(_paddle and _paddle.ready),
-        "paddleocr_runtime": (_paddle.detail if _paddle else f"ERROR: {_paddle_exc}"),
-        "paddle_doc_parser_installed": bool(_paddle_doc and _paddle_doc.ready),
-        "paddle_doc_parser_runtime": (_paddle_doc.detail if _paddle_doc else f"ERROR: {_paddle_doc_exc}"),
         "lightglue_installed": importlib.util.find_spec("lightglue") is not None,
         "kornia_installed": importlib.util.find_spec("kornia") is not None,
         "imagemagick": __import__("shutil").which("magick") is not None,
@@ -190,10 +235,6 @@ def diagnose_accel_cmd():
         from .runtime_calibration import best_batch, hardware_fingerprint, safe_batch_ceiling
         calibration = {
             "hardware_fingerprint": hardware_fingerprint(),
-            "hayai_safe_batch_ceiling": safe_batch_ceiling("hayai_ocr"),
-            "hayai_best_batch": best_batch("hayai_ocr"),
-            "manga_48px_safe_batch_ceiling": safe_batch_ceiling("ocr48px"),
-            "manga_48px_best_batch": best_batch("ocr48px"),
         }
     except Exception:
         calibration = {}
@@ -210,7 +251,6 @@ def diagnose_accel_cmd():
         "m6_runtime_plan": build_m6_runtime_plan(None, hw=hw).to_dict(),
         "runtime": runtime_summary("auto", probe_torch=True),
         "onnxruntime_coreml": None,
-        "paddle_onnx_coreml": None,
         "mlx": mlx_status(),
     }
     try:
@@ -224,16 +264,6 @@ def diagnose_accel_cmd():
         }
     except Exception as exc:
         status["onnxruntime_coreml"] = {"scope": "gui_python", "available": False, "error": f"{type(exc).__name__}: {exc}"}
-    try:
-        from .paddle_onnx_coreml_runtime import runtime_status as paddle_coreml_status
-        ps = paddle_coreml_status()
-        status["paddle_onnx_coreml"] = {
-            "ready": ps.ready, "python": ps.python, "onnxruntime_version": ps.onnxruntime_version,
-            "coreml_provider": ps.coreml_available, "paddleocr_version": ps.paddleocr_version,
-            "engine_api": ps.engine_api, "detail": ps.detail,
-        }
-    except Exception as exc:
-        status["paddle_onnx_coreml"] = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
     try:
         from .deep_registration_runtime import require_runtime_python
         worker_py = require_runtime_python()

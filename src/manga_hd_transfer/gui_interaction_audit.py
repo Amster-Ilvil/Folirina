@@ -19,7 +19,6 @@ _GUI_FILES = (
     "studio_workbench_page.py",
     "studio_workbench_actions.py",
     "studio_review_views.py",
-    "studio_ocr_editor.py",
     "studio_region_editor.py",
     "studio_project_page.py",
     "studio_model_page.py",
@@ -47,7 +46,6 @@ def read_studio_ui_source(package_root: str | Path | None = None) -> str:
     root = Path(package_root) if package_root is not None else Path(__file__).resolve().parent
     ordered = (
         "studio_review_views.py",
-        "studio_ocr_editor.py",
         "studio_region_editor.py",
         "studio_workbench_actions.py",
         "studio_workbench_page.py",
@@ -111,19 +109,10 @@ def run_gui_interaction_audit(package_root: str | Path | None = None) -> dict[st
     checks = {
         "self_owned_buttons_connected": not dead_buttons,
         "no_native_question_sheets": "QMessageBox.question" not in all_source,
-        "reletter_font_refresh_connected": "self.reletter_font_refresh.clicked.connect(lambda: self._refresh_reletter_font_catalog(force=True))" in project,
-        "reletter_font_catalog_connected": "self.reletter_font_catalog.currentIndexChanged.connect(self._apply_reletter_catalog_font)" in project,
-        "external_fonts_import_into_managed_library": all(token in all_source for token in [
-            'import_font_to_library(path)',
-            '导入当前 OCR 文本块字体',
-            '导入当前 Region 字体到 Folirina 字体库',
-            '导入 OCR 字体到 Folirina 字体库',
-        ]),
-        "font_paths_persist_before_review_write": all(token in all_source for token in [
-            'persist_font_expression(self.font.text().strip(), strict=True)',
-            'persist_font_expression(self.manual_font.text().strip(), strict=True)',
-            'persist_font_expression(raw, strict=True)',
-        ]),
+        "retired_ocr_modes_physically_absent": all(
+            not (root / 'modes' / name).exists() for name in ('hybrid','reletter')),
+        "retired_mtu_editor_absent": not (root / "studio_mtu_text_editor.py").exists(),
+        "retired_ocr_editor_absent": not (root / "studio_ocr_editor.py").exists(),
         "global_stop_becomes_visible_off_project_page": "self.stop_button.setVisible(visible)" in gui and "self.stack.currentIndex() != self.page_index(\"project\")" in gui,
         "global_stop_is_attached_to_rail_layout": "rail_tools.addWidget(self.stop_button,2,0,1,2)" in gui,
         "pipeline_worker_released_after_finish": "worker = self.worker" in gui and "self.worker = None" in gui and "worker.deleteLater()" in gui,
@@ -134,7 +123,7 @@ def run_gui_interaction_audit(package_root: str | Path | None = None) -> dict[st
         "unsupported_dependency_buttons_remain_disabled": "self._dependency_installable" in models and "bool(self._dependency_installable.get(key, True)) and not blocked" in models,
         "project_stop_only_enabled_when_cancellable": "self.project.cancel.setEnabled(cancellable)" in gui,
         "export_cleanup_busy_guarded": "if self.window._busy_running():" in export and "self.cleanup.setEnabled(not bool(busy))" in export,
-        "export_cleanup_matches_component_mask_copy": "cleanup_output_workspace(out, aggressive_component_masks=True)" in export,
+        "export_cleanup_preserves_mtu_and_manual_layers": "cleanup_output_workspace(out, aggressive_component_masks=False)" in export,
         "fresh_page_run_uses_strict_mode_cleanup": "clear_stale_mode_outputs(root, strict=True)" in page_prep,
         "shared_application_confirmation_dialog": "from .gui_dialogs import confirm_action" in all_source,
         "restore_reads_processed_results_only": "scan_existing_results(scan_path, processed_only=True)" in restore_block,

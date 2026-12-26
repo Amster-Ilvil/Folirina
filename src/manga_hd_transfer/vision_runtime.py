@@ -66,10 +66,6 @@ def _feature_marker(py: Path, key: str) -> tuple[bool, str]:
         "rtdetr_v2": "import torch,torchvision,transformers,safetensors",
         "sam2": "import torch,torchvision,sam2",
         "koharu_layout": "import torch,torchvision,rfdetr,safetensors,PIL",
-        "manga_ocr": "import torch,torchvision,transformers,safetensors,PIL",
-        "baberu_ocr": "import onnxruntime,numpy,PIL",
-        "ocr48px": "import torch,einops,numpy,PIL",
-        "hayai_ocr": "import torch,numpy,PIL,hayai_ocr",
     }
     statement = imports.get(str(key))
     if not statement:
@@ -120,8 +116,7 @@ def runtime_status(key: str) -> VisionRuntimeStatus:
     ok, detail = _feature_marker(py, str(key))
     label = {
         "mangalens":"MangaLens", "ysg_obb":"YSG YOLO OBB", "rtdetr_v2":"RT-DETR-v2", "sam2":"SAM 2.1",
-        "koharu_layout":"Koharu Layout RF-DETR Seg 2XL", "manga_ocr":"Manga OCR",
-        "baberu_ocr":"Baberu OCR", "ocr48px":"48px AR OCR", "hayai_ocr":"Hayai OCR 2.3 · v2.5-nova",
+        "koharu_layout":"Koharu Layout RF-DETR Seg 2XL",
     }.get(str(key), str(key))
     if ok:
         return VisionRuntimeStatus(str(key), True, str(py), f"{label} 独立运行环境已就绪：{py}")
@@ -181,34 +176,12 @@ def _install_koharu_layout(py: Path, progress: ProgressFn | None) -> None:
     deep_pip_install(py, ["rfdetr>=1.7,<1.8", "safetensors>=0.4", "pillow>=9.4"], progress)
 
 
-def _install_manga_ocr(py: Path, progress: ProgressFn | None) -> None:
-    _emit(progress, "安装 Manga OCR 独立 Transformers 运行依赖。")
-    deep_pip_install(py, ["transformers>=4.48,<5", "safetensors>=0.4", "pillow>=9.4", "fugashi>=1.3", "unidic-lite>=1.0"], progress)
-
-
-def _install_baberu_ocr(py: Path, progress: ProgressFn | None) -> None:
-    _emit(progress, "安装 Baberu OCR ONNX 运行依赖；Apple Silicon 使用当前 CoreML 可用的 ONNX Runtime。")
-    machine = platform.machine().lower()
-    ort_spec = "onnxruntime>=1.30,<1.31" if sys.platform == "darwin" and machine in {"arm64", "aarch64"} else "onnxruntime>=1.18"
-    deep_pip_install(py, [ort_spec, "pillow>=9.4"], progress)
-
-
-def _install_hayai_ocr(py: Path, progress: ProgressFn | None) -> None:
-    _emit(progress, "安装 Hayai OCR 2.3（默认 v2.5-nova）；共享 Torch/MPS 运行环境，不在 GUI 进程加载模型。")
-    deep_pip_install(py, ["hayai-ocr==2.3.0", "pillow>=9.4"], progress)
-
-
-def _install_ocr48px(py: Path, progress: ProgressFn | None) -> None:
-    _emit(progress, "安装 48px AR OCR 独立运行依赖；复用共享 Torch/MPS 环境。")
-    deep_pip_install(py, ["einops>=0.8,<1", "pillow>=9.4"], progress)
-
-
 def ensure_runtime(key: str, progress: ProgressFn | None = None) -> VisionRuntimeStatus:
     key = str(key)
     # Dependency installation can change importability inside this process.
     # Never let a stale positive/negative probe survive an explicit repair.
     runtime_status.cache_clear()
-    if key not in {"mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout", "manga_ocr", "baberu_ocr", "ocr48px", "hayai_ocr"}:
+    if key not in {"mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout"}:
         raise ValueError(key)
     # Reuse the isolated Torch venv. Vision readiness is intentionally independent
     # from optional LightGlue/Kornia registration extras.
@@ -231,14 +204,8 @@ def ensure_runtime(key: str, progress: ProgressFn | None = None) -> VisionRuntim
         _install_sam2(py, progress)
     elif key == "koharu_layout":
         _install_koharu_layout(py, progress)
-    elif key == "manga_ocr":
-        _install_manga_ocr(py, progress)
-    elif key == "baberu_ocr":
-        _install_baberu_ocr(py, progress)
-    elif key == "hayai_ocr":
-        _install_hayai_ocr(py, progress)
     else:
-        _install_ocr48px(py, progress)
+        raise ValueError(key)
     ok, detail = _feature_marker(py, key)
     if not ok:
         raise RuntimeError(f"{key} 独立运行环境安装后仍无法导入。\n{detail}")
@@ -514,6 +481,7 @@ def run_koharu_layout(
     shape: int = 1152, postprocess_max_side: int = 1152,
     postprocess_downscale_trigger_side: int = 2048,
     optimize_weights_fp16: bool = False, variant: str | None = None,
+    mr_groups: bool = False,
 ) -> dict[str, Any]:
     if variant is None:
         try:
@@ -542,6 +510,7 @@ def run_koharu_layout(
             "text_threshold": float(text_threshold), "sfx_threshold": float(sfx_threshold),
             "bubble_threshold": float(bubble_threshold), "panel_threshold": float(panel_threshold),
             "optimize_weights_fp16": bool(optimize_weights_fp16),
+            "mr_groups": bool(mr_groups),
         }, timeout=koharu_timeout, retry_timeout_once=True)
         if leased:
             result["memory_lease"] = "serialized_cpu_recycle"
@@ -555,121 +524,10 @@ def run_koharu_layout(
         return result
 
 
-def run_manga_ocr(image: np.ndarray, *, model_dir: str, device: str, max_new_tokens: int = 128) -> dict[str, Any]:
-    status = runtime_status("manga_ocr")
-    if not status.ready:
-        raise RuntimeError("Manga OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_request("manga_ocr", image, {
-        "model_dir": str(model_dir), "device": str(device), "max_new_tokens": int(max_new_tokens),
-    })
-
-
-def run_manga_ocr_batch(images: list[np.ndarray], *, model_dir: str, device: str, max_new_tokens: int = 128) -> dict[str, Any]:
-    status = runtime_status("manga_ocr")
-    if not status.ready:
-        raise RuntimeError("Manga OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_batch_request("manga_ocr", images, {
-        "model_dir": str(model_dir), "device": str(device), "max_new_tokens": int(max_new_tokens),
-    })
-
-
-def run_baberu_ocr_batch(images: list[np.ndarray], *, model_dir: str, max_new_tokens: int = 128, backend: str = "auto", coreml_cache_dir: str | None = None, coreml_profile: bool = False) -> dict[str, Any]:
-    status = runtime_status("baberu_ocr")
-    if not status.ready:
-        raise RuntimeError("Baberu OCR ONNX 运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_batch_request("baberu_ocr", images, {
-        "model_dir": str(model_dir), "max_new_tokens": int(max_new_tokens),
-        "backend": str(backend), "coreml_cache_dir": coreml_cache_dir, "coreml_profile": bool(coreml_profile),
-    })
-
-
-def run_baberu_ocr(image: np.ndarray, *, model_dir: str, max_new_tokens: int = 128, backend: str = "auto", coreml_cache_dir: str | None = None, coreml_profile: bool = False) -> dict[str, Any]:
-    status = runtime_status("baberu_ocr")
-    if not status.ready:
-        raise RuntimeError("Baberu OCR ONNX 运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_request("baberu_ocr", image, {
-        "model_dir": str(model_dir), "max_new_tokens": int(max_new_tokens),
-        "backend": str(backend), "coreml_cache_dir": coreml_cache_dir,
-        "coreml_profile": bool(coreml_profile),
-    })
-
-
-def run_ocr48px(
-    image: np.ndarray, *, model_dir: str, device: str = "auto",
-    beams_k: int = 5, max_seq_length: int = 255,
-) -> dict[str, Any]:
-    status = runtime_status("ocr48px")
-    if not status.ready:
-        raise RuntimeError("48px AR OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_request("ocr48px", image, {
-        "model_dir": str(model_dir), "device": str(device),
-        "beams_k": int(beams_k), "max_seq_length": int(max_seq_length),
-    })
-
-def run_ocr48px_batch(
-    images: list[np.ndarray], *, model_dir: str, device: str = "auto",
-    beams_k: int = 5, max_seq_length: int = 255,
-) -> dict[str, Any]:
-    status = runtime_status("ocr48px")
-    if not status.ready:
-        raise RuntimeError("48px AR OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_batch_request("ocr48px", images, {
-        "model_dir": str(model_dir), "device": str(device),
-        "beams_k": int(beams_k), "max_seq_length": int(max_seq_length),
-    })
-
-
-
-
-def _hayai_request_payload(*, model_cache_dir: str | None, quantize: str, use_v2: bool, backend: str, max_num_patches: int, allow_download: bool) -> dict[str, Any]:
-    from .hayai_support import normalize_hayai_patch_budget
-    resolved_backend = str(backend or "auto")
-    patches = normalize_hayai_patch_budget(max_num_patches, backend=resolved_backend)
-    if not allow_download:
-        if not model_cache_dir:
-            raise RuntimeError("Hayai OCR 尚未在模型中心预热：缺少 Folirina 模型缓存目录。")
-        from .hayai_support import hayai_ready_marker_matches
-        ready, detail = hayai_ready_marker_matches(
-            model_cache_dir, quantize=quantize, use_v2=use_v2, backend=resolved_backend, max_num_patches=patches,
-        )
-        if not ready:
-            raise RuntimeError("Hayai OCR 模型缓存未就绪或设置已变化；请在模型中心重新安装/预热。\n" + detail)
-    return {
-        "model_cache_dir": model_cache_dir, "quantize": str(quantize),
-        "use_v2": bool(use_v2), "backend": resolved_backend,
-        "max_num_patches": int(patches), "allow_download": bool(allow_download),
-    }
-
-
-def run_hayai_ocr(
-    image: np.ndarray, *, model_cache_dir: str | None = None,
-    quantize: str = "none", use_v2: bool = False, backend: str = "auto",
-    max_num_patches: int = 384, allow_download: bool = False,
-) -> dict[str, Any]:
-    from .novel_ocr_runtime import recognize_hayai_batch, use_shared_hayai
-    if use_shared_hayai(backend):
-        return recognize_hayai_batch([image], max_num_patches)["results"][0]
-    status = runtime_status("hayai_ocr")
-    if not status.ready:
-        raise RuntimeError("Hayai OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_request("hayai_ocr", image, _hayai_request_payload(
-        model_cache_dir=model_cache_dir, quantize=quantize, use_v2=use_v2, backend=backend,
-        max_num_patches=max_num_patches, allow_download=allow_download,
-    ))
-
-
-def run_hayai_ocr_batch(
-    images: list[np.ndarray], *, model_cache_dir: str | None = None,
-    quantize: str = "none", use_v2: bool = False, backend: str = "auto",
-    max_num_patches: int = 384, allow_download: bool = False,
-) -> dict[str, Any]:
-    from .novel_ocr_runtime import recognize_hayai_batch, use_shared_hayai
-    if use_shared_hayai(backend):
-        return recognize_hayai_batch(images, max_num_patches)
-    status = runtime_status("hayai_ocr")
-    if not status.ready:
-        raise RuntimeError("Hayai OCR 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
-    return _run_image_batch_request("hayai_ocr", images, _hayai_request_payload(
-        model_cache_dir=model_cache_dir, quantize=quantize, use_v2=use_v2, backend=backend,
-        max_num_patches=max_num_patches, allow_download=allow_download,
-    ))
+def run_koharu_mr_groups(image: np.ndarray, *, model_dir: str, device: str = "auto") -> dict[str, Any]:
+    """Return MR class masks from the already-installed local Koharu checkpoint."""
+    return run_koharu_layout(
+        image, model_dir=model_dir, device=device, mr_groups=True,
+        text_threshold=.35, sfx_threshold=.40, bubble_threshold=.40, panel_threshold=.50,
+        optimize_weights_fp16=False,
+    )

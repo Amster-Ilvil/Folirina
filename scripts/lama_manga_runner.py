@@ -272,6 +272,71 @@ def _infer_window(model: nn.Module, image: np.ndarray, mask: np.ndarray, device:
     return np.round(output * 255.0).clip(0, 255).astype(np.uint8)
 
 
+def _infer_bounded_window(model, image, mask, device, *, torchscript=False):
+    """Keep native inference for ordinary crops; retain global context for
+    a large connected stroke. A bounded proxy is preferable to splitting a
+    fully masked interior into contextless tiles. Commit stays at native size.
+    """
+    height, width = mask.shape
+    if not np.any(mask) or mask.all():
+        raise ValueError("LaMa requires unmasked context")
+    if _fits_native_window((0, 0, width, height)):
+        return _infer_window(model, image, mask, device, torchscript=torchscript), False
+    # Wide/long strokes often have ample nearby context at native scale.
+    # Overlap windows and blend only masked pixels, with no crop-edge seams.
+    # Skip windows whose mask has no local unmasked context; the coherent
+    # bounded global pass below handles those interiors instead.
+    size, step, fade = 704, 512, 96
+    def starts(n):
+        return sorted(set([*range(0,max(1,n-size+1),step),max(0,n-size)]))
+    total = np.zeros((height,width,3),np.float32)
+    weights = np.zeros((height,width),np.float32)
+    for y in starts(height):
+        for x in starts(width):
+            v,u = min(y+size,height),min(x+size,width)
+            local = mask[y:v,x:u]>0
+            if not local.any() or np.count_nonzero(~local) < max(64, .035*local.size):
+                continue
+            generated = _infer_window(model,image[y:v,x:u],local,device,torchscript=torchscript)
+            # The page edge itself does not need a taper; only artificial
+            # boundaries between tiles do.
+            yy=np.ones(v-y,np.float32); xx=np.ones(u-x,np.float32)
+            for axis,start,end,n in ((yy,y,v,height),(xx,x,u,width)):
+                k=min(fade,len(axis))
+                ramp=(np.arange(k,dtype=np.float32)+1)/(k+1)
+                if start>0:axis[:k]*=ramp
+                if end<n:axis[-k:]*=ramp[::-1]
+            weight=yy[:,None]*xx[None,:]*local
+            total[y:v,x:u]+=generated*weight[...,None]
+            weights[y:v,x:u]+=weight
+    native=(weights>0)&(mask>0)
+    result=image.copy()
+    if native.any():
+        result[native]=np.uint8(np.rint(total[native]/weights[native,None]).clip(0,255))
+    remaining=(mask>0)&~native
+    if not remaining.any():
+        return result, True
+    del total
+    # Account for 8-pixel tensor padding as well as the actual pixel budget.
+    scale = min(1.0, 1016 / max(width, height), (580_000 / (width * height)) ** .5)
+    new_w, new_h = max(1, int(width * scale)), max(1, int(height * scale))
+    small_image = np.asarray(Image.fromarray(image).resize((new_w, new_h), Image.Resampling.LANCZOS))
+    # Area projection is conservative: even a subpixel masked stroke survives.
+    small_mask = np.asarray(Image.fromarray(np.uint8(mask > 0) * 255).resize(
+        (new_w, new_h), Image.Resampling.BOX)) > 0
+    if not small_mask.any() or small_mask.all():
+        raise ValueError("Large LaMa mask has insufficient unmasked context")
+    generated = _infer_window(model, small_image, small_mask, device, torchscript=torchscript)
+    full = np.asarray(Image.fromarray(generated).resize((width, height), Image.Resampling.BICUBIC))
+    result[remaining] = full[remaining]
+    # In the transition to a contextless tile, taper native predictions
+    # into the global prediction. Never blend the original masked content.
+    if native.any():
+        mix=np.clip(weights[native]/.35,0,1)[:,None]
+        result[native]=np.uint8(np.rint(result[native]*mix+full[native]*(1-mix)).clip(0,255))
+    return result, True
+
+
 def run(input_path: Path, mask_path: Path, output_path: Path, weights_path: Path,
         *, device_name: str = "auto", crop_margin: int = 128) -> dict:
     if not weights_path.is_file():
@@ -314,6 +379,7 @@ def run(input_path: Path, mask_path: Path, output_path: Path, weights_path: Path
         raise RuntimeError("No complete LaMa window for a reviewed ink component")
     remaining = binary.copy()
     used_windows=0
+    bounded_windows=0
     for i,(x1, y1, x2, y2) in enumerate(windows):
         owned=owners[labels[y1:y2,x1:x2]]==i
         if not np.any(owned):
@@ -321,11 +387,8 @@ def run(input_path: Path, mask_path: Path, output_path: Path, weights_path: Path
         pending = remaining[y1:y2, x1:x2]
         crop_mask = pending.copy()
         crop = result[y1:y2, x1:x2]
-        if max(crop.shape[:2]) > 1024 or crop.shape[0]*crop.shape[1] > 600_000:
-            raise ValueError("LaMa native crop too large; select a smaller local area")
-        if crop_mask.all():
-            raise ValueError("LaMa requires unmasked context")
-        generated = _infer_window(model, crop, crop_mask, device, torchscript=scripted)
+        generated, bounded = _infer_bounded_window(model, crop, crop_mask, device, torchscript=scripted)
+        bounded_windows += int(bounded)
         # Hard authority: model output is accepted only on the requested mask.
         result[y1:y2, x1:x2][owned] = generated[owned]
         pending[owned] = 0
@@ -335,7 +398,7 @@ def run(input_path: Path, mask_path: Path, output_path: Path, weights_path: Path
         raise RuntimeError("LaMa left unprocessed pixels in the review mask")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(result, "RGB").save(output_path)
-    return {"device": str(device), "windows": used_windows, "mask_pixels": int(np.count_nonzero(binary)), "format": "torchscript" if scripted else "safetensors", "real_inference": True}
+    return {"device": str(device), "windows": used_windows, "bounded_windows": bounded_windows, "mask_pixels": int(np.count_nonzero(binary)), "format": "torchscript" if scripted else "safetensors", "real_inference": True}
 
 
 def main(argv: list[str] | None = None) -> int:

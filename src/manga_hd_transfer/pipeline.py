@@ -7,29 +7,18 @@ import numpy as np
 from .config import PipelineConfig
 from .cache import PageStageCache
 from .models import BookProject, BubbleInstance, PagePair, PageProject, QAItem, RegistrationResult, TextBlock, TextUnit, UnitMatch
-from .ocr import OCRBackend
 from .page_management import PageMark
-from .modes.reletter.executor import ReletterExecutor as ReletterModeExecutor
-from .modes.reletter.regions import detect_target_text_regions as detect_reletter_target_text_regions
-from .modes.hybrid.executor import ReletterExecutor as HybridReletterExecutor
-from .modes.hybrid.regions import detect_target_text_regions as detect_hybrid_target_text_regions
 from .runtime import configure_runtime
 from .pipeline_passthrough import emit_passthrough_page
 from .pipeline_run_lifecycle import run_page_lifecycle
 from .pipeline_page_flow import run_page_flow
 from .pipeline_page_prep import prefetch_page_images
-from .pipeline_ocr_service import (
-    build_ocr_backend_soft, recognize_cached, recognize_source_rectified_cached,
-)
 from .pipeline_bubble_service import detect_bubbles, bubbles_cached
 from .pipeline_match_service import accepted_matches
 from .book_orchestration import run_book_orchestration
 from .version import __version__
 from .modes.runtime_binding import bind_mode_runtime_config
-
-
-class PipelineCancelled(RuntimeError):
-    """Cooperative cancellation raised only at safe stage boundaries."""
+from .cancellation import PipelineCancelled
 
 
 def _check_cancel(cancel_cb, stage: str = "") -> None:
@@ -42,14 +31,17 @@ class TransferPipeline:
     def __init__(
         self,
         config: PipelineConfig | None = None,
-        source_ocr: OCRBackend | None = None,
-        target_ocr: OCRBackend | None = None,
+        source_ocr=None,
+        target_ocr=None,
     ) -> None:
         source_config = config or PipelineConfig()
         self.config = bind_mode_runtime_config(source_config)
+        from .publication import delivery_enabled, validate_delivery_runtime
+        if delivery_enabled(self.config.export.delivery):
+            # Fail before loading detector models or processing any pages.
+            validate_delivery_runtime(self.config.export.delivery)
         self._source_ocr = source_ocr
         self._target_ocr = target_ocr
-        self._ocr_soft_failures: list[str] = []
         configure_runtime(self.config.runtime)
         # Keep all optional PyTorch backends on the same explicit device policy.
         if self.config.registration.device == "auto":
@@ -57,33 +49,23 @@ class TransferPipeline:
         if self.config.bubbles.device == "auto":
             self.config.bubbles.device = self.config.runtime.device
         mode = str(self.config.transfer.mode or "direct_patch").strip().lower()
+        from .modes.registry import SUPPORTED_MODES
+        if mode not in SUPPORTED_MODES:
+            raise ValueError(f"Unsupported transfer.mode: {mode}")
         # Resolve accelerator aliases only for the selected route.  v2.x always
         # mutated Mask configuration even while Direct/Reveal was active, which
         # was harmless at render time but violated strict mode-state isolation.
-        if mode in {"mask_replace", "hybrid", "auto"} and self.config.mask_replace.sr_device == "auto":
+        if mode in {"mask_replace", "auto"} and self.config.mask_replace.sr_device == "auto":
             self.config.mask_replace.sr_device = self.config.runtime.device
         if mode in {"direct_patch", "auto"} and self.config.direct_patch.sr_device == "auto":
             self.config.direct_patch.sr_device = self.config.runtime.device
 
-    def _build_ocr_backend_soft(self, lang: str, backend_name: str, *, role: str) -> OCRBackend:
-        return build_ocr_backend_soft(
-            self.config.ocr, lang, backend_name, role=role, soft_failures=self._ocr_soft_failures
-        )
-
     @property
-    def source_ocr(self) -> OCRBackend:
-        if self._source_ocr is None:
-            backend_name = self.config.ocr.source_backend or self.config.ocr.backend
-            self._source_ocr = self._build_ocr_backend_soft(
-                self.config.ocr.source_lang, backend_name, role="source"
-            )
+    def source_ocr(self):
         return self._source_ocr
 
     @property
-    def target_ocr(self) -> OCRBackend:
-        if self._target_ocr is None:
-            backend_name = self.config.ocr.target_backend or self.config.ocr.backend
-            self._target_ocr = self._build_ocr_backend_soft(self.config.ocr.target_lang, backend_name, role="target")
+    def target_ocr(self):
         return self._target_ocr
 
     def _passthrough_page(
@@ -133,66 +115,6 @@ class TransferPipeline:
     def _bubbles(self, image: np.ndarray, blocks, image_path: str | Path) -> list[BubbleInstance]:
         """Compatibility delegate to the isolated bubble service."""
         return detect_bubbles(image, blocks, image_path, self.config.bubbles)
-
-    def _recognize_cached(self, role: str, backend: OCRBackend, image: np.ndarray, image_path: str | Path, cache: PageStageCache, stats: dict) -> list:
-        """Compatibility delegate to the isolated OCR cache service."""
-        return recognize_cached(
-            role, backend, image, image_path, ocr_config=self.config.ocr, cache=cache,
-            cache_enabled=bool(self.config.cache.ocr), stats=stats,
-        )
-
-    def _recognize_source_rectified_cached(
-        self, backend: OCRBackend, source: np.ndarray, source_path: str | Path,
-        target_shape: tuple[int, int], registration, cache: PageStageCache, stats: dict,
-    ) -> list:
-        """Compatibility delegate to the isolated OCR rectification service."""
-        return recognize_source_rectified_cached(
-            backend, source, source_path, target_shape, registration,
-            ocr_config=self.config.ocr, cache=cache,
-            cache_enabled=bool(self.config.cache.ocr), stats=stats,
-        )
-
-    def _reletter_executor(self, cancel_cb=None):
-        mode = str(getattr(self.config.transfer, "mode", "reletter") or "reletter").strip().lower()
-        if mode == "hybrid":
-            executor_cls = HybridReletterExecutor
-            detect_regions_fn = detect_hybrid_target_text_regions
-            flow_cells = bool(getattr(self.config.hybrid.lettering, "koharu_flow_cells_enabled", False))
-        else:
-            executor_cls = ReletterModeExecutor
-            detect_regions_fn = detect_reletter_target_text_regions
-            flow_cells = bool(getattr(self.config.reletter.lettering, "koharu_flow_cells_enabled", False))
-        detector = (
-            (lambda image, bubble: detect_regions_fn(image, bubble, koharu_flow_cells=True))
-            if flow_cells else detect_regions_fn
-        )
-        return executor_cls(
-            self.config,
-            trace=getattr(self, "_run_trace", None),
-            cancel_check=lambda stage: _check_cancel(cancel_cb, stage),
-            detect_regions=detector,
-        )
-
-    def _recognize_target_driven_reletter_regions(
-        self, backend: OCRBackend, source: np.ndarray, target: np.ndarray,
-        source_path: str | Path,
-        source_bubbles: list[BubbleInstance], target_bubbles: list[BubbleInstance],
-        stats: dict, cancel_cb=None,
-    ) -> tuple[list[TextBlock], list[TextBlock], list[BubbleInstance], list[BubbleInstance], dict]:
-        """Compatibility delegate to the isolated Reletter OCR executor."""
-        return self._reletter_executor(cancel_cb).recognize_target_driven_regions(
-            backend, source, target, source_path, source_bubbles, target_bubbles, stats
-        )
-
-    def _recognize_paired_regions_text_only(
-        self, backend: OCRBackend, source: np.ndarray, source_path: str | Path,
-        source_bubbles: list[BubbleInstance], target_bubbles: list[BubbleInstance],
-        cache: PageStageCache, stats: dict, cancel_cb=None,
-    ) -> tuple[list[TextBlock], list[TextBlock], list[BubbleInstance], list[BubbleInstance]]:
-        """Compatibility delegate for transcript-only paired-region OCR."""
-        return self._reletter_executor(cancel_cb).recognize_paired_regions_text_only(
-            backend, source, source_path, source_bubbles, target_bubbles, cache, stats
-        )
 
     def _bubbles_cached(self, role: str, image: np.ndarray, blocks, image_path: str | Path, cache: PageStageCache, stats: dict) -> list[BubbleInstance]:
         """Compatibility delegate to the isolated bubble cache service."""
@@ -256,7 +178,6 @@ class TransferPipeline:
             check_cancel=_check_cancel, passthrough_page=self._passthrough_page,
             get_source_backend=lambda: self.source_ocr,
             get_target_backend=lambda: self.target_ocr,
-            get_reletter_executor=lambda: self._reletter_executor(cancel_cb),
         )
 
     def run_book(

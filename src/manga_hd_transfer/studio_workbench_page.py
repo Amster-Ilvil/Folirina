@@ -9,23 +9,25 @@ from typing import Any
 
 import cv2
 import numpy as np
+from shiboken6 import isValid
 
 from PySide6.QtCore import Qt, QTimer, QSettings
+from PySide6.QtGui import QBrush, QColor, QFont, QPen
 from PySide6.QtWidgets import (
     QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QGridLayout, QFormLayout, QStackedWidget, QScrollArea, QFileDialog, QMessageBox,
-    QCheckBox, QLineEdit, QSizePolicy, QSplitter, QPlainTextEdit, QDialog,
+    QCheckBox, QLineEdit, QSizePolicy, QSplitter,
+    QGraphicsItem, QGraphicsSimpleTextItem,
 )
 from .version import __version__
 from .gui_components import (
-    ImageView, Card, WorkbenchPageRail, StableComboBox, StableSpinBox, StableDoubleSpinBox,
+    ImageView, Card, WorkbenchPageRail, StableComboBox, StableSpinBox, StableDoubleSpinBox, PageNumberControl,
 )
 from .io_utils import load_json, save_json, write_image
-from .review_history import review_history_counts
+from .koharu_review import STATUS_LABELS, load_koharu_review
 from .review_action_state import review_action_availability
-from .font_catalog import discover_fonts, import_font_to_library, persist_font_expression, font_library_dir
 from .review_apply import (
-    apply_review_page, apply_manual_ocr_review, clear_ocr_review_blocks, generate_remove_text_preview,
+    apply_review_page, generate_remove_text_preview,
     apply_target_layer_erase_review, reset_target_layer_erase_review, apply_target_layer_restore_review,
     reset_target_layer_restore_review, reset_manual_force_transfer_review, manual_force_auto_evidence_masks,
 )
@@ -38,11 +40,6 @@ from .manual_review_service import (
 )
 from .gui_dialogs import confirm_action
 from .studio_review_views import RunLogDialog, MaskEditorDialog
-from .studio_ocr_editor import (
-    OCRBlockEditorDialog, is_ocr_edit_mode, ocr_edit_scope, load_ocr_blocks, upsert_ocr_block,
-    delete_ocr_block, save_ocr_blocks, recognize_manual_ocr_block, apply_ocr_edit_blocks,
-    preview_ocr_edit_blocks, reset_ocr_edit_blocks,
-)
 from .studio_region_editor import (
     RegionCompositeDialog, ManualEffectDialog, _json_dict_rows, _manual_effect_unhandled_candidates,
     _manual_effect_ops_for_mode,
@@ -85,6 +82,7 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self._editor_stack=QStackedWidget(); root.addWidget(self._editor_stack)
         split=QSplitter(Qt.Orientation.Horizontal); self._editor_stack.addWidget(split)
         self._region_editor=None
+        self._mtu_text_editor = None
 
         # Koharu-inspired workspace shell: page rail -> canvas -> inspector.
         # Unlike Koharu's web editor, this remains native Qt and keeps Folirina's
@@ -97,36 +95,65 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         # copy; the actual manga page is the primary object in this workspace.
         preview=Card()
         preview.layout.setContentsMargins(12,10,12,10); preview.layout.setSpacing(7)
-        page_nav=QHBoxLayout(); page_nav.setSpacing(6)
+        page_nav=QGridLayout(); page_nav.setHorizontalSpacing(6)
+        nav_left=QHBoxLayout(); nav_center=QHBoxLayout(); nav_right=QHBoxLayout()
+        for layout in (nav_left, nav_center, nav_right): layout.setContentsMargins(0,0,0,0); layout.setSpacing(6)
         compact_title=QLabel("替换工作台"); compact_title.setObjectName("sectionTitle")
-        page_nav.addWidget(compact_title)
+        nav_left.addWidget(compact_title)
         self.activity_badge=QLabel("就绪"); self.activity_badge.setObjectName("activityBadge")
-        page_nav.addWidget(self.activity_badge); page_nav.addStretch(1)
+        nav_left.addWidget(self.activity_badge); nav_left.addStretch(1)
         self.prev_page=QPushButton("← 上一页"); self.prev_page.setObjectName("pageNav")
-        self.page_counter=QLabel("0 / 0"); self.page_counter.setObjectName("pageCounter"); self.page_counter.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.page_counter=PageNumberControl(); self.page_counter.setObjectName("pageCounter")
+        self.page_counter.pageRequested.connect(self._jump_to_page)
         self.next_page=QPushButton("下一页 →"); self.next_page.setObjectName("pageNav")
         self.page_rail_toggle=QPushButton("收起页面栏"); self.page_rail_toggle.setCheckable(True); self.page_rail_toggle.setObjectName("pageNav")
         self.inspector_toggle=QPushButton("隐藏参数栏"); self.inspector_toggle.setCheckable(True); self.inspector_toggle.setObjectName("pageNav")
-        page_nav.addWidget(self.prev_page); page_nav.addWidget(self.page_counter); page_nav.addWidget(self.next_page); page_nav.addSpacing(4); page_nav.addWidget(self.page_rail_toggle); page_nav.addWidget(self.inspector_toggle)
+        nav_center.addWidget(self.prev_page); nav_center.addWidget(self.page_counter); nav_center.addWidget(self.next_page)
+        nav_right.addStretch(1); nav_right.addWidget(self.page_rail_toggle); nav_right.addWidget(self.inspector_toggle)
+        page_nav.addLayout(nav_left,0,0); page_nav.addLayout(nav_center,0,1); page_nav.addLayout(nav_right,0,2)
+        page_nav.setColumnStretch(0,1); page_nav.setColumnStretch(2,1)
+        page_nav.setColumnMinimumWidth(0,240); page_nav.setColumnMinimumWidth(2,240)
         preview.layout.addLayout(page_nav)
 
         toolbar=QGridLayout(); toolbar.setContentsMargins(0,0,0,0); toolbar.setHorizontalSpacing(4); toolbar.setVerticalSpacing(1); self.view_buttons=[]
-        for i,(label,key) in enumerate([("日文原图","target"),("旧中文版","source"),("最终结果","result"),("复核标注","review"),("迁移蒙版","mask"),("清除蒙版","clear_mask"),("中文迁移层","chinese_layer"),("只清日文","removed"),("TARGET擦除预览","target_erase"),("TARGET恢复预览","target_restore")]):
+        for i,(label,key) in enumerate([("日文原图","target"),("旧中文版","source"),("最终结果","result"),("Koharu 检测区域","koharu_review"),("迁移蒙版","mask"),("清除蒙版","clear_mask"),("中文迁移层","chinese_layer"),("只清日文","removed"),("TARGET擦除预览","target_erase"),("TARGET恢复预览","target_restore")]):
             b=QPushButton(label); b.setCheckable(True); b.setObjectName("segmented")
             b.setProperty("workbenchView", True)
             b.clicked.connect(lambda _=False,k=key:self.set_view(k)); toolbar.addWidget(b, i//5, i%5); self.view_buttons.append((b,key))
             toolbar.setColumnStretch(i%5, 1)
+            if key == "koharu_review":
+                self.koharu_review_button = b
+                b.setToolTip("查看文字检测框及其替换状态")
+        self._koharu_overlay_items = []
+        self._koharu_review_root = None
+        self._koharu_review_data = None
         # Layout parity with the supplied transfer-desk design: the artwork
         # remains above the ten view choices, not pushed below two toolbar rows.
         # Keep the same buttons, signal wiring and view keys; only their position
         # in the native Qt layout changes.
         self.page_subtitle=QLabel("等待配对页面")
         self.page_subtitle.setObjectName("workbenchPageSubtitle")
-        preview.layout.addWidget(self.page_subtitle)
-        # The ten always-fit overview views do not need a 3200px decode. A
-        # 2048px preview keeps text legible at desktop fit scale while reducing
-        # per-view decode/paint cost and allowing a larger bounded LRU.
-        self.image=ImageView(max_decode_side=2048); preview.layout.addWidget(self.image,1)
+        canvas_header=QHBoxLayout(); canvas_header.addWidget(self.page_subtitle,1)
+        self.text_layer_button=QPushButton("图层替换 →"); self.text_layer_button.setObjectName("softPrimary")
+        self.text_layer_button.setAccessibleName("中日文字图层替换")
+        self.text_layer_button.setToolTip("以本页已配准的旧中文版为字形来源，在独立页复核，不覆盖其它模式结果。")
+        self.text_layer_button.clicked.connect(lambda: self.window.open_text_layer_replace())
+        canvas_header.addWidget(self.text_layer_button)
+        preview.layout.addLayout(canvas_header)
+        # Decode the original raster once; the view transform handles fit/zoom.
+        # Full-resolution pixels remain available when inspecting small glyphs.
+        self.image=ImageView(zoomable=True); preview.layout.addWidget(self.image,1)
+        zoom_row=QHBoxLayout()
+        for label, action in [('−', lambda: self.image.zoom_by(0.8)), ('100%', self.image.actual_size), ('＋', lambda: self.image.zoom_by(1.25)), ('适应窗口', self.image.fit_to_window)]:
+            button=QPushButton(label); button.clicked.connect(lambda _checked=False, fn=action: fn()); zoom_row.addWidget(button)
+        self.reading_mode=QPushButton("阅读模式"); self.reading_mode.clicked.connect(self._open_reader)
+        zoom_row.insertWidget(0, self.reading_mode)
+        self.structured_layers_button=QPushButton("结构化图层"); self.structured_layers_button.setEnabled(False)
+        self.structured_layers_button.clicked.connect(self._open_structured_layers)
+        zoom_row.insertWidget(1, self.structured_layers_button)
+        self.mtu_candidate_button=QPushButton("MTU 模式选择"); self.mtu_candidate_button.setEnabled(False); self.mtu_candidate_button.setVisible(False)
+        self.mtu_candidate_button.clicked.connect(self._open_mtu_candidate)
+        canvas_header.addLayout(zoom_row)
         preview.layout.addLayout(toolbar)
         footer=QHBoxLayout()
         self.page_caption=QLabel("未选择页面"); self.page_caption.setObjectName("hint"); self.page_caption.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -163,8 +190,9 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.publication_safety.setEnabled(False)
         self.publication_safety.setToolTip("v1.2.0 起该门禁不再参与 Direct/Mask 写入。仅保留基础几何有效性检查。")
         self.paired=QCheckBox("成对差异自动提取"); self.paired.setChecked(True)
-        self.skip_ocr=QCheckBox("Auto / Hybrid：成对差异安全时跳过 OCR"); self.skip_ocr.setChecked(True)
-        self.skip_ocr.setToolTip("只影响 Auto / Hybrid 的 OCR 优化。明确选择“精准蒙版迁移”时始终 0 OCR，不创建、不加载也不调用任何 OCR backend。")
+        self.skip_ocr=QCheckBox("成对差异安全时跳过文字识别"); self.skip_ocr.setChecked(True)
+        self.skip_ocr.setVisible(False)
+        self.skip_ocr.setToolTip("当前像素迁移路线不识别文字。")
         self.pixel_exact=QCheckBox("同源页面像素级精确覆盖"); self.pixel_exact.setChecked(True)
         self.full_bubble_patch=QCheckBox("蒙版内完整中文字形迁移（保留 TARGET 背景）")
         self.full_bubble_patch.setChecked(bool(getattr(self.window.state.config.mask_replace, "rigid_container_full_patch_enabled", True)))
@@ -173,7 +201,7 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.blur_guard=QCheckBox("低清文字保护：模糊时禁止直接贴像素"); self.blur_guard.setChecked(True)
         self.blur_guard.setToolTip("普通清晰旧中文版锁定 SOURCE 原始字形与抗锯齿；只有摄影/反光来源才允许进入照片专用清晰化。精准蒙版完全不调用 OCR。")
         self.preserve_source_layout=QCheckBox("清晰旧中文版保留原字号/分列（推荐）"); self.preserve_source_layout.setChecked(True)
-        self.preserve_source_layout.setToolTip("精准蒙版始终保留旧中文版真实字号/分列/符号，并且完全不调用 OCR。需要 OCR 识别或重新排字时请改用精准蒙版+OCR / OCR重排，或手动编辑。")
+        self.preserve_source_layout.setToolTip("精准蒙版保留旧中文版的字号、分列和符号。")
         mode.layout.addWidget(self.publication_safety); mode.layout.addWidget(self.paired); mode.layout.addWidget(self.skip_ocr); mode.layout.addWidget(self.pixel_exact); mode.layout.addWidget(self.full_bubble_patch); mode.layout.addWidget(self.preserve_border); mode.layout.addWidget(self.blur_guard); mode.layout.addWidget(self.preserve_source_layout)
         photo_note=QLabel("当前策略：所有自动路径都以 TARGET 为唯一背景；白底和彩底都只清除日文文字并迁移 SOURCE 中文字形。SOURCE 的白纸、灰阶、肤色或旧背景 RGB 永远不会写进彩图。")
         photo_note.setObjectName("quiet"); photo_note.setWordWrap(True); mode.layout.addWidget(photo_note)
@@ -241,83 +269,74 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         sl.addWidget(stages)
         rl.addWidget(review_mask_tools)
 
-        recovery=Card("区域复合处理 / 人工补漏", "整页模式只负责第一遍自动处理；这里可以在同一选区连续叠加 Direct、精准蒙版、挖孔揭示、透明文字与 OCR，而不切换或重跑整页模式。")
+        recovery=Card("区域复合处理 / 人工补漏", "整页模式只负责第一遍自动处理；这里可以在同一选区连续叠加 Direct、精准蒙版、挖孔揭示、透明文字与人工区域排版，而不切换或重跑整页模式。")
         self.region_composite_hint=QLabel("推荐：先运行一个最合适的整页模式，再打开“区域复合工具”。选区支持矩形、椭圆、爆炸框智能闭合和自由闭合；每个区域动作独立保存，选区外禁止写入。")
         self.region_composite_hint.setObjectName("hint"); self.region_composite_hint.setWordWrap(True); recovery.layout.addWidget(self.region_composite_hint)
-        self.region_composite=QPushButton("区域复合工具…"); self.region_composite.setObjectName("primary"); self.region_composite.setToolTip("一个选区内连续调用 Direct / 精准蒙版 / 挖孔 / 透明文字 / OCR。处理后保留选区，便于继续叠加下一种工具。")
+        self.region_composite=QPushButton("区域复合工具…"); self.region_composite.setObjectName("primary"); self.region_composite.setToolTip("一个选区内连续调用 Direct / 精准蒙版 / 挖孔 / 透明文字 / 人工区域排版 / 窄孔+LaMa / 极性清底 / 残笔点修。处理后保留选区，便于继续叠加下一种工具。")
         recovery.layout.addWidget(self.region_composite)
         self.expand_direct_range=QCheckBox("扩大 Direct 候选范围（难页）"); self.expand_direct_range.setChecked(bool(getattr(self.window.state.config.direct_patch,"source_direct_expand_candidate_range",False))); self.expand_direct_range.setToolTip("可选恢复模式：允许更小/更细长/弱文字种子的 Direct 候选进入检查。默认关闭；同页配准与 TARGET 背景保护仍是硬条件。")
         recovery.layout.addWidget(self.expand_direct_range)
+        self.source_exclusion_dir=QLineEdit(str(getattr(self.window.state.config.direct_patch,'approved_source_exclusion_dir','') or ''));self.source_exclusion_dir.setPlaceholderText('留空关闭 · 选择人工确认的 SOURCE 排除清单目录');self.source_exclusion_dir.setReadOnly(True)
+        recovery.layout.addWidget(self.source_exclusion_dir)
+        exrow=QHBoxLayout();self.source_exclusion_pick=QPushButton('Direct SOURCE 排除目录…');self.source_exclusion_clear=QPushButton('关闭排除');exrow.addWidget(self.source_exclusion_pick);exrow.addWidget(self.source_exclusion_clear);recovery.layout.addLayout(exrow)
+        self.source_exclusion_pick.clicked.connect(self._pick_source_exclusion);self.source_exclusion_clear.clicked.connect(lambda:self._set_source_exclusion(''))
+
         self.open_text_box_hint=QLabel("精准蒙版专用：自动检测漏掉开放式文字时，直接框住文字。只迁移 SOURCE 中文原字形，不 OCR、不整块贴背景。")
         self.open_text_box_hint.setObjectName("hint"); self.open_text_box_hint.setWordWrap(True); recovery.layout.addWidget(self.open_text_box_hint)
-        self.open_text_box=QPushButton("开放文字框选…"); self.open_text_box.setObjectName("primary"); self.open_text_box.setToolTip("仅用于精准蒙版 / 精准蒙版+OCR。手动画框后由当前模式自己的蒙版引擎清除 TARGET 日文并迁移 SOURCE 中文；Hybrid 不会因此触发 OCR。")
+        self.open_text_box=QPushButton("开放文字框选…"); self.open_text_box.setObjectName("primary"); self.open_text_box.setToolTip("仅用于精准蒙版。手动画框后由当前模式自己的蒙版引擎清除 TARGET 日文并迁移 SOURCE 中文；Hybrid 不会因此触发 OCR。")
         recovery.layout.addWidget(self.open_text_box)
         self.manual_effect_status=QLabel("当前页暂无人工补漏区域"); self.manual_effect_status.setObjectName("hint"); self.manual_effect_status.setWordWrap(True); recovery.layout.addWidget(self.manual_effect_status)
         self.manual_effect_candidate_status=QLabel("安全策略暂无待处理彩色/复杂文字候选"); self.manual_effect_candidate_status.setObjectName("quiet"); self.manual_effect_candidate_status.setWordWrap(True); recovery.layout.addWidget(self.manual_effect_candidate_status)
         self.manual_effect_candidate_target=QComboBox(); self.manual_effect_candidate_target.setMinimumWidth(0); self.manual_effect_candidate_target.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon); self.manual_effect_candidate_target.setMinimumContentsLength(8); recovery.layout.addWidget(self.manual_effect_candidate_target)
         effect_actions=QGridLayout(); effect_actions.setContentsMargins(0,0,0,0); effect_actions.setHorizontalSpacing(7); effect_actions.setVerticalSpacing(7); effect_actions.setColumnStretch(0,1); effect_actions.setColumnStretch(1,1)
-        self.add_manual_effect=QPushButton("手动框选遗漏区域…"); self.add_manual_effect.setObjectName("softPrimary"); self.add_manual_effect_candidate=QPushButton("使用候选区域…"); self.undo_manual_effect=QPushButton("撤销最近区域")
-        effect_actions.addWidget(self.add_manual_effect,0,0); effect_actions.addWidget(self.add_manual_effect_candidate,0,1); effect_actions.addWidget(self.undo_manual_effect,1,0,1,2)
+        self.add_manual_effect=QPushButton("手动框选遗漏区域…"); self.add_manual_effect.setObjectName("softPrimary"); self.add_manual_effect_candidate=QPushButton("使用候选区域…"); self.undo_manual_effect=QPushButton("撤销最近区域"); self.redo_manual_effect=QPushButton("重做区域编辑")
+        effect_actions.addWidget(self.add_manual_effect,0,0); effect_actions.addWidget(self.add_manual_effect_candidate,0,1); effect_actions.addWidget(self.undo_manual_effect,1,0); effect_actions.addWidget(self.redo_manual_effect,1,1)
         recovery.layout.addLayout(effect_actions)
         enote=QLabel("推荐流程：自动跑整页 → QA 看漏项 → 人工补漏 → 检查最终结果；若仍有日文/黑点，优先用“仅擦 TARGET 日文层”收尾。只有要改变自动清字管线本身时才编辑自动清除蒙版。")
         enote.setObjectName("quiet"); enote.setWordWrap(True); recovery.layout.addWidget(enote); rl.addWidget(recovery)
 
         qa=Card("当前页 QA")
-        self.qa_label=QLabel("尚未处理"); self.qa_label.setObjectName("hint"); qa.layout.addWidget(self.qa_label)
+        self.qa_label=QLabel("尚未处理"); self.qa_label.setObjectName("hint"); self.qa_label.setWordWrap(True); qa.layout.addWidget(self.qa_label)
         qrow=QHBoxLayout(); self.run=QPushButton("处理当前页"); self.run.setObjectName("primary"); self.reprocess_current=QPushButton("重新处理当前页"); self.reprocess_current.setObjectName("softPrimary"); qrow.addWidget(self.run,1); qrow.addWidget(self.reprocess_current,1); qa.layout.addLayout(qrow)
-        self.reprocess_current.setToolTip("处理后的编辑区域也支持人工蒙版。点击后会重新跑当前页自动流程，并自动重新应用本页已有的人工强制迁移蒙版、人工补漏、清除蒙版、TARGET 擦除/恢复等编辑结果。")
+        self.reprocess_current.setToolTip("按当前迁移方式，复用已有配准和检测重新替换；旧结果和人工编辑会归档。")
+        self.reprocess_aligned=QPushButton("用对齐挖孔重新替换")
+        self.reprocess_aligned.setObjectName("softPrimary")
+        self.reprocess_aligned.setToolTip("明确切换到整页对齐挖孔，复用当前页配准和检测；归档旧结果与人工编辑，生成矩形挖孔结果。")
+        qa.layout.addWidget(self.reprocess_aligned)
         rl.addWidget(qa)
 
-        manual=Card("OCR 文本编辑 / 排版", "人工 OCR 是独立的页面复核叠加层：Direct、精准蒙版、两种 Reveal、精准蒙版+OCR 和 OCR重排都可框选 ROI 重新 OCR，并编辑文字、字体、字号、方向、断句与排版；不会改变当前整页自动模式。")
-        self.ocr_block_status=QLabel("人工 OCR 文本块：等待可编辑页面"); self.ocr_block_status.setObjectName("quiet"); self.ocr_block_status.setWordWrap(True); manual.layout.addWidget(self.ocr_block_status)
-        ocr_actions=QHBoxLayout(); self.open_ocr_block_editor=QPushButton("人工 OCR / 编辑文本块…"); self.open_ocr_block_editor.setObjectName("softPrimary"); self.reset_ocr_blocks=QPushButton("清空人工 OCR")
-        ocr_actions.addWidget(self.open_ocr_block_editor,1); ocr_actions.addWidget(self.reset_ocr_blocks); manual.layout.addLayout(ocr_actions)
-        self.manual_status=QLabel("当前页没有待复核文字区域"); self.manual_status.setObjectName("hint"); self.manual_status.setWordWrap(True); manual.layout.addWidget(self.manual_status)
-        self.manual_target=QComboBox(); manual.layout.addWidget(self.manual_target)
-        self.manual_text=QPlainTextEdit(); self.manual_text.setPlaceholderText("可直接修改已自动重排成功的中文；保留换行时可手动插入换行符…"); self.manual_text.setMaximumHeight(106); manual.layout.addWidget(self.manual_text)
-        mrow=QHBoxLayout(); self.manual_orientation=QComboBox(); self.manual_orientation.addItem("自动排版","auto"); self.manual_orientation.addItem("竖排","vertical"); self.manual_orientation.addItem("横排","horizontal")
-        self.manual_break_mode=QComboBox(); self.manual_break_mode.addItem("智能断句","smart"); self.manual_break_mode.addItem("均衡分行","balanced"); self.manual_break_mode.addItem("保留手动换行","source")
-        self.manual_layout_mode=QComboBox(); self.manual_layout_mode.addItem("智能缩放","smart_scaling"); self.manual_layout_mode.addItem("严格文本框","strict"); self.manual_layout_mode.addItem("智能气泡","balloon_fill")
-        mrow.addWidget(self.manual_orientation); mrow.addWidget(self.manual_break_mode,1); mrow.addWidget(self.manual_layout_mode,1); manual.layout.addLayout(mrow)
-        fpreset=QHBoxLayout(); self.manual_font_preset=QComboBox()
-        for label,value in [("当前/自动","custom"),("黑体 / Sans","sans"),("宋体 / Serif","serif"),("圆体 / Rounded","rounded"),("漫画体 / Comic","comic")]: self.manual_font_preset.addItem(label,value)
-        fpreset.addWidget(QLabel("字体预设")); fpreset.addWidget(self.manual_font_preset,1); manual.layout.addLayout(fpreset)
-        frow=QHBoxLayout(); self.manual_font=QLineEdit(); self.manual_font.setPlaceholderText("字体：留空=当前/全局；外部字体可导入 Folirina 字体库；支持 A;B;C 候选链")
-        self.manual_font.setToolTip(f"导入字体会复制到 Folirina 持久字体库：{font_library_dir()}")
-        self.manual_font_pick=QPushButton("导入"); frow.addWidget(self.manual_font,1); frow.addWidget(self.manual_font_pick); manual.layout.addLayout(frow)
-        flib=QHBoxLayout(); self.manual_font_catalog=QComboBox(); self.manual_font_catalog.addItem("选择字体库字体", "")
-        for frow_item in discover_fonts(limit=180): self.manual_font_catalog.addItem(str(frow_item.get("name") or Path(str(frow_item.get("path") or "")).stem), str(frow_item.get("path") or ""))
-        self.manual_font_refresh=QPushButton("刷新"); self.manual_font_refresh.setObjectName("compactAction"); self.manual_font_refresh.setMaximumWidth(64)
-        flib.addWidget(QLabel("字体库")); flib.addWidget(self.manual_font_catalog,1); flib.addWidget(self.manual_font_refresh); manual.layout.addLayout(flib)
-        prow=QHBoxLayout(); self.manual_font_size=QSpinBox(); self.manual_font_size.setRange(0,160); self.manual_font_size.setSpecialValueText("自动"); self.manual_font_size.setSuffix(" px")
-        self.manual_columns=QSpinBox(); self.manual_columns.setRange(0,12); self.manual_columns.setSpecialValueText("自动")
-        self.manual_line_spacing=QDoubleSpinBox(); self.manual_line_spacing.setRange(-1.0,0.6); self.manual_line_spacing.setSingleStep(0.02); self.manual_line_spacing.setDecimals(2); self.manual_line_spacing.setSpecialValueText("自动"); self.manual_line_spacing.setValue(-1.0)
-        prow.addWidget(QLabel("字号")); prow.addWidget(self.manual_font_size); prow.addSpacing(6); prow.addWidget(QLabel("列数")); prow.addWidget(self.manual_columns); prow.addSpacing(6); prow.addWidget(QLabel("行距")); prow.addWidget(self.manual_line_spacing); prow.addStretch(1); manual.layout.addLayout(prow)
-        arow=QHBoxLayout(); self.manual_apply=QPushButton("应用到当前 Region"); self.manual_apply.setObjectName("softPrimary"); self.manual_reset=QPushButton("恢复自动重排"); arow.addWidget(self.manual_apply,1); arow.addWidget(self.manual_reset,1); manual.layout.addLayout(arow)
-        hrow=QHBoxLayout(); self.manual_undo=QPushButton("撤销编辑"); self.manual_redo=QPushButton("重做编辑"); self.manual_history_status=QLabel(""); self.manual_history_status.setObjectName("quiet"); hrow.addWidget(self.manual_undo); hrow.addWidget(self.manual_redo); hrow.addWidget(self.manual_history_status,1); manual.layout.addLayout(hrow)
-        drow=QHBoxLayout(); self.candidate_accept=QPushButton("接受当前中文候选"); self.candidate_restore=QPushButton("还原日文"); drow.addWidget(self.candidate_accept,1); drow.addWidget(self.candidate_restore,1); manual.layout.addLayout(drow)
+        mtu_text = Card("MTU 文本编辑")
+        self.mtu_text_status = QLabel("当前页尚无 MTU 文本框。")
+        self.mtu_text_status.setObjectName("hint")
+        self.mtu_text_status.setWordWrap(True)
+        mtu_text.layout.addWidget(self.mtu_text_status)
+        self.edit_mtu_text = QPushButton("编辑文本框…")
+        self.edit_mtu_text.setObjectName("softPrimary")
+        self.edit_mtu_text.setEnabled(False)
+        self.edit_mtu_text.clicked.connect(self._open_mtu_text_editor)
+        mtu_text.layout.addWidget(self.edit_mtu_text)
+        mtu_text.setVisible(False)
+        self.mtu_text_card = mtu_text
 
-        # Long Chinese labels and combo-box contents must not force the review
-        # sidebar wider than its viewport.  Qt's default minimumSizeHint for a
-        # QComboBox is based on its longest item, which previously created the
-        # horizontal clipping visible on narrow macOS windows.
+        # Keep the sidebar controls within the viewport on narrow windows.
         for widget in [self.local, self.sr, self.fidelity, self.sr_model, self.detector_strategy, self.primary_detector,
-                       self.detector_size, self.clear_dilate, self.inpaint_backend, self.target_erase_mode, self.manual_target,
-                       self.manual_effect_candidate_target, self.manual_orientation, self.manual_break_mode, self.manual_layout_mode, self.manual_font_preset, self.manual_font_catalog, self.manual_font, self.manual_font_size, self.manual_columns, self.manual_line_spacing, self.manual_text, self.reprocess_current]:
+                       self.detector_size, self.clear_dilate, self.inpaint_backend, self.target_erase_mode,
+                       self.manual_effect_candidate_target, self.reprocess_current, self.reprocess_aligned]:
             widget.setMinimumWidth(0)
             widget.setSizePolicy(QSizePolicy.Policy.Expanding, widget.sizePolicy().verticalPolicy())
-        for combo in [self.local, self.sr, self.fidelity, self.detector_strategy, self.primary_detector, self.inpaint_backend, self.target_erase_mode, self.manual_target, self.manual_effect_candidate_target, self.manual_orientation, self.manual_break_mode, self.manual_layout_mode, self.manual_font_preset, self.manual_font_catalog]:
+        for combo in [self.local, self.sr, self.fidelity, self.detector_strategy, self.primary_detector,
+                      self.inpaint_backend, self.target_erase_mode, self.manual_effect_candidate_target]:
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(8)
         for button in [self.sr_pick, self.edit_clear_mask, self.remove_text_only, self.apply_mask_review,
                        self.reset_clear_mask, self.force_transfer_mask, self.reset_force_transfer_mask,
                        self.target_layer_erase, self.reset_target_layer_erase, self.target_layer_restore, self.reset_target_layer_restore,
-                       self.add_manual_effect, self.add_manual_effect_candidate, self.undo_manual_effect, self.manual_apply,
-                       self.candidate_accept, self.candidate_restore, self.manual_reset, self.manual_undo, self.manual_redo, self.manual_font_pick, self.manual_font_refresh, self.open_ocr_block_editor, self.reset_ocr_blocks, self.reprocess_current]:
+                       self.add_manual_effect, self.add_manual_effect_candidate, self.undo_manual_effect, self.redo_manual_effect,
+                       self.reprocess_current, self.reprocess_aligned, self.edit_mtu_text]:
             button.setMinimumWidth(0)
             button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
 
-        rl.addWidget(manual); rl.addStretch(1); sl.addStretch(1)
+        rl.addWidget(mtu_text); rl.addStretch(1); sl.addStretch(1)
         # The inspector is an editor, not navigation.  Give it enough width for
         # full labels, combo-boxes and numeric fields; users can still resize it
         # with the splitter or hide it entirely when they want maximum canvas.
@@ -337,19 +356,8 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.page_rail.page_selected.connect(self.window.set_selected_page)
         self.inspector_settings_tab.clicked.connect(lambda: self._set_inspector_panel(0))
         self.inspector_review_tab.clicked.connect(lambda: self._set_inspector_panel(1))
-        self.run.clicked.connect(self._run); self.reprocess_current.clicked.connect(self._reprocess_current_page)
+        self.run.clicked.connect(self._run); self.reprocess_current.clicked.connect(self._reprocess_current_page); self.reprocess_aligned.clicked.connect(self._reprocess_current_page_aligned)
         self.sr_pick.clicked.connect(self._choose_sr_model)
-        self.manual_apply.clicked.connect(self._apply_manual_reletter)
-        self.manual_reset.clicked.connect(self._reset_manual_reletter)
-        self.open_ocr_block_editor.clicked.connect(self._open_ocr_block_editor)
-        self.reset_ocr_blocks.clicked.connect(self._reset_ocr_blocks)
-        self.manual_undo.clicked.connect(lambda: self._review_history_step("undo"))
-        self.manual_redo.clicked.connect(lambda: self._review_history_step("redo"))
-        self.manual_font_pick.clicked.connect(self._choose_manual_reletter_font); self.manual_font_preset.currentIndexChanged.connect(self._apply_manual_font_preset)
-        self.manual_font_refresh.clicked.connect(lambda: self._refresh_manual_font_catalog(force=True)); self.manual_font_catalog.currentIndexChanged.connect(self._apply_manual_catalog_font); self.manual_font.editingFinished.connect(self._persist_manual_font_expression)
-        self.manual_target.currentIndexChanged.connect(self._manual_selection_changed)
-        self.candidate_accept.clicked.connect(lambda: self._set_candidate_decision("accept"))
-        self.candidate_restore.clicked.connect(lambda: self._set_candidate_decision("restore"))
         self.edit_clear_mask.clicked.connect(self._edit_clear_mask)
         self.remove_text_only.clicked.connect(self._remove_text_only)
         self.apply_mask_review.clicked.connect(self._apply_mask_review)
@@ -364,7 +372,7 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.open_text_box.clicked.connect(self._add_open_text_box_region)
         self.add_manual_effect.clicked.connect(self._add_manual_effect_region)
         self.add_manual_effect_candidate.clicked.connect(self._add_next_manual_effect_candidate)
-        self.undo_manual_effect.clicked.connect(self._undo_manual_effect_region)
+        self.undo_manual_effect.clicked.connect(self._undo_manual_effect_region); self.redo_manual_effect.clicked.connect(lambda:self._review_history_step("redo"))
         # Existing projects may carry distinct detector/transfer settings.  Read
         # the authoritative state before a user signal can write any defaults.
         self.refresh_mode_controls()
@@ -403,12 +411,11 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
             self.activity_badge.setProperty("busy", bool(busy))
             self.activity_badge.style().unpolish(self.activity_badge); self.activity_badge.style().polish(self.activity_badge)
         names = (
-            "run", "reprocess_current", "edit_clear_mask", "remove_text_only", "apply_mask_review",
+            "run", "reprocess_current", "reprocess_aligned", "edit_clear_mask", "remove_text_only", "apply_mask_review",
             "reset_clear_mask", "force_transfer_mask", "reset_force_transfer_mask",
             "target_layer_erase", "reset_target_layer_erase", "target_layer_restore",
             "reset_target_layer_restore", "region_composite", "open_text_box", "add_manual_effect", "add_manual_effect_candidate",
-            "undo_manual_effect", "manual_apply", "manual_reset", "manual_undo", "manual_redo",
-            "candidate_accept", "candidate_restore", "open_ocr_block_editor", "reset_ocr_blocks",
+            "undo_manual_effect", "redo_manual_effect", "edit_mtu_text", "structured_layers_button", "mtu_candidate_button", "text_layer_button",
         )
         if busy:
             self._busy_enabled_snapshot = {}
@@ -431,11 +438,78 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
             # transitions. The single-shot runs after MainWindow clears its worker.
             QTimer.singleShot(0, self.refresh)
 
+    def _open_review_locator(self):
+        from .studio_review_locator import ReviewToolLocator
+        dialog = getattr(self, "_review_locator", None)
+        if dialog is None:
+            dialog = self._review_locator = ReviewToolLocator(self)
+            dialog.accepted.connect(self._locate_selected_review_tool)
+        dialog.search.clear()
+        dialog.refresh()
+        dialog.open()
+        dialog.search.setFocus()
+
+    def _locate_selected_review_tool(self):
+        key = self._review_locator.selected_key()
+        if key is None:
+            return
+        button = getattr(self, key)
+        self.inspector_toggle.setChecked(False)
+        self._set_inspector_panel(1)
+        self.inspector_stack.currentWidget().ensureWidgetVisible(button)
+        # Never call click(): reset, clear, and process actions need a separate
+        # deliberate choice even if the user double-clicks a search result.
+        if not button.isHidden() and button.isEnabled():
+            button.setFocus(Qt.FocusReason.OtherFocusReason)
+            message = f"已定位：{button.text()}（未执行）"
+        else:
+            message = f"已定位：{button.text()}，当前页或模式不可用。"
+        self.window.statusBar().showMessage(message, 5000)
+
     def _set_inspector_panel(self, index: int):
         index = 1 if int(index) == 1 else 0
         self.inspector_stack.setCurrentIndex(index)
         self.inspector_settings_tab.setChecked(index == 0)
         self.inspector_review_tab.setChecked(index == 1)
+
+    def _jump_to_page(self, page=None):
+        total = len(self.window.state.pairs)
+        if not total:
+            return
+        page = max(1, min(total, self.page_counter.value() if page is None else int(page)))
+        self.window.set_selected_page(page - 1)
+        self.page_counter.set_page(page, total)
+        self.page_counter.clearFocus()
+
+    def _open_reader(self):
+        from .studio_reader import MangaReaderDialog, ReadingPage
+        state = self.window.state
+        pairs = tuple(state.pairs)
+        if not pairs:
+            return
+        existing = getattr(self, '_reading_dialog', None)
+        if existing is not None and existing.isVisible():
+            existing.raise_(); existing.activateWindow(); return
+        def resolve(index):
+            pair = pairs[index]
+            page_id = page_id_for_pair(pair)
+            ws = resolve_page_workspace(state.output_dir, pair, state.projects_by_page.get(page_id), state.restored_page_roots.get(page_id))
+            return ReadingPage(pair.source_path, pair.target_path, ws.result_path)
+        dialog = MangaReaderDialog(len(pairs), state.selected_index, resolve, self.window)
+        self._reading_dialog = dialog
+        def remember(index):
+            if tuple(self.window.state.pairs) == pairs:
+                self.window.remember_selected_page(index)
+        dialog.pageChanged.connect(remember)
+        def closed(_result):
+            if tuple(self.window.state.pairs) == pairs:
+                self.window.set_selected_page(dialog.page_index)
+            self._reading_dialog = None
+            dialog.deleteLater()
+        dialog.finished.connect(closed)
+        dialog.setModal(True)
+        dialog.showFullScreen()
+        dialog.activateWindow()
 
     def _toggle_page_rail(self, hidden: bool):
         self._page_rail_user_hidden=bool(hidden)
@@ -497,8 +571,6 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         mode = str(cfg.transfer.mode or "direct_patch")
         if mode == "direct_patch": return cfg.direct_patch
         if mode == "mask_replace": return cfg.mask_replace
-        if mode == "hybrid": return cfg.hybrid.mask
-        if mode == "reletter": return cfg.reletter.candidates
         return None
 
     def refresh_mode_controls(self):
@@ -514,6 +586,8 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         for w in widgets:
             w.setEnabled(c is not None)
         self.expand_direct_range.setEnabled(mode == "direct_patch")
+        self.source_exclusion_dir.setEnabled(mode == 'direct_patch');self.source_exclusion_pick.setEnabled(mode == 'direct_patch');self.source_exclusion_clear.setEnabled(mode == 'direct_patch')
+        self.source_exclusion_dir.setText(str(getattr(self.window.state.config.direct_patch,'approved_source_exclusion_dir','') or ''))
         if c is None:
             return
         widgets = [w for w in widgets if w is not self.sr_pick] + [self.expand_direct_range]
@@ -610,6 +684,13 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         finally:self.detector_size.blockSignals(previous)
         self._sync()
 
+    def _set_source_exclusion(self,value):
+        self.window.state.config.direct_patch.approved_source_exclusion_dir=str(value)
+        self.source_exclusion_dir.setText(str(value));self._sync()
+    def _pick_source_exclusion(self):
+        path=QFileDialog.getExistingDirectory(self,'选择人工确认的 SOURCE 排除清单目录',self.source_exclusion_dir.text())
+        if path:self._set_source_exclusion(path)
+
     def _sync(self):
         c=self._active_pixel_mode_config()
         # v1.2.0: publication blocking is removed.  Keep the legacy config field
@@ -639,41 +720,187 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.window.state.config.masking.max_dilation_px=int(self.clear_dilate.value())
         self.window.state.config.inpainting.backend=self.inpaint_backend.currentData() or "auto"
 
+    def _open_mtu_candidate(self):
+        return
+
+    def _open_structured_layers(self):
+        if getattr(self.window,"_busy_running",lambda:False)():
+            return
+        target=getattr(self,"_view_paths",{}).get("target", "")
+        if not target:
+            return
+        from .structured_layers_gui import StructuredLayersDialog
+        try:
+            StructuredLayersDialog(self._koharu_review_root,target,self,source_path=self._view_paths.get("source")).exec()
+        except (OSError,ValueError) as exc:
+            QMessageBox.warning(self,"结构化图层",str(exc))
+
+    def _display_workbench_view(self, key, paths):
+        scene = self.image.scene()
+        for item in self._koharu_overlay_items:
+            scene.removeItem(item)
+        self._koharu_overlay_items.clear()
+        if key != "koharu_review":
+            path = paths.get(key, "")
+            self.image.set_image(path)
+            return path
+
+        result = paths.get("result", "")
+        target = paths.get("target", "")
+        if not self.image.set_image(result or target):
+            self.image.set_image(target)
+        if self._koharu_review_data is None:
+            self._koharu_review_data = load_koharu_review(self._koharu_review_root, target, result)
+        rows, summary = self._koharu_review_data
+        colors = {
+            "transferred": QColor("#16864d"),
+            "unchanged": QColor("#c52a3e"),
+            "changed": QColor("#c27a12"),
+            "pending": QColor("#4263a8"),
+        }
+        label_font = QFont(self.font())
+        label_font.setPixelSize(12)
+        for row in rows:
+            x0, y0, x1, y1 = row.box
+            color = colors[row.status]
+            status = STATUS_LABELS[row.status]
+            tooltip = status if row.confidence is None else f"{status} · Koharu {row.confidence:.0%}"
+            pen = QPen(color, 1.5)
+            pen.setCosmetic(True)
+            if row.status == "unchanged":
+                pen.setStyle(Qt.PenStyle.DashLine)
+            rect = scene.addRect(x0, y0, x1-x0, y1-y0, pen)
+            rect.setToolTip(tooltip)
+            rect.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            rect.setZValue(3)
+            self._koharu_overlay_items.append(rect)
+
+            # Keep the badge legible at fit-to-window zoom and outside the text box.
+            tag = QGraphicsSimpleTextItem(status)
+            tag.setFont(label_font)
+            tag.setBrush(QBrush(QColor("white")))
+            tag.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            bounds = tag.boundingRect().adjusted(-4, -1, 4, 1)
+            at_right = x0 >= scene.sceneRect().center().x()
+            below = y0 - scene.sceneRect().top() < 44
+            offset_x = -bounds.right() if at_right else -bounds.left()
+            offset_y = 2 - bounds.top() if below else -2 - bounds.bottom()
+            badge = scene.addRect(bounds.translated(offset_x, offset_y),
+                                  QPen(Qt.PenStyle.NoPen), QBrush(color))
+            badge.setPos(x1 if at_right else x0, y1 if below else y0)
+            badge.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            badge.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            badge.setToolTip(tooltip)
+            badge.setZValue(4)
+            tag.setParentItem(badge)
+            tag.setPos(offset_x, offset_y)
+            self._koharu_overlay_items.append(badge)
+        self.view_status.setText(summary)
+        return result or target
+
+    def _open_mtu_text_editor(self):
+        return
+        if self._mtu_text_editor is not None:
+            self._editor_stack.setCurrentWidget(self._mtu_text_editor)
+            return
+        if getattr(self.window, "_busy_running", lambda: False)():
+            return
+        workspace = self._workspace()
+        if workspace is None or workspace.page_root is None:
+            return
+        from .studio_mtu_text_editor import MTUTextEditor
+        try:
+            editor = MTUTextEditor(
+                self._editor_stack, workspace.page_root, self.window.state.config.model_copy(deep=True),
+            )
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            QMessageBox.warning(self, "无法打开 MTU 文本框", str(exc))
+            return
+        self._mtu_text_editor = editor
+        editor.saved.connect(self._refresh_mtu_text_result)
+        editor.finished.connect(self._close_mtu_text_editor)
+        self._editor_stack.addWidget(editor)
+        self._editor_stack.setCurrentWidget(editor)
+
+    def _close_mtu_text_editor(self):
+        editor = self._mtu_text_editor
+        if editor is None:
+            return
+        self._mtu_text_editor = None
+        self._editor_stack.setCurrentIndex(0)
+        self._editor_stack.removeWidget(editor)
+        editor.deleteLater()
+        self.refresh()
+
+    def close_active_editor(self) -> bool:
+        if self._region_editor is not None:
+            if isValid(self._region_editor): self._region_editor.accept()
+            else: self._region_editor=None
+        if self._mtu_text_editor is not None:
+            self._mtu_text_editor.request_close()
+        return self._region_editor is None and self._mtu_text_editor is None
+
+    def _refresh_mtu_text_result(self, final: Path):
+        self.window.state.last_result_path = str(final)
+        self.image.clear_cache()
+        self.current_view = "result"
+        for button, view in self.view_buttons:
+            button.setChecked(view == "result")
+        self.refresh()
+
     def refresh(self):
         s=self.window.state
         self.refresh_mode_controls()
         self.refresh_detector_controls()
         total=len(s.pairs)
+        self.reading_mode.setEnabled(bool(total))
+        self.text_layer_button.setEnabled(bool(total) and not self.window._busy_running())
+        self.koharu_review_button.setEnabled(bool(total))
+        self.structured_layers_button.setEnabled(bool(total) and not getattr(self.window,"_busy_running",lambda:False)())
+        self.mtu_candidate_button.setEnabled(bool(total) and not getattr(self.window,"_busy_running",lambda:False)())
+        self._koharu_review_data = None
         if not total:
+            self.edit_mtu_text.setEnabled(False)
+            self.mtu_text_status.setText("当前页尚无 MTU 文本框。")
             self.page_rail.set_pages([], 0)
             self._view_paths = {}
-            self.image.set_image(None); self.page_caption.setText("未选择页面"); self.page_counter.setText("0 / 0")
+            self._koharu_review_root = None
+            self._display_workbench_view("target", {})
+            self.page_caption.setText("未选择页面"); self.page_counter.set_page(0, 0)
             self.page_subtitle.setText("等待配对页面")
             self.prev_page.setEnabled(False); self.next_page.setEnabled(False); self.view_status.setText("")
-            self.manual_target.clear(); self.manual_effect_candidate_target.clear(); self.manual_status.setText("当前页没有待复核气泡"); self.manual_effect_status.setText("当前页暂无人工补漏区域"); self.manual_effect_candidate_status.setText("暂无待处理彩色/复杂文字候选")
+            self.manual_effect_candidate_target.clear(); self.manual_effect_status.setText("当前页暂无人工补漏区域"); self.manual_effect_candidate_status.setText("暂无待处理彩色/复杂文字候选")
             self.region_composite.setEnabled(False)
             self.open_text_box.setEnabled(False); self.open_text_box.setVisible(False); self.open_text_box_hint.setVisible(False)
-            self.add_manual_effect.setEnabled(False); self.add_manual_effect_candidate.setEnabled(False); self.undo_manual_effect.setEnabled(False)
-            if hasattr(self, "open_ocr_block_editor"):
-                self.open_ocr_block_editor.setEnabled(False); self.reset_ocr_blocks.setEnabled(False)
-                self.ocr_block_status.setText("人工 OCR 文本块：等待可编辑页面")
+            self.add_manual_effect.setEnabled(False); self.add_manual_effect_candidate.setEnabled(False); self.undo_manual_effect.setEnabled(False); self.redo_manual_effect.setEnabled(False)
             return
         idx=max(0,min(s.selected_index,total-1)); pair=s.pairs[idx]
         self.page_rail.set_pages(s.pairs, idx)
         ws=self._workspace()
-        self.page_counter.setText(f"{idx+1} / {total}")
+        self.page_counter.set_page(idx+1, total)
         self.page_subtitle.setText(f"{Path(pair.target_path).stem} · 高清日文 ↔ 旧中文版 · 已配对")
         self.prev_page.setEnabled(idx>0); self.next_page.setEnabled(idx<total-1)
         page_root=ws.page_root if ws else None
+        self._koharu_review_root = page_root
         current_mode=str(((ws.meta or {}).get("transfer_mode") if ws is not None else "") or self.window.state.config.transfer.mode or "").strip().lower()
-        open_text_box_available = current_mode in {"mask_replace", "hybrid"}
+        mtu_text_available = bool(
+            page_root and current_mode == "mtu_replace"
+            and (page_root / "mtu_replace.json").is_file()
+            and (page_root / "mtu_inpainted.png").is_file()
+            and (page_root / "final.png").is_file()
+        )
+        self.mtu_text_status.setText(
+            "点击文字框即可修改并重新排版。" if mtu_text_available else "当前页尚无 MTU 文本框。"
+        )
+        open_text_box_available = current_mode == "mask_replace"
         self.open_text_box.setVisible(open_text_box_available)
         self.open_text_box_hint.setVisible(open_text_box_available)
         if open_text_box_available:
-            mode_label = "精准蒙版" if current_mode == "mask_replace" else "精准蒙版+OCR"
+            mode_label = "精准蒙版"
             self.open_text_box_hint.setText(f"{mode_label}：自动检测漏掉开放式文字时，直接框住文字。只迁移 SOURCE 中文原字形，不 OCR、不整块贴背景。")
         action_state=review_action_availability(page_root)
         globally_busy=bool(getattr(self.window,"_busy_running",lambda:False)())
+        self.edit_mtu_text.setEnabled(mtu_text_available and not globally_busy)
         if not globally_busy:
             # Recompute from persistent page artifacts instead of trusting a
             # possibly stale enabled-state snapshot from a previous worker.
@@ -686,40 +913,6 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
                 if widget is not None:
                     widget.setEnabled(bool(action_state.get(name,False)))
 
-        # v2.3.74: the button and click handler must derive capability from the
-        # exact same persisted project context.  Earlier refresh() used ws.meta
-        # while _open_ocr_block_editor() re-read project.json; after mode changes
-        # those two answers could diverge and the editor repeatedly became stale
-        # disabled/enabled.  The context is now the single authority.
-        ocr_ctx=self._ocr_editor_context()
-        ocr_editor_enabled=bool(ocr_ctx is not None and not globally_busy)
-        ocr_runtime_mode=str(ocr_ctx[2]) if ocr_ctx is not None else current_mode
-        if hasattr(self,"open_ocr_block_editor"):
-            self.open_ocr_block_editor.setEnabled(ocr_editor_enabled)
-            rows=load_ocr_blocks(page_root,ocr_runtime_mode) if ocr_ctx is not None else []
-            self.reset_ocr_blocks.setEnabled(bool(rows) and not globally_busy)
-            if ocr_ctx is not None:
-                scope = ocr_edit_scope(ocr_runtime_mode)
-                scope_label = {
-                    "direct_patch": "Direct · 人工 OCR",
-                    "mask_replace": "精准蒙版 · 人工 OCR",
-                    "aligned_overlay_reveal": "整页对齐挖孔 · 人工 OCR",
-                    "transparent_bubble_reveal": "整页对齐透明 · 人工 OCR",
-                    "hybrid": "精准蒙版+OCR",
-                    "reletter": "OCR重排",
-                }.get(ocr_runtime_mode, "人工 OCR")
-                if scope=="mask_ocr":
-                    if ocr_runtime_mode == "hybrid":
-                        suffix = "人工框选=强制 OCR；自动 OCR 仅处理完全无精准蒙版覆盖的区域"
-                    else:
-                        suffix = "人工框选=局部强制 OCR；不会把整页模式改成 OCR 模式"
-                elif scope=="review_ocr":
-                    suffix = "仅作为人工复核叠加层；Reveal 自动 renderer 与原有图层完全不改"
-                else:
-                    suffix = "仅影响当前 OCR 重排复核层"
-                self.ocr_block_status.setText(f"{scope_label} · 人工 OCR 文本块 {len(rows)} 个 · {suffix}")
-            else:
-                self.ocr_block_status.setText("当前页尚无可用的人工 OCR 编辑上下文；请先完成该页自动处理。")
         if page_root is not None and hasattr(self, "target_erase_mode"):
             settings_path = page_root / "target_layer_erase_settings.json"
             if settings_path.exists():
@@ -733,15 +926,18 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
                     logger.debug("failed to restore target-layer erase settings", exc_info=True)
         manual_clear=(page_root/"manual_clear_mask.png") if page_root else None
         auto_clear=(page_root/"target_clear_mask.png") if page_root else None
+        removed=(page_root/"removed_text_preview.png") if page_root else None
+        if page_root and current_mode == "mtu_replace":
+            auto_clear = page_root / "mtu_erase_mask.png"
+            removed = page_root / "mtu_inpainted.png"
         paths={
             "source": pair.source_path,
             "target": pair.target_path,
             "result": ws.result_path if ws else "",
-            "review": ws.review_path if ws else "",
             "mask": ws.mask_path if ws else "",
             "clear_mask": str(manual_clear if manual_clear is not None and manual_clear.exists() else auto_clear) if page_root and ((manual_clear and manual_clear.exists()) or (auto_clear and auto_clear.exists())) else "",
             "chinese_layer": str(page_root/"chinese_transfer_layer.png") if page_root and (page_root/"chinese_transfer_layer.png").exists() else "",
-            "removed": str(page_root/"removed_text_preview.png") if page_root and (page_root/"removed_text_preview.png").exists() else "",
+            "removed": str(removed) if removed is not None and removed.exists() else "",
             "target_erase": str(page_root/"target_layer_erase_preview.png") if page_root and (page_root/"target_layer_erase_preview.png").exists() else "",
             "target_restore": str(page_root/"target_layer_restore_preview.png") if page_root and (page_root/"target_layer_restore_preview.png").exists() else "",
         }
@@ -750,7 +946,23 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
             self.qa_label.setText(f"错误 {q.get('errors',0)} · 警告 {q.get('warnings',0)} · {'通过' if q.get('pass') else '需复核'}")
         else:
             self.qa_label.setText("尚未处理")
-        queue=list(ws.review_regions) if ws else []
+        self.qa_label.setToolTip("")
+        if ws and current_mode == "mtu_replace":
+            mtu = as_dict(ws.meta.get("mtu_replace"))
+            unmatched = as_dict_rows(as_dict(mtu.get("matching")).get("unmatched"))
+            if unmatched:
+                status = f"MTU 有 {len(unmatched)} 处译文未匹配，需复核"
+                if q:
+                    status = f"错误 {q.get('errors',0)} · 警告 {q.get('warnings',0)}\n{status}"
+                self.qa_label.setText(status)
+                details = []
+                for row in unmatched[:10]:
+                    box = row.get("box_xyxy", [])
+                    if isinstance(box, list) and len(box) == 4 and all(isinstance(v, (int, float)) for v in box):
+                        details.append(f"({box[0]:.0f}, {box[1]:.0f})  {row.get('text', '')}")
+                self.qa_label.setToolTip("\n".join(details))
+            elif mtu.get("requested_device") == "auto" and mtu.get("device") == "cpu":
+                self.qa_label.setToolTip("MTU 未检测到可用的 GPU，本页使用 CPU。")
         effect_rows=self._manual_effect_rows()
         effect_candidates=self._unhandled_manual_effect_candidates()
         direct_diag={}
@@ -799,44 +1011,13 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         can_manual=bool(page_root and (page_root/"project.json").exists())
         self.region_composite.setEnabled(bool(can_manual))
         self.open_text_box.setEnabled(bool(can_manual and open_text_box_available))
-        self.undo_manual_effect.setEnabled(bool(effect_rows)); self.add_manual_effect.setEnabled(can_manual); self.add_manual_effect_candidate.setEnabled(bool(effect_candidates) and can_manual); self.manual_effect_candidate_target.setEnabled(bool(effect_candidates)); self.reprocess_current.setEnabled(can_manual)
-        current_id=self.manual_target.currentData() if self.manual_target.count() else None
-        self.manual_target.blockSignals(True); self.manual_target.clear()
-        has_auto_reletter=False
-        for row in queue:
-            key=self._manual_region_key(row) or "待复核区域"
-            tid=str(row.get("target_bubble_id", "")); sides=str(row.get("source_edge_sides", "")); candidate=bool(row.get("candidate_applied",False)); reason=str(row.get("reason", "")); kind=str(row.get("review_kind") or "")
-            if kind=="reletter_auto":
-                state="已自动 OCR重排 · 可直接编辑"
-                has_auto_reletter=True
-                label=f"{key} · {state}"
-            elif reason=="photographed_text_without_ocr_reletter":
-                state="摄影中文字形 · 可能模糊/扭曲"; label=f"{tid or key} · {state} · {sides or '可编辑/还原'}"
-            elif candidate:
-                state="已先替换中文候选 · 可能不完整/不准确"; label=f"{tid or key} · {state} · {sides or '可编辑/还原'}"
-            else:
-                state="待补中文"; label=f"{tid or key} · {state} · {sides or '可编辑/还原'}"
-            self.manual_target.addItem(label,key)
-        if current_id:
-            mi=self.manual_target.findData(current_id)
-            if mi>=0: self.manual_target.setCurrentIndex(mi)
-        self.manual_target.blockSignals(False)
-        if queue:
-            self.manual_status.setText((f"当前页 {len(queue)} 个 OCR重排 Region 均可人工修改；修改只重绘当前 Region。" if has_auto_reletter else f"发现 {len(queue)} 个待复核区域；默认先给中文候选。可接受、重新编辑或还原日文。"))
-        else:
-            if ocr_editor_enabled:
-                self.manual_status.setText("当前页没有自动待复核文字区域；仍可使用上方“人工 OCR / 编辑文本块…”自行框选并编辑。")
-            else:
-                self.manual_status.setText("当前页没有可编辑/待复核文字区域")
-        enabled=bool(queue)
-        for widget in [self.manual_target,self.manual_text,self.manual_orientation,self.manual_break_mode,self.manual_font_preset,self.manual_font,self.manual_font_pick,self.manual_font_size,self.manual_columns,self.manual_line_spacing,self.manual_apply,self.candidate_accept,self.candidate_restore,self.manual_reset]: widget.setEnabled(enabled)
-        if enabled:
-            self._manual_selection_changed()
+        from .review_history import load_review_history
+        self.redo_manual_effect.setEnabled(bool(can_manual and load_review_history(page_root).get("redo")))
+        self.undo_manual_effect.setEnabled(bool(effect_rows)); self.add_manual_effect.setEnabled(can_manual); self.add_manual_effect_candidate.setEnabled(bool(effect_candidates) and can_manual); self.manual_effect_candidate_target.setEnabled(bool(effect_candidates)); self.reprocess_current.setEnabled(can_manual); self.reprocess_aligned.setEnabled(can_manual)
         # Keep a snapshot for cheap 10-view switching.  It is invalidated by
         # the next full refresh (page change, review commit or processing result).
         self._view_paths = paths
-        current_path=paths.get(self.current_view,"")
-        self.image.set_image(current_path)
+        current_path = self._display_workbench_view(self.current_view, paths)
         source_name=Path(pair.source_path).name; target_name=Path(pair.target_path).name
         page_mark=self.window.page_mark_for_pair(pair)
         mark_suffix=f" · {page_mark.label}{' · 跳过' if not page_mark.should_process else ''}"
@@ -846,6 +1027,8 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
             self.qa_label.setText(f"页面管理：{page_mark.label} · 不进入精准蒙版")
         elif passthrough_reason == "source_no_transferable_text":
             self.qa_label.setText("无需替换 · 中文页未发现可迁移气泡/文本框")
+        if self.current_view == "koharu_review":
+            return
         if current_path:
             if not page_mark.should_process:
                 self.view_status.setText("跳过替换 · 高清日文原页已保留在最终输出")
@@ -879,7 +1062,7 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
                 else:
                     suffix = f" · 模式 {mode_name}" + (f" / {strategy_name}" if strategy_name else "")
                     self.view_status.setText((f"已恢复已有结果 · {origin} · 可继续人工补漏{suffix}" if origin else f"已同步到当前页{suffix}"))
-        elif self.current_view in {"result","review","mask","clear_mask","chinese_layer","removed","target_erase","target_restore"}:
+        elif self.current_view in {"result","mask","clear_mask","chinese_layer","removed","target_erase","target_restore"}:
             self.view_status.setText("本页尚无该输出")
         else:
             self.view_status.setText("")

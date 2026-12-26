@@ -241,6 +241,42 @@ class RestoreState:
             row.update(registered={'path':aligned,'return_sha256':s['return_sha256'],
                        'aligned_sha256':s['aligned_sha256'],'metrics':s['metrics']},edits=edits)
             row['meta']['regions']=approved_regions
+            if row.get('project_pair'):
+                paired=s.get('paired_detection')
+                if isinstance(paired,dict) and paired.get('revision')==2 and all(type(paired.get(k)) is int and 0<=paired[k]<=2000 for k in ('jp','cn','paired','unpaired_jp','unpaired_cn')):
+                    row['meta']['paired_detection']=paired
+                if 'paired_mask_preview_rel' in s:
+                    try:
+                        result=service.workspace_path(self.dest,s['paired_mask_preview_rel'])
+                        if result.is_file() and sha(result)==s.get('paired_mask_preview_sha256'):
+                            record=json.loads(service.workspace_sidecar(self.dest,result).read_text(encoding='utf-8'))
+                            if (record.get('mode') in ('local_mask_direct','lama_independent_layer','smart_direct','mr_compat_direct') and record.get('output_sha256')==sha(result)
+                                and record.get('source_sha256')==s['source_sha256']
+                                and record.get('return_sha256')==s['return_sha256']
+                                and record.get('aligned_sha256')==s['aligned_sha256']):
+                                if record.get('mode') in ('lama_independent_layer','smart_direct'):
+                                    expected=[('ink_name','ink_sha256')]
+                                    if record['mode']=='smart_direct':expected.append(('base_name','base_sha256'))
+                                    if record['mode']=='lama_independent_layer' or record.get('real_inference'):expected.append(('clean_name','clean_sha256'))
+                                    for name,digest in expected:
+                                        supplied=record.get(name,'')
+                                        if not isinstance(supplied,str) or Path(supplied).name!=supplied:raise ValueError('独立字层文件名无效')
+                                        artifact=service.workspace_path(self.dest,(result.parent/supplied).relative_to(self.dest.resolve()))
+                                        if not artifact.is_file() or sha(artifact)!=record.get(digest):raise ValueError('独立字层或清底文件不匹配')
+                                if record.get('mode')=='mr_compat_direct':
+                                    supplied=record.get('mask_name','')
+                                    if not supplied or Path(supplied).name!=supplied:raise ValueError('MR 蒙版名无效')
+                                    artifact=service.workspace_path(self.dest,(result.parent/supplied).relative_to(self.dest.resolve()))
+                                    if not artifact.is_file() or sha(artifact)!=record.get('mask_sha256'):raise ValueError('MR 蒙版未校验')
+                                issues=record.get('pending',{})
+                                if not isinstance(issues,dict):issues={}
+                                skipped={k:v for k,v in issues.items() if v in ('原译字形接近，保留原图。','字形相同，保留高清原图。','没有实际像素变化，保留原图。')}
+                                row.update(quick_output=result,quick_mode=record['mode'],quick_signature=json.dumps(edits,sort_keys=True),
+                                           quick_strong_face=bool(record['mode']=='smart_direct' and record.get('strong_face',True)),
+                                           quick_legacy_gray=bool(record['mode']=='smart_direct' and record.get('glyph_face_style')=='r41_donor_gray'),
+                                           quick_pixel_faithful=bool(record['mode']=='smart_direct' and record.get('pixel_faithful',False)),
+                                           quick_issues={k:v for k,v in issues.items() if k not in skipped},quick_skipped=skipped)
+                    except (OSError,ValueError,KeyError,TypeError):pass
             row['return']=return_path
             if not row.get('project_pair') and self._is_white_return(row):
                 metrics=row['registered']['metrics']

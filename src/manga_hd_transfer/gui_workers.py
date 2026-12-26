@@ -166,8 +166,6 @@ class AutoPrepareModelsWorker(QThread):
                 if self._stop_if_cancelled():
                     return
                 local_cfg = self.config.model_copy(deep=True)
-                if req.key == "paddle" and req.profile:
-                    local_cfg.ocr.paddle_model_profile = req.profile
                 runtime_key = str(req.runtime_key or req.key)
                 missing = tuple(missing_dependency_modules(runtime_key))
                 runtime_repaired = bool(missing)
@@ -184,9 +182,7 @@ class AutoPrepareModelsWorker(QThread):
                     if self._stop_if_cancelled():
                         return
 
-                if model_artifact_ready(local_cfg, req) and not (
-                    req.key == "paddle" and runtime_repaired
-                ):
+                if model_artifact_ready(local_cfg, req):
                     self.progress.emit(f"[{index}/{count}] {req.label} 已就绪，跳过下载。")
                     prepared.append(req.label)
                     continue

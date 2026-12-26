@@ -51,9 +51,6 @@ class TransferExecutionState:
     lettering: list[Any]
     lettering_masks: list[np.ndarray]
     qa: list[QAItem]
-    # Pixel-only modes have no OCR layout units.
-    constrained_layout_units: int = 0
-    target_layout_hint_units: int = 0
 
 
 

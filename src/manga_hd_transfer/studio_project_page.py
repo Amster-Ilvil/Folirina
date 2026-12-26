@@ -10,13 +10,13 @@ from collections import OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QSize, QTimer, Signal
-from PySide6.QtGui import QPixmap, QPainter, QColor, QIcon, QImageReader, QActionGroup
+from PySide6.QtGui import QPixmap, QPainter, QColor, QIcon, QImageReader, QActionGroup, QFont, QFontDatabase
 from PySide6.QtWidgets import (
     QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QFormLayout, QStackedWidget, QFileDialog, QMessageBox, QCheckBox,
     QSpinBox, QDoubleSpinBox, QLineEdit, QTableWidget, QTableWidgetItem, QHeaderView,
     QAbstractItemView, QListWidget, QListWidgetItem, QMenu, QButtonGroup, QDialog,
-    QSplitter, QSizePolicy,
+    QSplitter, QSizePolicy, QScrollArea,
 )
 
 from .gui_toast import notify
@@ -29,7 +29,10 @@ QComboBox = StableComboBox
 QSpinBox = StableSpinBox
 QDoubleSpinBox = StableDoubleSpinBox
 from .gui_theme import semantic_palette
-from .font_catalog import discover_fonts, import_font_to_library, persist_font_expression, font_library_dir
+from .font_catalog import (
+    discover_fonts, font_display_name, font_supports_chinese, import_font_to_library,
+    persist_font_expression, font_library_dir,
+)
 from .io_utils import load_json
 from .direct_patch_status import summarize_direct_patch_payload  # compatibility/public import; runtime uses safe wrapper
 from . import direct_patch_status as _direct_patch_status
@@ -37,6 +40,7 @@ from .pairing import pairing_method
 from .schema_compat import as_dict, normalize_project
 from .workspace import page_id_for_pair, resolve_page_workspace
 from .modes.registry import active_mode_ui_items, compact_mode_ui_label, get_mode_spec, is_legacy_mode
+from .studio_state import TEXT_LAYER_REPLACE, TEXT_LAYER_REPLACE_LABEL
 from .page_management import (
     PAGE_TYPE_INFO, MANUAL_PAGE_TYPES, page_type_color, page_type_label,
 )
@@ -68,6 +72,10 @@ def _safe_direct_patch_summary(page_dir: str | Path) -> dict:
         "reason": "status_summary_unavailable",
         "strategy": "direct_borderless_overlay",
     }
+
+
+def _mtu_font_display_name(path: str, fallback: str = "") -> str:
+    return font_display_name(path) or fallback.removeprefix("★ ") or Path(path).stem
 
 
 class AlignedCheckOption(QWidget):
@@ -365,12 +373,24 @@ class ProjectPage(QWidget):
         project_title = QLabel("项目文件"); project_title.setObjectName("cardTitle")
         self.project_summary = QLabel("未选择输入"); self.project_summary.setObjectName("quiet")
         self.project_toggle = QPushButton("收起"); self.project_toggle.setObjectName("collapseToggle"); self.project_toggle.setCheckable(True); self.project_toggle.setChecked(True)
-        project_head.addWidget(project_title); project_head.addWidget(self.project_summary, 1); project_head.addWidget(self.project_toggle)
+        self.new_workspace_btn = QPushButton("新建工作区")
+        self.new_workspace_btn.setObjectName("compactAction")
+        self.new_workspace_btn.clicked.connect(self.window.workspace_create_project)
+        project_head.addWidget(project_title); project_head.addWidget(self.project_summary, 1)
+        project_head.addWidget(self.new_workspace_btn); project_head.addWidget(self.project_toggle)
         project_layout.addLayout(project_head)
         self.project_body = QWidget(); project_body_layout = QVBoxLayout(self.project_body); project_body_layout.setContentsMargins(0,2,0,0); project_body_layout.setSpacing(8)
         self.source = PathRow("旧中文版", "选择目录")
         self.target = PathRow("高清日文版", "选择目录")
         self.output = PathRow("输出目录", "选择目录")
+        self.single_input_btn = {}
+        for side, row in (("source", self.source), ("target", self.target)):
+            button = QPushButton("单张")
+            button.setObjectName("compactAction")
+            button.clicked.connect(lambda _=False, key=side: self.window.workspace_import_input(key, single=True))
+            row.layout().insertWidget(2, button)
+            row.button.setText("文件夹")
+            self.single_input_btn[side] = button
         project_body_layout.addWidget(self.source); project_body_layout.addWidget(self.target); project_body_layout.addWidget(self.output)
 
         pair_opts = QGridLayout(); pair_opts.setContentsMargins(0, 2, 0, 0)
@@ -396,6 +416,12 @@ class ProjectPage(QWidget):
         self.refresh_btn = QPushButton("刷新"); self.refresh_btn.setObjectName("compactAction")
         pair_row.addWidget(self.pair_btn); pair_row.addWidget(self.restore_btn); pair_row.addWidget(self.refresh_btn); pair_row.addStretch(1)
         project_body_layout.addLayout(pair_row)
+        self.unordered_pair_btn = QPushButton("按图像内容配对（支持乱序）")
+        self.unordered_pair_btn.setObjectName("softPrimary")
+        self.unordered_pair_btn.setToolTip("忽略两边文件名与顺序，配对前核验图像几何；重复和不确定页留在未配列表。")
+        self.unordered_pair_btn.clicked.connect(self.window.auto_pair_unordered)
+        project_body_layout.addWidget(self.unordered_pair_btn)
+
         project_layout.addWidget(self.project_body)
         self.project_body.setVisible(True)
         self.project_toggle.clicked.connect(self._set_project_files_expanded)
@@ -469,80 +495,81 @@ class ProjectPage(QWidget):
         # out of Page Manager lets the gallery/table use the complete left half.
         left_col.addWidget(manager_card, 1); root.addLayout(left_col, 1)
 
-        right_col = QVBoxLayout(); right_col.setSpacing(10)
+        right_panel = QWidget()
+        right_col = QVBoxLayout(right_panel)
+        right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(10)
         self._right_col = right_col
         mode = Card("迁移方式")
         self.mode_card = mode
         mode.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         self.mode = QComboBox(); self.mode.setObjectName("routeSelector"); [self.mode.addItem(label, key) for label, key in active_mode_ui_items()]; self._last_mode_key = str(self.window.state.config.transfer.mode or "direct_patch")
+        self.mode.insertItem(1, "MR 原像素直覆", "mr_compat_direct")
+        self.mode.addItem(TEXT_LAYER_REPLACE_LABEL, TEXT_LAYER_REPLACE)
         mode.layout.addWidget(self.mode)
         self.mode_summary = QLabel(""); self.mode_summary.setObjectName("hint"); self.mode_summary.setWordWrap(True); self.mode_summary.setMaximumHeight(42)
         mode.layout.addWidget(self.mode_summary)
-        # HD reletter typography is now a first-class setting instead of a hidden
-        # config/CLI-only option.  Pixel/mask transfer modes ignore this field.
-        reletter_box = QFrame(); reletter_box.setObjectName("typographyPanel")
-        self.reletter_box = reletter_box
-        rbl = QVBoxLayout(reletter_box); rbl.setContentsMargins(10,9,10,9); rbl.setSpacing(7)
-
-        self.reletter_font_preset = QComboBox()
-        for label, value in [("自定义", "custom"), ("黑体 Sans", "sans"), ("宋体 Serif", "serif"), ("圆体 Rounded", "rounded"), ("漫画体 Comic", "comic")]:
-            self.reletter_font_preset.addItem(label, value)
-        self.reletter_font_preset.setMinimumWidth(126)
-        rhead = QHBoxLayout(); rhead.setSpacing(7)
-        rtitle = QLabel("OCR重排 · 字体与排版"); rtitle.setObjectName("typographyTitle")
-        rhead.addWidget(rtitle); rhead.addStretch(1)
-        preset_label = QLabel("预设"); preset_label.setObjectName("quiet")
-        rhead.addWidget(preset_label); rhead.addWidget(self.reletter_font_preset)
-        rbl.addLayout(rhead)
-
-        font_row = QHBoxLayout(); font_row.setSpacing(6)
-        self.reletter_font = QLineEdit(); self.reletter_font.setPlaceholderText("Folirina 字体库、sans / serif / rounded / comic，或 A;B;C 字体链")
-        self.reletter_font.setText(str(self.window.state.config.lettering.font_path or ""))
-        self.reletter_font_pick = QPushButton("导入"); self.reletter_font_pick.setObjectName("compactAction"); self.reletter_font_pick.setMaximumWidth(64)
-        self.reletter_font_default = QPushButton("默认"); self.reletter_font_default.setObjectName("compactAction"); self.reletter_font_default.setMaximumWidth(64)
-        self.reletter_font.setToolTip(f"导入字体会复制到：{font_library_dir()}")
-        font_row.addWidget(self.reletter_font,1); font_row.addWidget(self.reletter_font_pick); font_row.addWidget(self.reletter_font_default); rbl.addLayout(font_row)
-
-        catalog_row=QHBoxLayout(); catalog_row.setSpacing(6)
-        catalog_label = QLabel("字体库"); catalog_label.setObjectName("quiet"); catalog_label.setFixedWidth(44)
-        self.reletter_font_catalog=QComboBox(); self.reletter_font_catalog.addItem("自动扫描字体库", "")
-        for frow in discover_fonts(limit=160): self.reletter_font_catalog.addItem(str(frow.get("name") or Path(frow.get("path","")).stem), str(frow.get("path") or ""))
-        self.reletter_font_refresh=QPushButton("刷新"); self.reletter_font_refresh.setObjectName("compactAction"); self.reletter_font_refresh.setMaximumWidth(64)
-        catalog_row.addWidget(catalog_label); catalog_row.addWidget(self.reletter_font_catalog,1); catalog_row.addWidget(self.reletter_font_refresh); rbl.addLayout(catalog_row)
-
-        self.reletter_break_mode = QComboBox()
-        self.reletter_break_mode.addItem("智能断句", "smart")
-        self.reletter_break_mode.addItem("均衡分行", "balanced")
-        self.reletter_break_mode.addItem("优先保留原换行", "source")
-        self.reletter_break_mode.setMinimumWidth(116)
-        self.reletter_layout_mode = QComboBox()
-        self.reletter_layout_mode.addItem("智能缩放", "smart_scaling")
-        self.reletter_layout_mode.addItem("严格文本框", "strict")
-        self.reletter_layout_mode.addItem("智能气泡", "balloon_fill")
-        self.reletter_layout_mode.setMinimumWidth(112)
-        self.reletter_min_font = QSpinBox(); self.reletter_min_font.setRange(6,96); self.reletter_min_font.setSuffix(" px"); self.reletter_min_font.setValue(int(self.window.state.config.lettering.min_font_size))
-        self.reletter_max_font = QSpinBox(); self.reletter_max_font.setRange(8,160); self.reletter_max_font.setSuffix(" px"); self.reletter_max_font.setValue(int(self.window.state.config.lettering.max_font_size))
-        self.reletter_line_spacing = QDoubleSpinBox(); self.reletter_line_spacing.setRange(0.0,0.6); self.reletter_line_spacing.setSingleStep(0.02); self.reletter_line_spacing.setDecimals(2); self.reletter_line_spacing.setValue(float(self.window.state.config.lettering.line_spacing_ratio))
-        self.reletter_koharu_flow_cells = QCheckBox("联合气泡分区 · Koharu")
-        self.reletter_koharu_flow_cells.setChecked(bool(getattr(self.window.state.config.lettering, "koharu_flow_cells_enabled", False)))
-        self.reletter_koharu_flow_cells.setToolTip("仅 OCR重排：当一个连通气泡包含多段独立对白时，按物理颈部/文字锚点切成互不重叠的排字区。默认关闭，不影响现有结果。")
-
-        layout_grid = QGridLayout(); layout_grid.setContentsMargins(0,0,0,0); layout_grid.setHorizontalSpacing(7); layout_grid.setVerticalSpacing(6)
-        layout_grid.addWidget(QLabel("断句"), 0, 0); layout_grid.addWidget(self.reletter_break_mode, 0, 1)
-        layout_grid.addWidget(QLabel("适配"), 1, 0); layout_grid.addWidget(self.reletter_layout_mode, 1, 1)
-        size_box = QWidget(); size_lay = QHBoxLayout(size_box); size_lay.setContentsMargins(0,0,0,0); size_lay.setSpacing(5)
-        self.reletter_min_font.setMinimumWidth(78); self.reletter_max_font.setMinimumWidth(78); self.reletter_line_spacing.setMinimumWidth(82)
-        size_lay.addWidget(QLabel("最小")); size_lay.addWidget(self.reletter_min_font)
-        size_lay.addWidget(QLabel("最大")); size_lay.addWidget(self.reletter_max_font)
-        size_lay.addSpacing(6); size_lay.addWidget(QLabel("行距")); size_lay.addWidget(self.reletter_line_spacing)
-        size_lay.addStretch(1)
-        layout_grid.addWidget(QLabel("字号"), 2, 0); layout_grid.addWidget(size_box, 2, 1)
-        layout_grid.addWidget(self.reletter_koharu_flow_cells, 3, 0, 1, 2)
-        layout_grid.setColumnStretch(1, 1)
-        rbl.addLayout(layout_grid)
-        self.reletter_section = CompactSection("OCR重排 · 字体与排版", "字体、断句、字号与行距 · 低频设置默认收起", expanded=False)
-        self.reletter_section.content_layout.addWidget(reletter_box)
-        mode.layout.addWidget(self.reletter_section)
+        self.mtu_section = QFrame()
+        mtu_layout = QVBoxLayout(self.mtu_section)
+        mtu_layout.setContentsMargins(0, 0, 0, 0)
+        mtu_layout.setSpacing(6)
+        mtu_install_row = QHBoxLayout(); mtu_install_row.setContentsMargins(0, 0, 0, 0)
+        self.mtu_dir = QLineEdit()
+        self.mtu_dir.setPlaceholderText("")
+        self.mtu_dir.setText("")
+        self.mtu_dir.setToolTip("字体、字号和修复模型使用该 MTU 安装的配置。")
+        self.mtu_dir.textChanged.connect(self._set_mtu_directory)
+        mtu_pick = QPushButton("选择 MTU")
+        mtu_pick.clicked.connect(self._pick_mtu_directory)
+        mtu_install_row.addWidget(self.mtu_dir, 1)
+        mtu_install_row.addWidget(mtu_pick)
+        mtu_layout.addLayout(mtu_install_row)
+        direction_row = QHBoxLayout()
+        direction_row.addWidget(QLabel("排版方向"))
+        self.mtu_direction = QComboBox()
+        for label, key in [("沿用 MTU 配置", "profile"), ("自动识别", "auto"), ("强制竖排", "vertical"), ("强制横排", "horizontal")]:
+            self.mtu_direction.addItem(label, key)
+        self.mtu_direction.setCurrentIndex(max(0, self.mtu_direction.findData("profile")))
+        self.mtu_direction.setToolTip("对原生 MTU 替换生效；默认保持旧项目配置。混合排版请在工作台选择 MTU 候选。")
+        direction_row.addWidget(self.mtu_direction, 1)
+        mtu_layout.addLayout(direction_row)
+        candidate_button = QPushButton("Koharu＋LaMa＋MTU 混合模式（单页候选）")
+        candidate_button.clicked.connect(lambda: self.window.workbench._open_mtu_candidate())
+        mtu_layout.addWidget(candidate_button)
+        self.mtu_direction.currentIndexChanged.connect(self._set_mtu_direction)
+        mtu_font_row = QHBoxLayout(); mtu_font_row.setContentsMargins(0, 0, 0, 0); mtu_font_row.setSpacing(6)
+        mtu_font_label = QLabel("替换字体")
+        mtu_font_label.setFixedWidth(58)
+        self.mtu_font = QComboBox()
+        self.mtu_font.setToolTip("选择的字体会覆盖 MTU 配置中的字体；留空则沿用 MTU 配置。")
+        self._mtu_preview_font_ids: dict[str, int] = {}
+        self.mtu_font.addItem("沿用 MTU 配置", "")
+        for frow in discover_fonts(limit=300):
+            font_path = str(frow.get("path") or "")
+            if font_path and font_supports_chinese(font_path):
+                font_name = str(frow.get("name") or Path(font_path).stem)
+                self.mtu_font.addItem(_mtu_font_display_name(font_path, font_name), font_path)
+        self.mtu_font_import = QPushButton("导入字体")
+        self.mtu_font_import.setObjectName("compactAction")
+        self.mtu_font_import.clicked.connect(self._import_mtu_font)
+        self.mtu_font_refresh = QPushButton("刷新")
+        self.mtu_font_refresh.setObjectName("compactAction")
+        self.mtu_font_refresh.setMaximumWidth(56)
+        self.mtu_font_refresh.clicked.connect(lambda: self._refresh_mtu_font_catalog(force=True))
+        mtu_font_row.addWidget(mtu_font_label)
+        mtu_font_row.addWidget(self.mtu_font, 1)
+        mtu_font_row.addWidget(self.mtu_font_import)
+        mtu_font_row.addWidget(self.mtu_font_refresh)
+        mtu_layout.addLayout(mtu_font_row)
+        self.mtu_font_preview = QLabel("中文预览：汉字你好，漫画替换")
+        self.mtu_font_preview.setObjectName("mtuFontPreview")
+        self.mtu_font_preview.setContentsMargins(4, 3, 4, 3)
+        self.mtu_font_preview.setWordWrap(True)
+        self.mtu_font_preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.mtu_font_preview.setToolTip("预览当前所选字体能否正常显示中文；运行替换时会使用该字体。")
+        mtu_layout.addWidget(self.mtu_font_preview)
+        self.mtu_section.hide()
+        mode.layout.addWidget(self.mtu_section)
         self.transparent_backend = QComboBox()
         for label, value in [
             ("后备检测 · 自动", "auto"), ("仅 Koharu Layout", "koharu_layout"), ("后备 · MangaLens", "mangalens"),
@@ -550,7 +577,8 @@ class ProjectPage(QWidget):
             ("后备 · RT-DETR-v2", "rtdetr_v2"), ("后备 · SAM2", "sam2"),
         ]: self.transparent_backend.addItem(label, value)
         self.transparent_clear_mode = QComboBox()
-        self.transparent_clear_mode.addItem("混合：白色封闭框整区透明 / 彩色效果仅文字（推荐）", "hybrid")
+        self.transparent_clear_mode.addItem("仅透出中文版文字（推荐；日文残字可先用 LaMa 手动清理）", "cn_glyph_only")
+        self.transparent_clear_mode.addItem("旧版混合：封闭白气泡整区 / 彩色文字", "hybrid")
         self.transparent_clear_mode.addItem("封闭白气泡/文本框整区透明（开放文字仍只透明文字）", "full_bubble")
         self.transparent_clear_mode.addItem("全页仅文字墨迹透明（最保守）", "text_only")
         self.transparent_protect_border = QCheckBox("透明洞保护气泡边框")
@@ -561,15 +589,12 @@ class ProjectPage(QWidget):
         self.transparent_verify_text_presence = QCheckBox("候选区必须验证 TARGET 文字存在（推荐）")
         self.transparent_verify_text_presence.setChecked(bool(getattr(self.window.state.config.transparent_bubble_reveal, "verify_target_text_presence", True)))
         self.transparent_verify_text_presence.setToolTip("对整页对齐模式的所有候选区做第二层 TARGET 文字存在验证，尽量过滤头发高光、汗滴、阴影碎块等假阳性。")
-        self.transparent_ocr_text_presence = QCheckBox("OCR 二次确认候选区确实有文字（可选）")
-        self.transparent_ocr_text_presence.setChecked(bool(getattr(self.window.state.config.transparent_bubble_reveal, "target_text_presence_ocr_enabled", False)))
-        self.transparent_ocr_text_presence.setToolTip("只把当前 TARGET OCR 当作“有没有文字”的验证器，不参与翻译或重排。开启后可进一步过滤头发、高光、汗滴、线稿碎块等视觉假阳性；OCR 不可用时默认回退到 TARGET 文字结构验证。")
         self.transparent_restore_source_evidence = QCheckBox("恢复 SOURCE 翻译证据 gate（更保守）")
         self.transparent_restore_source_evidence.setChecked(bool(getattr(self.window.state.config.transparent_bubble_reveal, "require_source_translation_evidence", False)))
         self.transparent_restore_source_evidence.setToolTip("开启后，候选区除了 TARGET 几何/文字存在验证外，还必须满足 SOURCE↔TARGET 的翻译差异证据才会被替换。适合压制章节标题、无翻译开放字等真文本假候选。")
         self.transparent_expand = QSpinBox(); self.transparent_expand.setRange(0, 12); self.transparent_expand.setSuffix(" px"); self.transparent_expand.setValue(2)
         self.transparent_feather = QSpinBox(); self.transparent_feather.setRange(0, 8); self.transparent_feather.setSuffix(" px"); self.transparent_feather.setValue(1)
-        self.transparent_widgets = [self.transparent_backend, self.transparent_clear_mode, self.transparent_protect_border, self.transparent_suppress_page_furniture, self.transparent_verify_text_presence, self.transparent_ocr_text_presence, self.transparent_restore_source_evidence, self.transparent_expand, self.transparent_feather]
+        self.transparent_widgets = [self.transparent_backend, self.transparent_clear_mode, self.transparent_protect_border, self.transparent_suppress_page_furniture, self.transparent_verify_text_presence, self.transparent_restore_source_evidence, self.transparent_expand, self.transparent_feather]
         # Renderer-specific controls must disappear completely outside their
         # renderer.  Earlier builds merely disabled these widgets while their
         # QFormLayout labels and long combo boxes still consumed geometry, which
@@ -583,8 +608,7 @@ class ProjectPage(QWidget):
         tbl.addWidget(self.transparent_protect_border, 3, 0, 1, 4)
         tbl.addWidget(self.transparent_suppress_page_furniture, 4, 0, 1, 4)
         tbl.addWidget(self.transparent_verify_text_presence, 5, 0, 1, 4)
-        tbl.addWidget(self.transparent_ocr_text_presence, 6, 0, 1, 4)
-        tbl.addWidget(self.transparent_restore_source_evidence, 7, 0, 1, 4)
+        tbl.addWidget(self.transparent_restore_source_evidence, 6, 0, 1, 4)
         tbl.setColumnStretch(1, 1); tbl.setColumnStretch(3, 1)
         self.transparent_section = CompactSection("整页对齐透明显中文 · 设置", "独立透明 Reveal：TARGET RGBA 上层透明，下层为整页对齐 SOURCE；不调用挖孔模式", expanded=False)
         self.transparent_section.content_layout.addWidget(self.transparent_box)
@@ -596,9 +620,7 @@ class ProjectPage(QWidget):
         self.semantic_enabled = QCheckBox("启用漫画语义版面分析")
         self.semantic_enabled.setChecked(bool(getattr(self.window.state.config.semantic, "enabled", False)))
         self.semantic_backend = QComboBox()
-        self.semantic_backend.addItem("自动：PP-DocLayoutV3 → 内置回退", "auto")
-        self.semantic_backend.addItem("PP-DocLayoutV3", "pp_doclayout_v3")
-        self.semantic_backend.addItem("内置 Manga Layout 回退", "heuristic")
+        self.semantic_backend.addItem("内置 Manga Layout", "heuristic")
         self.semantic_strategy = QComboBox()
         self.semantic_strategy.addItem("自动：页码/页眉忽略，正文处理", "auto")
         self.semantic_strategy.addItem("严格：低置信全部复核", "strict")
@@ -648,6 +670,35 @@ class ProjectPage(QWidget):
         self.direct_contract_axis_lock = QCheckBox("最终中文贴图方向锁定 · 不翻转 / 不额外旋转 / 不局部漂移")
         for _w in (self.direct_contract_source_top, self.direct_contract_borderless, self.direct_contract_clear_target, self.direct_contract_axis_lock):
             _w.setChecked(True); _w.setEnabled(False); dcl.addWidget(_w)
+        self.smart_direct_enabled = QCheckBox("智能 Direct · 复杂文字使用 LaMa 独立字层")
+        self.smart_direct_enabled.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_enabled",True)))
+        self.smart_direct_enabled.setToolTip("默认启用：白底气泡/文本框仍沿用原 Direct；开放文字才在真实 LaMa 清日文底图后回贴独立字层。关闭可回到传统 Direct。")
+        dcl.addWidget(self.smart_direct_enabled)
+        self.smart_direct_strong_core = QCheckBox("复杂字保留旧 R40 实黑强化（可选）")
+        self.smart_direct_strong_core.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_strong_core",False)))
+        self.smart_direct_strong_core.setToolTip("默认关闭：R42恢复漏掉的真实细笔和适度对比；开启恢复 R40 实黑强化，不影响白底气泡、原清底蒙版或其它模式。")
+        self.smart_direct_strong_core.setEnabled(self.smart_direct_enabled.isChecked())
+        self.smart_direct_enabled.toggled.connect(self.smart_direct_strong_core.setEnabled)
+        dcl.addWidget(self.smart_direct_strong_core)
+        self.smart_direct_legacy_gray=QCheckBox("复杂字使用旧 R41 原灰阶（可选）")
+        self.smart_direct_legacy_gray.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_legacy_gray",False)) and not self.smart_direct_strong_core.isChecked())
+        self.smart_direct_legacy_gray.setEnabled(self.smart_direct_enabled.isChecked())
+        self.smart_direct_legacy_gray.setToolTip("两项都不勾选即 R42：从已核验原汉化字形恢复真实漏掉的细笔，并保持适度对比，不填孔洞。旧 R41 仅保真灰阶，可能仍有旧漏笔。")
+        self.smart_direct_enabled.toggled.connect(self.smart_direct_legacy_gray.setEnabled)
+        self.smart_direct_strong_core.toggled.connect(lambda checked: self.smart_direct_legacy_gray.setChecked(False) if checked else None)
+        self.smart_direct_legacy_gray.toggled.connect(lambda checked: self.smart_direct_strong_core.setChecked(False) if checked else None)
+        dcl.addWidget(self.smart_direct_legacy_gray)
+        self.smart_direct_pixel_faithful=QCheckBox("原像素保真 Direct（可选，不改变默认）")
+        self.smart_direct_pixel_faithful.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_pixel_faithful",False)))
+        self.smart_direct_pixel_faithful.setEnabled(self.smart_direct_enabled.isChecked())
+        self.smart_direct_pixel_faithful.setToolTip("按真实字形范围直接覆盖原配准汉化RGB；仅复杂残留区使用真实LaMa，白底仅可靠漏贴或切边时局部补贴。原R42仍是默认。")
+        self.smart_direct_enabled.toggled.connect(self.smart_direct_pixel_faithful.setEnabled)
+        self.smart_direct_pixel_faithful.toggled.connect(lambda checked: self.smart_direct_strong_core.setChecked(False) if checked else None)
+        self.smart_direct_pixel_faithful.toggled.connect(lambda checked: self.smart_direct_legacy_gray.setChecked(False) if checked else None)
+        self.smart_direct_strong_core.toggled.connect(lambda checked: self.smart_direct_pixel_faithful.setChecked(False) if checked else None)
+        self.smart_direct_legacy_gray.toggled.connect(lambda checked: self.smart_direct_pixel_faithful.setChecked(False) if checked else None)
+        dcl.addWidget(self.smart_direct_pixel_faithful)
+
         dcn = QLabel("以上 4 项属于 Direct 默认合同；除非明确修改 Direct 模式，否则不得改变。")
         dcn.setObjectName("quiet"); dcn.setWordWrap(True); dcl.addWidget(dcn)
         self.direct_contract_section = CompactSection("Direct 流程说明", "SOURCE 中文上层 · TARGET 边框权威 · 方向锁定", expanded=False)
@@ -658,9 +709,9 @@ class ProjectPage(QWidget):
         dql = QVBoxLayout(self.direct_clarity_box); dql.setContentsMargins(9,8,9,8); dql.setSpacing(5)
         dqt = QLabel("白气泡中文清晰增强"); dqt.setStyleSheet("font-weight:650;"); dql.addWidget(dqt)
         self.direct_white_clarity_enabled = QCheckBox("启用漂白清底 + 中文文字掩膜清晰化")
-        self.direct_white_clarity_enabled.setToolTip("参考夸克类净页思路：对白气泡区域先漂白清底、去灰底、压噪点，再保留 SOURCE 中文黑字。对白气泡场景下的 Direct / 精准蒙版 / 精准蒙版+OCR 生效：先漂白清底、去灰底、压噪点，再保留 SOURCE 中文黑字；彩页与非白气泡仍走原有安全路径。")
+        self.direct_white_clarity_enabled.setToolTip("用于直接贴图和精准蒙版的白底气泡。清理灰底与噪点，保留 SOURCE 中文黑字。")
         dql.addWidget(self.direct_white_clarity_enabled)
-        dqh = QLabel("用于 Direct / 精准蒙版 / 精准蒙版+OCR 的白气泡。精准蒙版与精准蒙版+OCR 默认关闭；关闭时保留对齐后的 SOURCE 中文字形，不再进入锐化 / photo-crisp / ink 重建。")
+        dqh = QLabel("用于直接贴图和精准蒙版的白底气泡。精准蒙版默认关闭，保留对齐后的 SOURCE 中文字形。")
         dqh.setObjectName("quiet"); dqh.setWordWrap(True); dql.addWidget(dqh)
         self.direct_clarity_summary = QLabel("")
         self.direct_clarity_summary.setObjectName("hint"); self.direct_clarity_summary.setWordWrap(True); dql.addWidget(self.direct_clarity_summary)
@@ -691,19 +742,6 @@ class ProjectPage(QWidget):
         self.direct_clarity_section.content_layout.addWidget(self.direct_clarity_box)
         mode.layout.addWidget(self.direct_clarity_section)
 
-        self.hybrid_ocr_contract_box = QFrame(); self.hybrid_ocr_contract_box.setObjectName("cardBlue")
-        hol = QVBoxLayout(self.hybrid_ocr_contract_box); hol.setContentsMargins(9,8,9,8); hol.setSpacing(4)
-        hot = QLabel("精准蒙版+OCR · OCR 固定合同"); hot.setStyleSheet("font-weight:650;"); hol.addWidget(hot)
-        self.hybrid_ocr_mask_claim = QCheckBox("有任何精准蒙版候选 → 禁止自动 OCR")
-        self.hybrid_ocr_uncovered_only = QCheckBox("完全无蒙版覆盖 → 才允许自动 OCR")
-        self.hybrid_ocr_manual_force = QCheckBox("人工 OCR 框选 → 按用户要求强制 OCR")
-        for _w in (self.hybrid_ocr_mask_claim, self.hybrid_ocr_uncovered_only, self.hybrid_ocr_manual_force):
-            _w.setChecked(True); _w.setEnabled(False); hol.addWidget(_w)
-        hon = QLabel("蒙版结果即使进入 REVIEW 或回滚 TARGET，也仍然拥有该区域；系统不会擅自用 OCR 覆盖。需要 OCR 时可在人工 OCR 编辑器中手动框选。")
-        hon.setObjectName("quiet"); hon.setWordWrap(True); hol.addWidget(hon)
-        self.hybrid_ocr_contract_section = CompactSection("精准蒙版+OCR · OCR 合同", "有蒙版不自动 OCR · 无蒙版才 OCR · 人工框选强制", expanded=False)
-        self.hybrid_ocr_contract_section.content_layout.addWidget(self.hybrid_ocr_contract_box)
-        mode.layout.addWidget(self.hybrid_ocr_contract_section)
 
         self.diff_check = QCheckBox("优先使用成对差异提取中文气泡/文本框"); self.diff_check.setChecked(True)
         self.exact_check = QCheckBox("同源页面启用像素级精确覆盖"); self.exact_check.setChecked(True)
@@ -782,7 +820,7 @@ class ProjectPage(QWidget):
         # Kept as an internal compatibility widget for older saved UI state, but
         # batch semantics are now explicit buttons instead of a confusing toggle.
         self.resume_check = QCheckBox("断点续跑 / 跳过已完成页面"); self.resume_check.setChecked(True); self.resume_check.setVisible(False)
-        self.cache_check = QCheckBox("复用配准、OCR 与气泡缓存"); self.cache_check.setChecked(True)
+        self.cache_check = QCheckBox("复用配准与气泡缓存"); self.cache_check.setChecked(True)
         self.run_page = QPushButton("处理当前页")
         self.run_book = QPushButton("从头处理整本")
         self.continue_book = QPushButton("继续处理整本")
@@ -818,7 +856,12 @@ class ProjectPage(QWidget):
         # This prevents migration/actions cards from being stretched into large
         # blank boxes when the inspector is collapsed or a renderer has few options.
         right_col.addWidget(self.detail_card, 1)
-        root.addLayout(right_col, 1)
+        self.right_scroll = QScrollArea()
+        self.right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.right_scroll.setWidgetResizable(True)
+        self.right_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.right_scroll.setWidget(right_panel)
+        root.addWidget(self.right_scroll, 1)
 
         self.source.button.clicked.connect(lambda: self.window.choose_directory("source")); self.target.button.clicked.connect(lambda: self.window.choose_directory("target")); self.output.button.clicked.connect(lambda: self.window.choose_directory("output"))
         self.pair_btn.clicked.connect(self.window.auto_pair); self.restore_btn.clicked.connect(self.window.restore_existing_results); self.refresh_btn.clicked.connect(self._force_thumbnail_refresh)
@@ -833,19 +876,20 @@ class ProjectPage(QWidget):
         self.detail_target_btn.clicked.connect(lambda: self._set_detail_side("target")); self.detail_source_btn.clicked.connect(lambda: self._set_detail_side("source"))
         self.open_preview_btn.clicked.connect(lambda: self.open_preview(self.window.state.selected_index)); self.go_workbench_btn.clicked.connect(self._go_workbench)
         self.mode.currentIndexChanged.connect(self._on_mode_changed); self.show_experimental.toggled.connect(self._set_experimental_visible); self.diff_check.toggled.connect(self._sync_config); self.exact_check.toggled.connect(self._sync_config)
+        self.smart_direct_enabled.toggled.connect(self._sync_config)
+        self.smart_direct_strong_core.toggled.connect(self._sync_config)
+        self.smart_direct_legacy_gray.toggled.connect(self._sync_config)
+        self.smart_direct_pixel_faithful.toggled.connect(self._sync_config)
         self.direct_white_clarity_enabled.toggled.connect(self._sync_config); self.direct_white_clarity_enabled.toggled.connect(self._update_direct_clarity_controls)
         self.direct_white_clarity_alpha_gamma.valueChanged.connect(self._sync_config); self.direct_white_clarity_black_boost.valueChanged.connect(self._sync_config); self.direct_white_clarity_pure_white_floor.valueChanged.connect(self._sync_config); self.direct_white_clarity_min_text_pixels.valueChanged.connect(self._sync_config)
-        self.reletter_font.textChanged.connect(self._sync_config); self.reletter_font.editingFinished.connect(self._persist_reletter_font_expression); self.reletter_min_font.valueChanged.connect(self._sync_config); self.reletter_max_font.valueChanged.connect(self._sync_config); self.reletter_line_spacing.valueChanged.connect(self._sync_config); self.reletter_break_mode.currentIndexChanged.connect(self._sync_config); self.reletter_layout_mode.currentIndexChanged.connect(self._sync_config); self.reletter_koharu_flow_cells.toggled.connect(self._sync_config)
-        self.reletter_font_pick.clicked.connect(self._pick_reletter_font); self.reletter_font_default.clicked.connect(self._clear_reletter_font)
-        self.reletter_font_preset.currentIndexChanged.connect(self._apply_reletter_font_preset)
-        self.reletter_font_refresh.clicked.connect(lambda: self._refresh_reletter_font_catalog(force=True))
-        self.reletter_font_catalog.currentIndexChanged.connect(self._apply_reletter_catalog_font)
-        self.transparent_backend.currentIndexChanged.connect(self._sync_config); self.transparent_clear_mode.currentIndexChanged.connect(self._sync_config); self.transparent_protect_border.toggled.connect(self._sync_config); self.transparent_suppress_page_furniture.toggled.connect(self._sync_config); self.transparent_verify_text_presence.toggled.connect(self._sync_config); self.transparent_ocr_text_presence.toggled.connect(self._sync_config); self.transparent_restore_source_evidence.toggled.connect(self._sync_config); self.transparent_expand.valueChanged.connect(self._sync_config); self.transparent_feather.valueChanged.connect(self._sync_config)
+        self.mtu_font.currentIndexChanged.connect(self._set_mtu_font)
+        self.transparent_backend.currentIndexChanged.connect(self._sync_config); self.transparent_clear_mode.currentIndexChanged.connect(self._sync_config); self.transparent_protect_border.toggled.connect(self._sync_config); self.transparent_suppress_page_furniture.toggled.connect(self._sync_config); self.transparent_verify_text_presence.toggled.connect(self._sync_config); self.transparent_restore_source_evidence.toggled.connect(self._sync_config); self.transparent_expand.valueChanged.connect(self._sync_config); self.transparent_feather.valueChanged.connect(self._sync_config)
         self.semantic_enabled.toggled.connect(self._sync_config); self.semantic_backend.currentIndexChanged.connect(self._sync_config); self.semantic_strategy.currentIndexChanged.connect(self._sync_config); self.semantic_apply_reveal.toggled.connect(self._sync_config); self.semantic_save_overlay.toggled.connect(self._sync_config)
         self.prefer_name_pair.toggled.connect(self._sync_config); self.prefer_order_pair.toggled.connect(self._sync_config); self.remake_pair_verify.toggled.connect(self._sync_config)
         self.run_page.clicked.connect(self.window.run_current_page); self.run_book.clicked.connect(self.window.run_book); self.continue_book.clicked.connect(self.window.continue_book); self.cancel.clicked.connect(self.window.cancel_worker)
         self.cache_check.toggled.connect(self._sync_config)
         self._update_mode_specific_controls()
+        self._update_mtu_font_preview()
         self._update_direct_status()
         self._update_direct_result_status()
         self.apply_type.clicked.connect(self._apply_selected_type); self.reset_type.clicked.connect(self._reset_selected_type)
@@ -994,6 +1038,17 @@ class ProjectPage(QWidget):
         strategy = str(summary.get("strategy", "") or "direct_borderless_overlay")
         reason = str(summary.get("reason", "") or "")
         missing = list(summary.get("missing_files", []) or [])
+        smart=(summary.get("payload",{}).get("diagnostics",{}) or {}).get("smart_direct_r40")
+        if not isinstance(smart,dict):
+            smart=(getattr(ws,"meta",{}) or {}).get("direct_smart_r40",{})
+        if isinstance(smart,dict) and smart:
+            n=int(smart.get("applied",0) or 0);pending=len(smart.get("pending",{}) or {})
+            msg=f"智能 Direct：白底原样 · 复杂字层 {n} 框 · {pending} 框待查"
+            if smart.get("real_inference"):msg+=" · 真实 LaMa"
+            if smart.get("reason"):msg+=" · "+str(smart["reason"])
+            self.direct_result_status.setText(msg)
+            self.direct_result_status.setStyleSheet(self._tone_style("orange" if pending or smart.get("model_error") or not n else "green"))
+            return
         if used and accepted and not missing:
             self.direct_result_status.setText(f"当前页 Direct 结果：已真正执行主链路 · {strategy} · 应用 {applied} 个区域 / 记录 {region_count} 个区域 · 3 项核心产物完整。")
             self.direct_result_status.setStyleSheet(self._tone_style("green"))
@@ -1009,7 +1064,7 @@ class ProjectPage(QWidget):
         active = current == "aligned_overlay_reveal"
         self.experimental_status.setVisible(active)
         if not active:
-            self.mode.setToolTip("当前迁移方式")
+            self.mode.setToolTip("复用已配准的中日页面，在独立复核页合成。" if current == TEXT_LAYER_REPLACE else "当前迁移方式")
             return
         self.experimental_status.setText("整页独立模式：下一次处理将执行 aligned_overlay_reveal，按 TARGET 气泡开孔显示整页配准后的中文下层；不会调用 Transparent Reveal。")
         self.experimental_status.setStyleSheet(self._tone_style("green"))
@@ -1092,12 +1147,14 @@ class ProjectPage(QWidget):
     def _mode_summary_text(self, mode: str) -> str:
         summaries = {
             "direct_patch": "直接贴图 · SOURCE 中文在上、TARGET 日文在下 · 只写受控内层，TARGET 边框保持权威",
+            "mr_compat_direct": "MR 原像素直覆 · 整页独立 · 本机 Koharu + MR 完整替换蒙版 · 不调用旧 Direct 或 LaMa",
             "mask_replace": "精准蒙版 · 只在气泡/文本框的安全蒙版内迁移 SOURCE 中文，背景和结构由 TARGET 保留",
-            "hybrid": "精准蒙版+OCR · 有任何蒙版候选就不自动 OCR；仅无蒙版区域或人工框选才使用 OCR",
+            "mtu_replace": "MTU 替换翻译 · 从已配准的中文版取文，自动清除日文、修补背景并排版",
             "aligned_overlay_reveal": "整页对齐挖孔显中文 · 上层 TARGET 裁掉气泡/文本框，显示下层整页对齐 SOURCE",
-            "reletter": "OCR重排 · OCR 识别后重新排字；字体、断句和字号集中在下方折叠设置",
-            "transparent_bubble_reveal": "整页对齐透明显中文 · TARGET 为独立 RGBA 上层，透明区域显示整页对齐 SOURCE 下层；不调用挖孔 renderer",
+            "transparent_bubble_reveal": "整页对齐透明显中文 · 默认仅显中文笔画，不清原日文。请先清字，否则可能中日文叠字。",
         }
+        if mode == TEXT_LAYER_REPLACE:
+            return "导入已配准的中日双页，只移植中文字形；可先预览、调整区域，再独立保存。不会覆盖其它替换模式结果。"
         return summaries.get(str(mode or ""), compact_mode_ui_label(str(mode or "direct_patch")))
 
     def _reorder_mode_sections(self, mode: str) -> None:
@@ -1107,21 +1164,21 @@ class ProjectPage(QWidget):
         sections = [
             getattr(self, "direct_clarity_section", None),
             getattr(self, "direct_contract_section", None),
-            getattr(self, "hybrid_ocr_contract_section", None),
-            getattr(self, "reletter_section", None),
             getattr(self, "transparent_section", None),
             getattr(self, "semantic_section", None),
+            self.mtu_section,
         ]
         for section in sections:
             if section is not None:
                 layout.removeWidget(section)
         order = {
             "direct_patch": ["direct_clarity_section", "direct_contract_section", "semantic_section"],
+            "mr_compat_direct": [],
             "mask_replace": ["direct_clarity_section", "semantic_section"],
-            "hybrid": ["direct_clarity_section", "hybrid_ocr_contract_section", "reletter_section", "semantic_section"],
-            "reletter": ["reletter_section", "semantic_section"],
+            "mtu_replace": ["mtu_section", "semantic_section"],
             "aligned_overlay_reveal": ["semantic_section"],
             "transparent_bubble_reveal": ["transparent_section", "semantic_section"],
+            TEXT_LAYER_REPLACE: [],
         }.get(mode, ["semantic_section"])
         insert_at = 3  # mode selector + summary + compact core switches
         for name in order:
@@ -1135,11 +1192,12 @@ class ProjectPage(QWidget):
         mode = str(self.mode.currentData() or "direct_patch") if hasattr(self, "mode") else "direct_patch"
         if hasattr(self, "mode_summary"):
             self.mode_summary.setText(self._mode_summary_text(mode))
+        self.mtu_section.setVisible(False)
 
         # High-frequency rules: hidden when they do not apply instead of leaving
         # disabled rows that consume vertical space.
-        diff_visible = mode in {"mask_replace", "hybrid", "reletter"}
-        exact_visible = mode in {"direct_patch", "mask_replace", "hybrid"}
+        diff_visible = mode == "mask_replace"
+        exact_visible = mode in {"direct_patch", "mask_replace"}
         if hasattr(self, "diff_check"):
             self.diff_check.setVisible(diff_visible); self.diff_check.setEnabled(diff_visible)
         if hasattr(self, "exact_check"):
@@ -1147,19 +1205,12 @@ class ProjectPage(QWidget):
         if hasattr(self, "mode_core_box"):
             self.mode_core_box.setVisible(diff_visible or exact_visible)
 
-        reletter_active = mode in {"reletter", "hybrid"}
-        if hasattr(self, "reletter_section"):
-            self.reletter_section.setVisible(reletter_active)
         if hasattr(self, "direct_contract_section"):
             self.direct_contract_section.setVisible(mode == "direct_patch")
-        clarity_active = mode in {"direct_patch", "mask_replace", "hybrid"}
+        clarity_active = mode in {"direct_patch", "mask_replace"}
         if hasattr(self, "direct_clarity_section"):
             self.direct_clarity_section.setVisible(clarity_active)
             self._update_direct_clarity_controls()
-        if hasattr(self, "hybrid_ocr_contract_section"):
-            self.hybrid_ocr_contract_section.setVisible(mode == "hybrid")
-        if hasattr(self, "hybrid_ocr_contract_box"):
-            self.hybrid_ocr_contract_box.setVisible(mode == "hybrid")
         transparent_active = mode == "transparent_bubble_reveal"
         if hasattr(self, "transparent_section"):
             self.transparent_section.setVisible(transparent_active)
@@ -1168,11 +1219,16 @@ class ProjectPage(QWidget):
         # Semantic analysis remains accessible as a collapsed advanced section;
         # it does not occupy the screen unless explicitly opened.
         if hasattr(self, "semantic_section"):
-            self.semantic_section.setVisible(True)
+            self.semantic_section.setVisible(mode not in {TEXT_LAYER_REPLACE, "mr_compat_direct"})
 
+        if hasattr(self, "run_page"):
+            text_layer = mode == TEXT_LAYER_REPLACE
+            self.run_page.setText("复核当前页" if text_layer else "处理当前页")
+            self.run_book.setText("载入整本待复核" if text_layer else "从头处理整本")
+            self.continue_book.setText("继续图层复核" if text_layer else "继续处理整本")
         self._reorder_mode_sections(mode)
         if hasattr(self.window, "models") and hasattr(self.window.models, "apply_transfer_mode_ocr_lock"):
-            self.window.models.apply_transfer_mode_ocr_lock(mode)
+            self.window.models.apply_transfer_mode_ocr_lock("direct_patch" if mode=="mr_compat_direct" else mode)
         if hasattr(self, "mode_card"):
             self.mode_card.updateGeometry()
         if hasattr(self, "actions_card"):
@@ -1181,7 +1237,7 @@ class ProjectPage(QWidget):
             self.detail_card.updateGeometry()
 
     def _update_direct_clarity_controls(self):
-        active = str(self.mode.currentData() or "direct_patch") in {"direct_patch", "mask_replace", "hybrid"}
+        active = str(self.mode.currentData() or "direct_patch") in {"direct_patch", "mask_replace"}
         enabled = bool(self.direct_white_clarity_enabled.isChecked()) if hasattr(self, "direct_white_clarity_enabled") else False
         for widget in (
             getattr(self, "direct_white_clarity_alpha_gamma", None),
@@ -1193,7 +1249,7 @@ class ProjectPage(QWidget):
                 widget.setEnabled(active and enabled)
         if hasattr(self, "direct_clarity_summary"):
             if not active:
-                self.direct_clarity_summary.setText("当前仅在 Direct / 精准蒙版 / 精准蒙版+OCR 模式下可用。")
+                self.direct_clarity_summary.setText("用于直接贴图和精准蒙版。")
             elif enabled:
                 detail = (
                     f"字边 {self.direct_white_clarity_alpha_gamma.value():.2f} · "
@@ -1208,58 +1264,25 @@ class ProjectPage(QWidget):
                 if hasattr(self, "direct_clarity_section"):
                     self.direct_clarity_section.setSummary("已关闭 · 沿用当前模式原始 SOURCE 像素")
 
-    def _refresh_reletter_font_catalog(self, *, force: bool = False):
-        if not hasattr(self,"reletter_font_catalog"):
-            return
-        current=self.reletter_font.text().strip()
-        self.reletter_font_catalog.blockSignals(True)
-        self.reletter_font_catalog.clear(); self.reletter_font_catalog.addItem("自动扫描字体库", "")
-        for frow in discover_fonts(limit=160, force=force):
-            self.reletter_font_catalog.addItem(str(frow.get("name") or Path(frow.get("path","")).stem), str(frow.get("path") or ""))
-        self.reletter_font_catalog.blockSignals(False)
-        if current:
-            idx=self.reletter_font_catalog.findData(current)
-            if idx>=0: self.reletter_font_catalog.setCurrentIndex(idx)
-
-    def _apply_reletter_catalog_font(self):
-        if not hasattr(self,"reletter_font_catalog"):
-            return
-        path=str(self.reletter_font_catalog.currentData() or "")
-        if path:
-            self.reletter_font.setText(path)
-            if hasattr(self,"reletter_font_preset"):
-                idx=self.reletter_font_preset.findData("custom")
-                if idx>=0: self.reletter_font_preset.setCurrentIndex(idx)
-
-    def _apply_reletter_font_preset(self):
-        if not hasattr(self, "reletter_font_preset"):
-            return
-        value = str(self.reletter_font_preset.currentData() or "custom")
-        if value != "custom":
-            self.reletter_font.setText(value)
-
     def _mode_candidate_config(self, mode: str):
         cfg = self.window.state.config
         if mode == "direct_patch": return cfg.direct_patch
         if mode == "mask_replace": return cfg.mask_replace
-        if mode == "hybrid": return cfg.hybrid.mask
-        if mode == "reletter": return cfg.reletter.candidates
-        return None
-
-    def _mode_lettering_config(self, mode: str):
-        cfg = self.window.state.config
-        if mode == "hybrid": return cfg.hybrid.lettering
-        if mode == "reletter": return cfg.reletter.lettering
         return None
 
     def _save_mode_specific_ui(self, mode: str):
         candidate = self._mode_candidate_config(mode)
+        if mode == "direct_patch":
+            self.window.state.config.direct_patch.smart_direct_enabled = bool(self.smart_direct_enabled.isChecked())
+            self.window.state.config.direct_patch.smart_direct_strong_core = bool(self.smart_direct_strong_core.isChecked())
+            self.window.state.config.direct_patch.smart_direct_legacy_gray = bool(self.smart_direct_legacy_gray.isChecked()) and not self.smart_direct_strong_core.isChecked()
+            self.window.state.config.direct_patch.smart_direct_pixel_faithful = bool(self.smart_direct_pixel_faithful.isChecked())
         if candidate is not None:
-            if hasattr(candidate, "paired_diff_enabled") and mode in {"direct_patch", "mask_replace", "hybrid", "reletter"}:
+            if hasattr(candidate, "paired_diff_enabled") and mode in {"direct_patch", "mask_replace"}:
                 candidate.paired_diff_enabled = bool(self.diff_check.isChecked())
-            if hasattr(candidate, "exact_identity_copy") and mode in {"direct_patch", "mask_replace", "hybrid"}:
+            if hasattr(candidate, "exact_identity_copy") and mode in {"direct_patch", "mask_replace"}:
                 candidate.exact_identity_copy = bool(self.exact_check.isChecked())
-            if mode in {"direct_patch", "mask_replace", "hybrid"}:
+            if mode in {"direct_patch", "mask_replace"}:
                 if hasattr(candidate, "direct_white_clarity_enhance_enabled"):
                     candidate.direct_white_clarity_enhance_enabled = bool(self.direct_white_clarity_enabled.isChecked())
                 if hasattr(candidate, "direct_white_clarity_alpha_gamma"):
@@ -1270,44 +1293,47 @@ class ProjectPage(QWidget):
                     candidate.direct_white_clarity_pure_white_floor = int(self.direct_white_clarity_pure_white_floor.value())
                 if hasattr(candidate, "direct_white_clarity_min_text_pixels"):
                     candidate.direct_white_clarity_min_text_pixels = int(self.direct_white_clarity_min_text_pixels.value())
-        lettering = self._mode_lettering_config(mode)
-        if lettering is not None:
-            lettering.font_path = (self.reletter_font.text().strip() or None)
-            lettering.line_break_mode = str(self.reletter_break_mode.currentData() or "smart")
-            lettering.layout_mode = str(self.reletter_layout_mode.currentData() or "smart_scaling")
-            min_size = int(self.reletter_min_font.value()); max_size = max(min_size, int(self.reletter_max_font.value()))
-            lettering.min_font_size = min_size; lettering.max_font_size = max_size
-            lettering.line_spacing_ratio = float(self.reletter_line_spacing.value())
-            lettering.koharu_flow_cells_enabled = bool(self.reletter_koharu_flow_cells.isChecked())
-
     def _load_mode_specific_ui(self, mode: str):
         candidate = self._mode_candidate_config(mode)
-        lettering = self._mode_lettering_config(mode)
-        widgets = [self.diff_check, self.exact_check, self.direct_white_clarity_enabled, self.direct_white_clarity_alpha_gamma, self.direct_white_clarity_black_boost, self.direct_white_clarity_pure_white_floor, self.direct_white_clarity_min_text_pixels, self.reletter_font, self.reletter_break_mode, self.reletter_layout_mode, self.reletter_min_font, self.reletter_max_font, self.reletter_line_spacing, self.reletter_koharu_flow_cells]
+        widgets = [self.smart_direct_enabled, self.smart_direct_strong_core, self.smart_direct_legacy_gray, self.smart_direct_pixel_faithful, self.diff_check, self.exact_check, self.direct_white_clarity_enabled, self.direct_white_clarity_alpha_gamma, self.direct_white_clarity_black_boost, self.direct_white_clarity_pure_white_floor, self.direct_white_clarity_min_text_pixels, self.mtu_font, self.mtu_direction]
         for widget in widgets: widget.blockSignals(True)
         try:
+            self.smart_direct_enabled.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_enabled",True)))
+            self.smart_direct_strong_core.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_strong_core",False)))
+            self.smart_direct_strong_core.setEnabled(self.smart_direct_enabled.isChecked())
+            self.smart_direct_legacy_gray.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_legacy_gray",False)) and not self.smart_direct_strong_core.isChecked())
+            self.smart_direct_legacy_gray.setEnabled(self.smart_direct_enabled.isChecked())
+            self.smart_direct_pixel_faithful.setChecked(bool(getattr(self.window.state.config.direct_patch,"smart_direct_pixel_faithful",False)))
+            self.smart_direct_pixel_faithful.setEnabled(self.smart_direct_enabled.isChecked())
+            if self.smart_direct_pixel_faithful.isChecked():
+                self.smart_direct_strong_core.setChecked(False)
+                self.smart_direct_legacy_gray.setChecked(False)
             if candidate is not None:
                 self.diff_check.setChecked(bool(getattr(candidate, "paired_diff_enabled", True)))
                 self.exact_check.setChecked(bool(getattr(candidate, "exact_identity_copy", True)))
-                if mode in {"direct_patch", "mask_replace", "hybrid"}:
+                if mode in {"direct_patch", "mask_replace"}:
                     _clarity_default = True if mode == "direct_patch" else False
                     self.direct_white_clarity_enabled.setChecked(bool(getattr(candidate, "direct_white_clarity_enhance_enabled", _clarity_default)))
                     self.direct_white_clarity_alpha_gamma.setValue(float(getattr(candidate, "direct_white_clarity_alpha_gamma", 1.0)))
                     self.direct_white_clarity_black_boost.setValue(int(getattr(candidate, "direct_white_clarity_black_boost", 0)))
                     self.direct_white_clarity_pure_white_floor.setValue(int(getattr(candidate, "direct_white_clarity_pure_white_floor", 248)))
                     self.direct_white_clarity_min_text_pixels.setValue(int(getattr(candidate, "direct_white_clarity_min_text_pixels", 18)))
-            if lettering is not None:
-                current_font = str(lettering.font_path or "")
-                self.reletter_font.setText(current_font)
-                bidx = self.reletter_break_mode.findData(str(getattr(lettering, "line_break_mode", "smart")))
-                if bidx >= 0: self.reletter_break_mode.setCurrentIndex(bidx)
-                lidx = self.reletter_layout_mode.findData(str(getattr(lettering, "layout_mode", "smart_scaling")))
-                if lidx >= 0: self.reletter_layout_mode.setCurrentIndex(lidx)
-                self.reletter_min_font.setValue(int(lettering.min_font_size)); self.reletter_max_font.setValue(int(lettering.max_font_size))
-                self.reletter_line_spacing.setValue(float(lettering.line_spacing_ratio))
-                self.reletter_koharu_flow_cells.setChecked(bool(getattr(lettering, "koharu_flow_cells_enabled", False)))
+            if mode == "mtu_replace":
+                self.mtu_direction.setCurrentIndex(max(0, self.mtu_direction.findData("profile")))
+                current_mtu_font = str(self.mtu_font.currentData() or "")
+                font_index = self.mtu_font.findData(current_mtu_font)
+                if font_index < 0 and current_mtu_font:
+                    display = (
+                        _mtu_font_display_name(current_mtu_font)
+                        if font_supports_chinese(current_mtu_font)
+                        else f"当前配置字体（未确认中文） · {Path(current_mtu_font).name or current_mtu_font}"
+                    )
+                    self.mtu_font.addItem(display, current_mtu_font)
+                    font_index = self.mtu_font.count() - 1
+                self.mtu_font.setCurrentIndex(max(0, font_index))
         finally:
             for widget in widgets: widget.blockSignals(False)
+        self._update_mtu_font_preview()
         self._update_direct_clarity_controls()
 
     def _ensure_legacy_mode_item(self, stored_mode: str):
@@ -1321,20 +1347,162 @@ class ProjectPage(QWidget):
         previous = str(getattr(self, "_last_mode_key", "") or "")
         if previous and previous != new_mode:
             self._save_mode_specific_ui(previous)
-        self.window.state.config.transfer.mode = new_mode
         self._load_mode_specific_ui(new_mode)
         self._last_mode_key = new_mode
         self._sync_config()
+        saver = getattr(self.window, "_save_workspace_session", None)
+        if callable(saver) and TEXT_LAYER_REPLACE in {previous, new_mode}:
+            saver()
         self._update_mode_specific_controls()
         self._update_direct_status()
         self._update_direct_result_status()
         if hasattr(self.window, "workbench") and hasattr(self.window.workbench, "refresh_mode_controls"):
             self.window.workbench.refresh_mode_controls()
 
+    def _set_mtu_directory(self, path: str):
+        return
+
+    def _set_mtu_direction(self, _index: int = -1):
+        return
+
+    def _set_mtu_font(self, _index: int = -1):
+        if not hasattr(self, "mtu_font"):
+            return
+        self._update_mtu_font_preview()
+        if hasattr(self, "mode"):
+            self._sync_config()
+
+    def _mtu_profile_font(self) -> str:
+        """Read MTU's configured font for the inherited-font preview."""
+        try:
+            value = {}
+            render = value.get("render", {}) if isinstance(value, dict) else {}
+            if isinstance(render, dict):
+                return str(render.get("font_family") or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def _mtu_preview_family(self, font_spec: str) -> str:
+        """Register a selected file font in Qt and return its display family."""
+        raw = str(font_spec or "").strip()
+        if not raw:
+            return ""
+        # MTU profiles may store either a family name or an absolute font path.
+        first = raw.split(";", 1)[0].strip()
+        candidate = Path(first).expanduser()
+        if not candidate.is_file():
+            return first
+        try:
+            path = str(candidate.resolve())
+            if not font_supports_chinese(path):
+                return ""
+            font_id = self._mtu_preview_font_ids.get(path)
+            if font_id is None:
+                font_id = QFontDatabase.addApplicationFont(path)
+                if font_id < 0:
+                    # A system font may already be registered globally and
+                    # therefore reject a second application-font registration.
+                    for row in discover_fonts(limit=300):
+                        try:
+                            if str(Path(str(row.get("path") or "")).resolve()) == path:
+                                family_hint = str(row.get("family") or row.get("name") or "")
+                                family_hint = family_hint.removeprefix("★ ")
+                                if family_hint and family_hint in QFontDatabase.families():
+                                    return family_hint
+                        except Exception:
+                            continue
+                    return ""
+                self._mtu_preview_font_ids[path] = font_id
+            families = QFontDatabase.applicationFontFamilies(font_id)
+            return str(families[0]) if families else ""
+        except Exception:
+            return ""
+
+    def _update_mtu_font_preview(self):
+        label = getattr(self, "mtu_font_preview", None)
+        if label is None:
+            return
+        selected = str(self.mtu_font.currentData() or "").strip()
+        spec = selected or self._mtu_profile_font()
+        family = self._mtu_preview_family(spec)
+        if selected and not family:
+            label.setText("所选字体无法确认中文字形，请选择下拉列表中的中文字体。")
+            label.setToolTip("MTU 将使用所选字体，但该字体未通过中文字形检查。")
+            return
+        label.setText("中文预览：汉字你好，漫画替换 · 123")
+        label.setToolTip(
+            f"当前预览字体：{family}" if family else
+            "沿用 MTU 配置字体；系统中文回退显示此预览。"
+        )
+        preview_font = QFont(family) if family else QFont(self.mtu_section.font())
+        preview_font.setPixelSize(16)
+        label.setFont(preview_font)
+
+    def _refresh_mtu_font_catalog(self, *, force: bool = False):
+        if not hasattr(self, "mtu_font"):
+            return
+        current = str(self.mtu_font.currentData() or "")
+        self.mtu_font.blockSignals(True)
+        self.mtu_font.clear()
+        self.mtu_font.addItem("沿用 MTU 配置", "")
+        for frow in discover_fonts(limit=300, force=force):
+            font_path = str(frow.get("path") or "")
+            if font_path and font_supports_chinese(font_path):
+                font_name = str(frow.get("name") or Path(font_path).stem)
+                self.mtu_font.addItem(_mtu_font_display_name(font_path, font_name), font_path)
+        index = self.mtu_font.findData(current)
+        if index < 0 and current:
+            display = (
+                _mtu_font_display_name(current)
+                if font_supports_chinese(current)
+                else f"当前配置字体（未确认中文） · {Path(current).name or current}"
+            )
+            self.mtu_font.addItem(display, current)
+            index = self.mtu_font.count() - 1
+        self.mtu_font.setCurrentIndex(max(0, index))
+        self.mtu_font.blockSignals(False)
+        self._set_mtu_font(self.mtu_font.currentIndex())
+
+    def _import_mtu_font(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入 MTU 排版字体", str(Path.home()),
+            "字体文件 (*.ttf *.ttc *.otf *.otc);;所有文件 (*)",
+        )
+        if not path:
+            return
+        if not font_supports_chinese(path):
+            QMessageBox.warning(
+                self, "字体不支持中文",
+                "该字体未通过常用中文字符检查。请选择包含中文字形的 TTF、TTC、OTF 或 OTC 字体。",
+            )
+            return
+        try:
+            row = import_font_to_library(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "字体导入失败", str(exc))
+            return
+        self._refresh_mtu_font_catalog(force=True)
+        index = self.mtu_font.findData(str(row.get("path") or ""))
+        if index >= 0:
+            self.mtu_font.setCurrentIndex(index)
+        self._set_mtu_font(self.mtu_font.currentIndex())
+
+    def _pick_mtu_directory(self):
+        path = QFileDialog.getExistingDirectory(self, "选择已安装的 MTU 目录", "")
+        if path:
+            self.mtu_dir.setText(path)
+
     def _sync_config(self):
         cfg = self.window.state.config
         mode = str(self.mode.currentData() or "direct_patch")
-        cfg.transfer.mode = mode
+        self.window.state.studio_transfer_route = TEXT_LAYER_REPLACE if mode == TEXT_LAYER_REPLACE else ""
+        if mode != TEXT_LAYER_REPLACE:
+            # MR is a distinct user-facing route sharing the existing Direct
+            # persistence contract; R44 saved bool migrates without changing
+            # config schema or breaking external CLI projects.
+            cfg.transfer.mode = "direct_patch" if mode=="mr_compat_direct" else mode
+            cfg.direct_patch.mr_compat_direct = mode=="mr_compat_direct"
         self._save_mode_specific_ui(mode)
         # Merely exposing the experimental selector never opts Auto into this route.
         # Auto still needs allow_in_auto=true and require_explicit_mode=false.
@@ -1343,52 +1511,23 @@ class ProjectPage(QWidget):
         # Explicitly selecting the v2 route is the opt-in; it never enters Auto.
         tcfg.enabled = (str(cfg.transfer.mode or "") == "transparent_bubble_reveal")
         tcfg.bubble_backend = str(self.transparent_backend.currentData() or "auto")
-        tcfg.clear_mode = str(self.transparent_clear_mode.currentData() or "hybrid")
+        tcfg.clear_mode = str(self.transparent_clear_mode.currentData() or "cn_glyph_only")
         tcfg.protect_border = self.transparent_protect_border.isChecked()
         tcfg.suppress_page_furniture = bool(self.transparent_suppress_page_furniture.isChecked())
         tcfg.verify_target_text_presence = bool(self.transparent_verify_text_presence.isChecked())
-        tcfg.target_text_presence_ocr_enabled = bool(self.transparent_ocr_text_presence.isChecked())
+        tcfg.target_text_presence_ocr_enabled = False
         tcfg.require_source_translation_evidence = bool(self.transparent_restore_source_evidence.isChecked())
         tcfg.expand_px = int(self.transparent_expand.value())
         tcfg.feather_px = int(self.transparent_feather.value())
         scfg = cfg.semantic
         scfg.enabled = bool(self.semantic_enabled.isChecked())
-        scfg.backend = str(self.semantic_backend.currentData() or "auto")
+        scfg.backend = str(self.semantic_backend.currentData() or "heuristic")
         scfg.strategy = str(self.semantic_strategy.currentData() or "auto")
         scfg.apply_to_reveal = bool(self.semantic_apply_reveal.isChecked())
         scfg.save_overlay = bool(self.semantic_save_overlay.isChecked())
         self._update_experimental_status()
         cfg.pairing.prefer_name_pairing = self.prefer_name_pair.isChecked(); cfg.pairing.prefer_order_pairing = self.prefer_order_pair.isChecked(); cfg.pairing.remake_pair_verifier_enabled = self.remake_pair_verify.isChecked()
         cfg.cache.enabled = self.cache_check.isChecked()
-
-    def _persist_reletter_font_expression(self):
-        raw=self.reletter_font.text().strip()
-        if not raw:
-            return
-        try:
-            stored=persist_font_expression(raw, strict=True)
-        except Exception as exc:
-            QMessageBox.warning(self,"字体不可用",str(exc)); return
-        if stored != raw:
-            self.reletter_font.setText(stored); self._refresh_reletter_font_catalog(); self._sync_config()
-
-    def _pick_reletter_font(self):
-        raw=self.reletter_font.text().strip()
-        start = str(Path(raw).expanduser().parent) if raw and Path(raw).expanduser().exists() else str(Path.home())
-        path, _ = QFileDialog.getOpenFileName(
-            self, "导入 OCR 字体到 Folirina 字体库", start,
-            "字体文件 (*.ttf *.ttc *.otf *.otc);;所有文件 (*)",
-        )
-        if path:
-            try:
-                row=import_font_to_library(path)
-            except Exception as exc:
-                QMessageBox.warning(self,"字体导入失败",str(exc)); return
-            self.reletter_font.setText(str(row.get("path") or "")); self._refresh_reletter_font_catalog(); self._sync_config()
-
-    def _clear_reletter_font(self):
-        self.reletter_font.clear()
-        self._sync_config()
 
     def _set_view_mode(self, index: int):
         self.view_stack.setCurrentIndex(index)
@@ -1566,7 +1705,7 @@ class ProjectPage(QWidget):
         reason_text = f"{origin} · {description}\n{mark.reason or '尚未进行自动页面检查'}"
         self.detail_reason.setText(reason_text); self.detail_reason.setToolTip(reason_text)
         method_key = pairing_method(pair)
-        method = {"name":"名称", "order":"顺序", "smart":"智能", "restored":"已处理结果"}.get(method_key, method_key)
+        method = {"name":"名称", "order":"顺序", "smart":"智能", "unordered":"图像核验", "restored":"已处理结果"}.get(method_key, method_key)
         if method_key == "restored":
             stats_text = f"来源：{method} · 尚未智能配对　页面：{'手动分类' if mark.origin == 'manual' else '默认正文'}"
         else:
@@ -1784,11 +1923,9 @@ class ProjectPage(QWidget):
         table_signature = (pair_sig, mark_sig, tuple(sorted((str(k), str(v[0]), str(v[1])) for k, v in s.batch_status.items())))
         control_signature = (
             str(s.config.transfer.mode),
+            str(s.studio_transfer_route),
             bool(getattr(self._mode_candidate_config(str(s.config.transfer.mode)), "paired_diff_enabled", False)),
             bool(getattr(self._mode_candidate_config(str(s.config.transfer.mode)), "exact_identity_copy", False)),
-            str(getattr(self._mode_lettering_config(str(s.config.transfer.mode)), "font_path", "") or ""),
-            str(getattr(self._mode_lettering_config(str(s.config.transfer.mode)), "line_break_mode", "")),
-            str(getattr(self._mode_lettering_config(str(s.config.transfer.mode)), "layout_mode", "")),
             bool(s.config.pairing.prefer_name_pairing), bool(s.config.pairing.prefer_order_pairing),
             bool(s.config.pairing.remake_pair_verifier_enabled), bool(s.config.cache.enabled),
         )
@@ -1811,7 +1948,7 @@ class ProjectPage(QWidget):
             try:
                 self.table.setRowCount(len(s.pairs))
                 for i, pair in enumerate(s.pairs):
-                    key = Path(pair.target_path).name; state, route = s.batch_status.get(key, ("等待", "—")); method = {"name":"名称", "order":"顺序", "smart":"智能", "restored":"已处理结果"}.get(pairing_method(pair), pairing_method(pair))
+                    key = Path(pair.target_path).name; state, route = s.batch_status.get(key, ("等待", "—")); method = {"name":"名称", "order":"顺序", "smart":"智能", "unordered":"图像核验", "restored":"已处理结果"}.get(pairing_method(pair), pairing_method(pair))
                     mark = self.window.page_mark_for_pair(pair); origin = "手动" if mark.origin == "manual" else "默认"; action = "✓ 处理" if mark.should_process else "— 跳过"
                     vals = [str(i+1), action, f"{mark.label} · {origin}", Path(pair.source_path).name, key, f"{method} · {pair.confidence:.3f}", state, route]
                     for c, v in enumerate(vals):
@@ -1844,7 +1981,7 @@ class ProjectPage(QWidget):
         # way through the restore (which would overwrite saved backend/mode values
         # with whichever widgets happened to be initialized first).
         tcfg = s.config.transparent_bubble_reveal
-        restore_widgets = [self.transparent_backend, self.transparent_clear_mode, self.transparent_protect_border, self.transparent_suppress_page_furniture, self.transparent_verify_text_presence, self.transparent_ocr_text_presence, self.transparent_restore_source_evidence, self.transparent_expand, self.transparent_feather, self.semantic_enabled, self.semantic_backend, self.semantic_strategy, self.semantic_apply_reveal, self.semantic_save_overlay, self.mode, self.reletter_font, self.reletter_font_catalog, self.reletter_font_preset, self.reletter_break_mode, self.reletter_layout_mode, self.reletter_min_font, self.reletter_max_font, self.reletter_line_spacing, self.reletter_koharu_flow_cells]
+        restore_widgets = [self.transparent_backend, self.transparent_clear_mode, self.transparent_protect_border, self.transparent_suppress_page_furniture, self.transparent_verify_text_presence, self.transparent_restore_source_evidence, self.transparent_expand, self.transparent_feather, self.semantic_enabled, self.semantic_backend, self.semantic_strategy, self.semantic_apply_reveal, self.semantic_save_overlay, self.mode, self.mtu_font]
         for widget in restore_widgets: widget.blockSignals(True)
         try:
             t_idx = self.transparent_backend.findData(str(tcfg.bubble_backend))
@@ -1854,35 +1991,22 @@ class ProjectPage(QWidget):
             self.transparent_protect_border.setChecked(bool(tcfg.protect_border))
             self.transparent_suppress_page_furniture.setChecked(bool(getattr(tcfg, "suppress_page_furniture", True)))
             self.transparent_verify_text_presence.setChecked(bool(getattr(tcfg, "verify_target_text_presence", True)))
-            self.transparent_ocr_text_presence.setChecked(bool(getattr(tcfg, "target_text_presence_ocr_enabled", False)))
             self.transparent_restore_source_evidence.setChecked(bool(getattr(tcfg, "require_source_translation_evidence", False)))
             self.transparent_expand.setValue(int(tcfg.expand_px)); self.transparent_feather.setValue(int(tcfg.feather_px))
             scfg = s.config.semantic
             self.semantic_enabled.setChecked(bool(getattr(scfg, "enabled", False)))
-            si = self.semantic_backend.findData(str(getattr(scfg, "backend", "auto"))); self.semantic_backend.setCurrentIndex(si if si >= 0 else 0)
+            si = self.semantic_backend.findData("heuristic"); self.semantic_backend.setCurrentIndex(si if si >= 0 else 0)
             si = self.semantic_strategy.findData(str(getattr(scfg, "strategy", "auto"))); self.semantic_strategy.setCurrentIndex(si if si >= 0 else 0)
             self.semantic_apply_reveal.setChecked(bool(getattr(scfg, "apply_to_reveal", True)))
             self.semantic_save_overlay.setChecked(bool(getattr(scfg, "save_overlay", False)))
-            stored_mode = str(s.config.transfer.mode or "direct_patch")
+            stored_mode = s.studio_transfer_route or ("mr_compat_direct" if s.config.transfer.mode=="direct_patch" and s.config.direct_patch.mr_compat_direct else str(s.config.transfer.mode or "direct_patch"))
+            self.mtu_dir.setText("")
             self._ensure_legacy_mode_item(stored_mode)
             idx = self.mode.findData(stored_mode)
             if idx >= 0: self.mode.setCurrentIndex(idx)
-            mode_lettering = self._mode_lettering_config(stored_mode)
-            current_font = str(getattr(mode_lettering, "font_path", "") or "")
-            self.reletter_font.setText(current_font)
-            preset_value = current_font if current_font in {"sans", "serif", "rounded", "comic"} else "custom"
-            pidx = self.reletter_font_preset.findData(preset_value)
-            if pidx >= 0: self.reletter_font_preset.setCurrentIndex(pidx)
-            bidx = self.reletter_break_mode.findData(str(getattr(mode_lettering, "line_break_mode", "smart")))
-            if bidx >= 0: self.reletter_break_mode.setCurrentIndex(bidx)
-            lidx = self.reletter_layout_mode.findData(str(getattr(mode_lettering, "layout_mode", "smart_scaling")))
-            if lidx >= 0: self.reletter_layout_mode.setCurrentIndex(lidx)
-            
-            if mode_lettering is not None:
-                self.reletter_min_font.setValue(int(mode_lettering.min_font_size)); self.reletter_max_font.setValue(int(mode_lettering.max_font_size)); self.reletter_line_spacing.setValue(float(mode_lettering.line_spacing_ratio)); self.reletter_koharu_flow_cells.setChecked(bool(getattr(mode_lettering, "koharu_flow_cells_enabled", False)))
         finally:
             for widget in restore_widgets: widget.blockSignals(False)
-        self._last_mode_key = str(s.config.transfer.mode or "direct_patch")
+        self._last_mode_key = s.studio_transfer_route or ("mr_compat_direct" if s.config.transfer.mode=="direct_patch" and s.config.direct_patch.mr_compat_direct else str(s.config.transfer.mode or "direct_patch"))
         self._load_mode_specific_ui(self._last_mode_key)
         self._update_mode_specific_controls()
         self._update_direct_status()

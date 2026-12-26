@@ -440,6 +440,40 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
         model_context.device = torch.device(effective_device)
 
     variant = str(req.get("variant", "1152"))
+    if bool(req.get("mr_groups")):
+        try:
+            from .koharu_mr_groups import detect_highres_groups, detect_native_1152_groups, encode_groups
+        except ImportError:
+            from koharu_mr_groups import detect_highres_groups, detect_native_1152_groups, encode_groups
+        started = time.perf_counter()
+        if variant == "highres":
+            groups = detect_highres_groups(model, image, effective_device, precision)
+        else:
+            from PIL import Image
+            orig_h, orig_w = image.shape[:2]
+            model_shape = max(512, int(req.get("shape", 1152)))
+            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            pil = Image.fromarray(rgb)
+            threshold = min(0.35, 0.40, 0.50)
+            kwargs = {"threshold": threshold, "shape": (model_shape, model_shape), "include_source_image": False}
+            with torch.inference_mode():
+                try:
+                    det = model.predict(pil, **kwargs)
+                except TypeError:
+                    kwargs.pop("include_source_image", None)
+                    det = model.predict(pil, **kwargs)
+            groups = detect_native_1152_groups(det, (orig_h, orig_w), (orig_h, orig_w))
+        return {
+            "groups": encode_groups(groups),
+            "counts": [len(group) for group in groups],
+            "device": effective_device,
+            "model_variant": variant,
+            "mr_groups": True,
+            "model_cache_hit": model_cache_hit,
+            "model_load_seconds": model_load_seconds,
+            "predict_seconds": round(time.perf_counter() - started, 4),
+            "isolated_runtime": True,
+        }
     if variant == "highres":
         try:
             from .koharu_highres import predict_highres
@@ -624,414 +658,6 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _manga_ocr(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
-    from PIL import Image
-    from transformers import AutoTokenizer, ViTImageProcessor, VisionEncoderDecoderModel
-    root=str(Path(req["model_dir"]).expanduser().resolve()); device=_select_device(str(req.get("device","auto")))
-    precision=resolve_precision(device, req.get("precision", env_precision()))
-    key=("manga-ocr",root,device)
-    triple=_MODEL_CACHE.get(key)
-    if triple is None:
-        proc=ViTImageProcessor.from_pretrained(root,local_files_only=True)
-        tok=AutoTokenizer.from_pretrained(root,local_files_only=True)
-        model=VisionEncoderDecoderModel.from_pretrained(root,local_files_only=True).to(device).eval()
-        triple=(proc,tok,model); _MODEL_CACHE[key]=triple
-    proc,tok,model=triple
-    pil=Image.fromarray(cv2.cvtColor(image,cv2.COLOR_BGR2RGB))
-    pixels=proc(images=pil,return_tensors="pt").pixel_values.to(device)
-    try:
-        with torch.inference_mode():
-            with autocast_context(torch, device, precision):
-                out=model.generate(pixels,max_new_tokens=int(req.get("max_new_tokens",128)))
-    except Exception as first:
-        if device == "mps" and precision != "fp32":
-            with torch.inference_mode():
-                out=model.generate(pixels,max_new_tokens=int(req.get("max_new_tokens",128)))
-            precision="fp32"
-        elif device != "cpu":
-            device="cpu"; precision="fp32"; model=model.to("cpu"); pixels=pixels.to("cpu")
-            with torch.inference_mode(): out=model.generate(pixels,max_new_tokens=int(req.get("max_new_tokens",128)))
-        else:
-            raise first
-    text=tok.batch_decode(out,skip_special_tokens=True)[0]
-    return {"text":str(text).strip(),"confidence":1.0,"device":device,"precision":precision,"isolated_runtime":True}
-
-
-def _baberu_ocr(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
-    from PIL import Image
-    import onnxruntime as ort
-    root=Path(req["model_dir"]).expanduser().resolve()
-    script=root/"onnx_infer.py"; vision=root/"onnx"/"vision_int4.onnx"
-    if not script.is_file() or not vision.is_file():
-        raise FileNotFoundError("Baberu OCR ONNX model directory is incomplete")
-    st=vision.stat(); hw=detect_apple_hardware()
-    requested=str(req.get("backend", "auto") or "auto").lower().strip()
-    available=set(ort.get_available_providers())
-    use_coreml=requested in {"auto","coreml","ane"} and hw.is_m6 and "CoreMLExecutionProvider" in available
-    provider_label="onnx-cpu"
-    key=("baberu-onnx",str(root),int(st.st_size),int(st.st_mtime_ns),use_coreml,requested)
-    ocr=_MODEL_CACHE.get(key)
-    if ocr is None:
-        mod=None; cls=None
-        if use_coreml:
-            with patch_inference_session_for_coreml(
-                ort,
-                compute_units="ane" if requested == "ane" else "auto",
-                cache_dir=req.get("coreml_cache_dir") or None,
-                profile=bool(req.get("coreml_profile", False)),
-            ):
-                try:
-                    mod=_import_file_module(script,"folirina_baberu_onnx_coreml")
-                    cls=getattr(mod,"BaberuOnnxOCR",None)
-                    if cls is None: raise RuntimeError("Baberu onnx_infer.py has no BaberuOnnxOCR")
-                    ocr=cls(root/"onnx",root/"tokenizer","vision_int4.onnx")
-                    provider_label="onnx-coreml+cpu"
-                except Exception:
-                    mod=_import_file_module(script,"folirina_baberu_onnx_cpu")
-                    cls=getattr(mod,"BaberuOnnxOCR",None)
-                    if cls is None: raise RuntimeError("Baberu onnx_infer.py has no BaberuOnnxOCR")
-                    ocr=cls(root/"onnx",root/"tokenizer","vision_int4.onnx")
-                    provider_label="onnx-cpu-fallback"
-        else:
-            mod=_import_file_module(script,"folirina_baberu_onnx")
-            cls=getattr(mod,"BaberuOnnxOCR",None)
-            if cls is None: raise RuntimeError("Baberu onnx_infer.py has no BaberuOnnxOCR")
-            ocr=cls(root/"onnx",root/"tokenizer","vision_int4.onnx")
-        _MODEL_CACHE[key]=(ocr,provider_label)
-    ocr,provider_label=_MODEL_CACHE[key]
-    pil=Image.fromarray(cv2.cvtColor(image,cv2.COLOR_BGR2RGB))
-    try:
-        text=ocr(pil,max_new_tokens=int(req.get("max_new_tokens",128)))
-    except Exception:
-        if use_coreml:
-            cpu_key=("baberu-onnx",str(root),int(st.st_size),int(st.st_mtime_ns),False,"cpu")
-            cpu_ocr=_MODEL_CACHE.get(cpu_key)
-            if cpu_ocr is None:
-                cpu_mod=_import_file_module(script,"folirina_baberu_onnx_exec_cpu")
-                cpu_cls=getattr(cpu_mod,"BaberuOnnxOCR",None)
-                if cpu_cls is None: raise RuntimeError("Baberu onnx_infer.py has no BaberuOnnxOCR")
-                cpu_ocr=cpu_cls(root/"onnx",root/"tokenizer","vision_int4.onnx")
-                _MODEL_CACHE[cpu_key]=(cpu_ocr,"onnx-cpu-fallback")
-            ocr,provider_label=_MODEL_CACHE[cpu_key]
-            text=ocr(pil,max_new_tokens=int(req.get("max_new_tokens",128)))
-        else:
-            raise
-    return {"text":str(text).strip(),"confidence":1.0,"device":provider_label,"isolated_runtime":True,
-            "coreml": bool(use_coreml), "coreml_providers": sorted(available),
-            "coreml_compute_units": requested}
-
-
-def _hayai_env(req: dict[str, Any]) -> dict[str, str]:
-    root = str(req.get("model_cache_dir") or "").strip()
-    updates = {}
-    if not bool(req.get("allow_download", False)):
-        updates.update({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"})
-    if root:
-        Path(root).expanduser().mkdir(parents=True, exist_ok=True)
-        # Hayai uses the standard HF cache stack. Keep all three variables in
-        # sync so transformers/huggingface_hub revisions share the same cache.
-        value = str(Path(root).expanduser().resolve())
-        updates.update({"HF_HOME": value, "HUGGINGFACE_HUB_CACHE": value, "TRANSFORMERS_CACHE": value})
-    return updates
-
-
-def _hayai_build(req: dict[str, Any]):
-    from hayai_ocr import HayaiOcr
-    env_updates = _hayai_env(req)
-    old = {k: os.environ.get(k) for k in env_updates}
-    try:
-        os.environ.update(env_updates)
-        backend = str(req.get("backend", "auto") or "auto").lower().strip()
-        kwargs: dict[str, Any] = {}
-        quant = str(req.get("quantize", "none") or "none").lower().strip()
-        if quant in {"int4", "int8"}:
-            kwargs["quantize"] = quant
-        if bool(req.get("use_v2", False)):
-            kwargs["use_v2"] = True
-        patches = int(req.get("max_num_patches", 384) or 384)
-        if backend == "litert":
-            patches = 256
-        kwargs["max_num_patches"] = patches
-        if backend == "litert":
-            kwargs["backend"] = "litert"
-            kwargs.setdefault("litert_quant", "dynamic_wi4" if quant == "int4" else "float")
-        key = ("hayai", json.dumps(kwargs, sort_keys=True), tuple(sorted(env_updates.items())))
-        cached = _MODEL_CACHE.get(key)
-        if cached is not None:
-            return cached, key, backend
-        try:
-            obj = HayaiOcr(**kwargs)
-        except TypeError:
-            # Preserve compatibility with minor upstream API changes. The
-            # documented default constructor remains the hard fallback.
-            if backend == "litert":
-                obj = HayaiOcr()
-                backend = "torch-fallback"
-            else:
-                obj = HayaiOcr()
-        except Exception:
-            if backend == "litert":
-                obj = HayaiOcr()
-                backend = "torch-fallback"
-            else:
-                raise
-        _MODEL_CACHE[key] = obj
-        return obj, key, backend
-    finally:
-        for k, value in old.items():
-            if value is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = value
-
-
-def _hayai_text_meta(text: str, req: dict[str, Any], *, backend: str, batched: bool) -> dict[str, Any]:
-    assumed = float(req.get("assumed_confidence", 0.74) or 0.74)
-    # Hayai's public API exposes text, not a calibrated confidence score. Do
-    # not pretend that this is a model probability; explicitly label it and
-    # keep it configurable for the project's QA threshold.
-    return {
-        "confidence_source": "engine_no_score",
-        "assumed_confidence": assumed,
-        "qa_hint": "review_if_text_is_unexpected",
-        "backend": "hayai_ocr", "engine_backend": backend,
-        "max_num_patches": int(req.get("max_num_patches", 384) or 384),
-        "batched": bool(batched), "isolated_runtime": True,
-    }
-
-
-def _hayai_ocr(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
-    from PIL import Image
-    ocr, _key, backend = _hayai_build(req)
-    pil = Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-    text = ocr(pil)
-    text = str(text or "").strip()
-    assumed = float(req.get("assumed_confidence", 0.74) or 0.74)
-    return {"text": text, "confidence": assumed, "device": backend, "precision": "auto", **_hayai_text_meta(text, req, backend=backend, batched=False)}
-
-
-def _hayai_ocr_batch(images: list[np.ndarray], req: dict[str, Any]) -> dict[str, Any]:
-    from PIL import Image
-    if not images:
-        return {"results": []}
-    ocr, _key, backend = _hayai_build(req)
-    pils = [Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB)) for img in images]
-    try:
-        texts = ocr(pils)
-    except Exception:
-        # A batch call must not turn an otherwise healthy recognizer into a
-        # fatal path. Retry each image using the documented single-image API.
-        texts = [ocr(img) for img in pils]
-        batched = False
-    else:
-        batched = True
-    assumed = float(req.get("assumed_confidence", 0.74) or 0.74)
-    return {"results": [
-        {"text": str(text or "").strip(), "confidence": assumed, "device": backend, "precision": "auto",
-         **_hayai_text_meta(str(text or "").strip(), req, backend=backend, batched=batched)}
-        for text in list(texts)
-    ]}
-
-
-def _manga_ocr_batch(images: list[np.ndarray], req: dict[str, Any]) -> dict[str, Any]:
-    from PIL import Image
-    from transformers import AutoTokenizer, ViTImageProcessor, VisionEncoderDecoderModel
-    if not images:
-        return {"results": []}
-    root=str(Path(req["model_dir"]).expanduser().resolve()); device=_select_device(str(req.get("device","auto")))
-    precision=resolve_precision(device, req.get("precision", env_precision()))
-    key=("manga-ocr",root,device); triple=_MODEL_CACHE.get(key)
-    if triple is None:
-        proc=ViTImageProcessor.from_pretrained(root,local_files_only=True)
-        tok=AutoTokenizer.from_pretrained(root,local_files_only=True)
-        model=VisionEncoderDecoderModel.from_pretrained(root,local_files_only=True).to(device).eval()
-        triple=(proc,tok,model); _MODEL_CACHE[key]=triple
-    proc,tok,model=triple
-    pils=[Image.fromarray(cv2.cvtColor(img,cv2.COLOR_BGR2RGB)) for img in images]
-    pixels=proc(images=pils,return_tensors="pt").pixel_values.to(device)
-    try:
-        with torch.inference_mode():
-            with autocast_context(torch,device,precision):
-                out=model.generate(pixels,max_new_tokens=int(req.get("max_new_tokens",128)))
-    except Exception as first:
-        if device=="mps" and precision!="fp32":
-            with torch.inference_mode(): out=model.generate(pixels,max_new_tokens=int(req.get("max_new_tokens",128)))
-            precision="fp32"
-        elif device!="cpu":
-            device="cpu"; precision="fp32"; model=model.to("cpu"); pixels=pixels.to("cpu")
-            with torch.inference_mode(): out=model.generate(pixels,max_new_tokens=int(req.get("max_new_tokens",128)))
-        else:
-            raise first
-    texts=tok.batch_decode(out,skip_special_tokens=True)
-    return {"results":[{"text":str(t).strip(),"confidence":1.0,"device":device,"precision":precision,"isolated_runtime":True} for t in texts]}
-
-
-def _ocr48px_batch(images: list[np.ndarray], req: dict[str, Any]) -> dict[str, Any]:
-    if not images: return {"results": []}
-    from PIL import Image
-    from ocr48px_runtime import load_ocr_class
-    root=Path(req["model_dir"]).expanduser().resolve(); device=_select_device(str(req.get("device","auto"))); precision=resolve_precision(device, req.get("precision", env_precision()))
-    model_file=root/"ocr_ar_48px.ckpt"; st=model_file.stat(); key=("ocr48px",str(root),int(st.st_size),int(st.st_mtime_ns),device); bundle=_MODEL_CACHE.get(key)
-    if bundle is None:
-        OCR,model_path,dict_path=load_ocr_class(root)
-        with dict_path.open("r",encoding="utf-8-sig") as fh: dictionary=[line.rstrip("\r\n") for line in fh]
-        if len(dictionary)<1000 or dictionary[1:3] != ["<S>","</S>"]: raise RuntimeError("48px 字符表与官方模型不匹配")
-        model=OCR(dictionary,768); model.load_state_dict(_load_48px_state_dict(model_path),strict=True); model.eval()
-        try: model.to(device)
-        except Exception: device="cpu"; model.to(device)
-        bundle=(model,dictionary,device); _MODEL_CACHE[key]=bundle
-    model,dictionary,device=bundle
-    prepared=[]; widths=[]; orientations=[]
-    for image in images:
-        pil=Image.fromarray(cv2.cvtColor(image,cv2.COLOR_BGR2RGB)); orientation="horizontal"
-        if pil.height>pil.width*1.20: pil=pil.transpose(Image.Transpose.ROTATE_90); orientation="vertical-rotated-ccw"
-        width=max(4,int(round(pil.width/max(1.0,float(pil.height))*48))); resized=pil.resize((width,48),Image.Resampling.LANCZOS)
-        prepared.append(np.asarray(resized,dtype=np.uint8)); widths.append(width); orientations.append(orientation)
-    max_width=max(4*(w+7)//4 for w in widths); region=np.zeros((len(prepared),48,max_width,3),dtype=np.uint8)
-    for i,a in enumerate(prepared): region[i,:,:widths[i],:]=a
-    tensor=(torch.from_numpy(region).float()-127.5)/127.5; tensor=tensor.permute(0,3,1,2).to(device)
-    kwargs={"beams_k":max(1,min(8,int(req.get("beams_k",5)))),"max_seq_length":max(8,min(384,int(req.get("max_seq_length",255))))}
-    try:
-        with torch.inference_mode():
-            with autocast_context(torch,device,precision): recognized=model.infer_beam_batch_tensor(tensor,widths,**kwargs)
-    except RuntimeError as first:
-        if device=="mps" and precision!="fp32":
-            with torch.inference_mode(): recognized=model.infer_beam_batch_tensor(tensor,widths,**kwargs)
-            precision="fp32"
-        elif device=="cpu": raise first
-        else:
-            device="cpu"; precision="fp32"; model.to("cpu"); tensor=tensor.to("cpu")
-            with torch.inference_mode(): recognized=model.infer_beam_batch_tensor(tensor,widths,**kwargs)
-    if len(recognized)!=len(images): raise RuntimeError("48px OCR batch 返回数量异常")
-    results=[]
-    for rec,orientation,width in zip(recognized,orientations,widths):
-        indices,probability,*_=rec; chars=[]
-        for raw_index in indices:
-            idx=int(raw_index)
-            if idx<0 or idx>=len(dictionary): raise RuntimeError(f"48px OCR 返回越界字符索引：{idx}")
-            token=dictionary[idx]
-            if token=="<S>": continue
-            if token=="</S>": break
-            chars.append(" " if token=="<SP>" else token)
-        results.append({"text":"".join(chars).strip(),"confidence":float(probability or 0.0),"device":device,"precision":precision,"input_width":width,"orientation":orientation,"isolated_runtime":True})
-    return {"results":results}
-
-
-def _baberu_ocr_batch(images: list[np.ndarray], req: dict[str, Any]) -> dict[str, Any]:
-    return {"results":[_baberu_ocr(img,req) for img in images]}
-
-
-def _load_48px_state_dict(model_path: Path) -> dict[str, Any]:
-    kwargs = {"map_location": "cpu"}
-    try:
-        supports = "weights_only" in inspect.signature(torch.load).parameters
-    except Exception:
-        supports = True
-    state = None; errors=[]
-    attempts = (True, False) if supports else (None,)
-    for weights_only in attempts:
-        try:
-            if weights_only is None:
-                state = torch.load(model_path, **kwargs)
-            else:
-                state = torch.load(model_path, weights_only=weights_only, **kwargs)
-            break
-        except Exception as exc:
-            errors.append(str(exc))
-    if state is None:
-        raise RuntimeError("48px checkpoint 无法反序列化：" + " | ".join(errors[-2:]))
-    if isinstance(state, dict):
-        for name in ("state_dict", "model_state_dict", "model"):
-            nested = state.get(name)
-            if isinstance(nested, dict) and nested:
-                state = nested; break
-    if not isinstance(state, dict) or not state:
-        raise RuntimeError("48px checkpoint 格式异常")
-    normalized={}
-    for raw_key,value in state.items():
-        key=str(raw_key); changed=True
-        while changed:
-            changed=False
-            for prefix in ("model.","module.","_orig_mod.","net."):
-                if key.startswith(prefix):
-                    key=key[len(prefix):]; changed=True
-        normalized[key]=value
-    return normalized
-
-
-def _ocr48px(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
-    from PIL import Image
-    try:
-        from ocr48px_runtime import load_ocr_class
-    except Exception as exc:
-        raise RuntimeError(f"48px runtime import failed: {exc}") from exc
-    root=Path(req["model_dir"]).expanduser().resolve(); device=_select_device(str(req.get("device","auto")))
-    precision=resolve_precision(device, req.get("precision", env_precision()))
-    model_file=root/"ocr_ar_48px.ckpt"; st=model_file.stat()
-    key=("ocr48px",str(root),int(st.st_size),int(st.st_mtime_ns),device)
-    bundle=_MODEL_CACHE.get(key)
-    if bundle is None:
-        OCR, model_path, dict_path = load_ocr_class(root)
-        with dict_path.open("r",encoding="utf-8-sig") as fh:
-            dictionary=[line.rstrip("\r\n") for line in fh]
-        if len(dictionary)<1000 or dictionary[1:3] != ["<S>","</S>"]:
-            raise RuntimeError("48px 字符表与官方模型不匹配")
-        model=OCR(dictionary,768)
-        model.load_state_dict(_load_48px_state_dict(model_path),strict=True)
-        model.eval()
-        try:
-            model.to(device)
-        except Exception:
-            device="cpu"; model.to(device)
-        bundle=(model,dictionary,device); _MODEL_CACHE[key]=bundle
-    model,dictionary,device=bundle
-
-    rgb=cv2.cvtColor(image,cv2.COLOR_BGR2RGB)
-    pil=Image.fromarray(rgb)
-    orientation="horizontal"
-    if pil.height > pil.width * 1.20:
-        pil=pil.transpose(Image.Transpose.ROTATE_90); orientation="vertical-rotated-ccw"
-    ratio=pil.width/max(1.0,float(pil.height)); width=max(4,int(round(ratio*48)))
-    resized=pil.resize((width,48),Image.Resampling.LANCZOS)
-    array=np.asarray(resized,dtype=np.uint8)
-    max_width=4*(width+7)//4
-    region=np.zeros((1,48,max_width,3),dtype=np.uint8); region[0,:,:width,:]=array
-    tensor=(torch.from_numpy(region).float()-127.5)/127.5
-    tensor=tensor.permute(0,3,1,2).to(device)
-    kwargs={"beams_k":max(1,min(8,int(req.get("beams_k",5)))),"max_seq_length":max(8,min(384,int(req.get("max_seq_length",255))))}
-    try:
-        with torch.inference_mode():
-            with autocast_context(torch, device, precision):
-                recognized=model.infer_beam_batch_tensor(tensor,[width],**kwargs)
-    except RuntimeError as first:
-        if device == "mps" and precision != "fp32":
-            with torch.inference_mode():
-                recognized=model.infer_beam_batch_tensor(tensor,[width],**kwargs)
-            precision="fp32"
-        elif device=="cpu":
-            raise first
-        else:
-            device="cpu"; precision="fp32"; model.to("cpu"); tensor=tensor.to("cpu")
-            with torch.inference_mode(): recognized=model.infer_beam_batch_tensor(tensor,[width],**kwargs)
-    if len(recognized)!=1:
-        raise RuntimeError("48px OCR 返回数量异常")
-    indices, probability, *_ = recognized[0]
-    chars=[]
-    for raw_index in indices:
-        idx=int(raw_index)
-        if idx<0 or idx>=len(dictionary):
-            raise RuntimeError(f"48px OCR 返回越界字符索引：{idx}")
-        token=dictionary[idx]
-        if token=="<S>": continue
-        if token=="</S>": break
-        chars.append(" " if token=="<SP>" else token)
-    return {
-        "text":"".join(chars).strip(), "confidence":float(probability or 0.0),
-        "device":device, "precision":precision, "input_width":width, "orientation":orientation,
-        "isolated_runtime":True,
-    }
-
-
 def main() -> int:
     for raw in sys.stdin:
         raw=raw.strip()
@@ -1046,24 +672,14 @@ def main() -> int:
                 print(json.dumps(row,ensure_ascii=False),flush=True)
                 continue
             if bool(req.get("batch")):
-                images=[np.load(str(path),allow_pickle=False) for path in list(req.get("images") or [])]
-                if op=="manga_ocr": payload=_manga_ocr_batch(images,req)
-                elif op=="baberu_ocr": payload=_baberu_ocr_batch(images,req)
-                elif op=="hayai_ocr": payload=_hayai_ocr_batch(images,req)
-                elif op=="ocr48px": payload=_ocr48px_batch(images,req)
-                else: raise ValueError(f"unsupported batch op: {op}")
-            else:
-                image=np.load(str(req["image"]),allow_pickle=False)
-                if op=="mangalens": payload=_mangalens(image,req)
-                elif op=="ysg_obb": payload=_ysg_obb(image,req)
-                elif op=="rtdetr_v2": payload=_rtdetr(image,req)
-                elif op=="sam2": payload=_sam2(image,req)
-                elif op=="koharu_layout": payload=_koharu_layout(image,req)
-                elif op=="manga_ocr": payload=_manga_ocr(image,req)
-                elif op=="baberu_ocr": payload=_baberu_ocr(image,req)
-                elif op=="hayai_ocr": payload=_hayai_ocr(image,req)
-                elif op=="ocr48px": payload=_ocr48px(image,req)
-                else: raise ValueError(f"unsupported op: {op}")
+                raise ValueError(f"unsupported batch op: {op}")
+            image=np.load(str(req["image"]),allow_pickle=False)
+            if op=="mangalens": payload=_mangalens(image,req)
+            elif op=="ysg_obb": payload=_ysg_obb(image,req)
+            elif op=="rtdetr_v2": payload=_rtdetr(image,req)
+            elif op=="sam2": payload=_sam2(image,req)
+            elif op=="koharu_layout": payload=_koharu_layout(image,req)
+            else: raise ValueError(f"unsupported op: {op}")
             row={"ok":True,"request_id":rid,**payload}
         except Exception as exc:
             row={"ok":False,"request_id":rid,"error":f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-7000:]}"}
