@@ -28,7 +28,6 @@ from .pipeline_page_prep import prepare_workspace, load_page_inputs
 from .pipeline_bubble_service import primary_bubbles_cached
 from .pipeline_route_stage import run_page_route_stage
 from .pipeline_content_gate import source_has_no_transferable_text
-from .ocr import NullOCRBackend
 from .pipeline_registration_service import register_page_cached, verify_same_page
 from .page_pairing import refine_pairing_with_layout_evidence
 from .pipeline_paired_diff_service import run_paired_diff_stage

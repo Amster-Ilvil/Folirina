@@ -45,8 +45,6 @@ def _model_settings() -> QSettings:
     legacy = QSettings("MangaHDTransfer", "MangaHDTransferStudio")
     keys = (
         "models/hf_source", "models/proxy", "models/ca_bundle",
-        "models/paddle_source", "models/paddle_profile",
-        "models/paddle_det_name", "models/paddle_rec_name",
     )
     for key in keys:
         if not current.contains(key) and legacy.contains(key):
@@ -90,7 +88,7 @@ class ModelPage(QWidget):
         hero_left.addLayout(hero_title_row)
         stats = QHBoxLayout(); stats.setSpacing(0)
         self.hero_page_count = QLabel("页数\n—"); self.hero_page_count.setObjectName("heroStat")
-        self.hero_ocr_state = QLabel("OCR\n待检测"); self.hero_ocr_state.setObjectName("heroStat")
+        self.hero_ocr_state = QLabel("识字\n未使用"); self.hero_ocr_state.setObjectName("heroStat")
         self.hero_reg_state = QLabel("配准\n待检测"); self.hero_reg_state.setObjectName("heroStat")
         self.hero_map_state = QLabel("气泡映射\n安全绑定"); self.hero_map_state.setObjectName("heroStat")
         for widget in (self.hero_page_count,self.hero_ocr_state,self.hero_reg_state,self.hero_map_state):
@@ -334,7 +332,7 @@ class ModelPage(QWidget):
         hardware_layout.addLayout(hform)
         self.device_status = QLabel(); self.device_status.setObjectName("hint"); self.device_status.setWordWrap(True); hardware_layout.addWidget(self.device_status)
         self.m6_auto = QCheckBox("硬件自适应 Native 自动优化"); self.m6_auto.setChecked(True)
-        self.m6_auto.setToolTip("按实际设备自动选择 CPU/MPS/CUDA 等硬件策略、统一内存/显存预算、OCR batch、动态检测尺寸与有界预取；关闭后恢复手动/兼容策略。")
+        self.m6_auto.setToolTip("按实际设备自动选择 CPU/MPS/CUDA 等硬件策略、统一内存/显存预算、动态检测尺寸与有界预取；关闭后恢复手动/兼容策略。")
         self.m6_dynamic_resolution = QCheckBox("M6 动态检测分辨率"); self.m6_dynamic_resolution.setChecked(True)
         self.m6_dynamic_resolution.setToolTip("仅调整检测模型输入尺寸，不改变输出坐标或迁移语义；推理失败仍按原后端回退。")
         hardware_layout.addWidget(self.m6_auto); hardware_layout.addWidget(self.m6_dynamic_resolution)
@@ -358,7 +356,7 @@ class ModelPage(QWidget):
         count = len(getattr(self.window.state, "pairs", []) or [])
         self.hero_page_count.setText(f"页数\n{count if count else '—'}")
         cfg = self.window.state.config
-        self.hero_ocr_state.setText("OCR\n0 OCR")
+        self.hero_ocr_state.setText("识字\n未使用")
         self.hero_reg_state.setText("配准\n" + str(getattr(cfg.registration, "backend", "auto")).upper())
         if pair is None:
             self.hero_preview.setPixmap(QPixmap()); self.hero_preview.setText("选择项目后显示当前 TARGET / 结果页")

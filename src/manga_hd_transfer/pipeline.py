@@ -7,14 +7,12 @@ import numpy as np
 from .config import PipelineConfig
 from .cache import PageStageCache
 from .models import BookProject, BubbleInstance, PagePair, PageProject, QAItem, RegistrationResult, TextBlock, TextUnit, UnitMatch
-from .ocr import OCRBackend
 from .page_management import PageMark
 from .runtime import configure_runtime
 from .pipeline_passthrough import emit_passthrough_page
 from .pipeline_run_lifecycle import run_page_lifecycle
 from .pipeline_page_flow import run_page_flow
 from .pipeline_page_prep import prefetch_page_images
-from .ocr import NullOCRBackend
 from .pipeline_bubble_service import detect_bubbles, bubbles_cached
 from .pipeline_match_service import accepted_matches
 from .book_orchestration import run_book_orchestration
@@ -33,18 +31,17 @@ class TransferPipeline:
     def __init__(
         self,
         config: PipelineConfig | None = None,
-        source_ocr: OCRBackend | None = None,
-        target_ocr: OCRBackend | None = None,
+        source_ocr=None,
+        target_ocr=None,
     ) -> None:
         source_config = config or PipelineConfig()
         self.config = bind_mode_runtime_config(source_config)
         from .publication import delivery_enabled, validate_delivery_runtime
         if delivery_enabled(self.config.export.delivery):
-            # Fail before loading OCR/detector models or processing any pages.
+            # Fail before loading detector models or processing any pages.
             validate_delivery_runtime(self.config.export.delivery)
         self._source_ocr = source_ocr
         self._target_ocr = target_ocr
-        self._ocr_soft_failures: list[str] = []
         configure_runtime(self.config.runtime)
         # Keep all optional PyTorch backends on the same explicit device policy.
         if self.config.registration.device == "auto":
@@ -64,15 +61,11 @@ class TransferPipeline:
             self.config.direct_patch.sr_device = self.config.runtime.device
 
     @property
-    def source_ocr(self) -> OCRBackend:
-        if self._source_ocr is None:
-            self._source_ocr = NullOCRBackend()
+    def source_ocr(self):
         return self._source_ocr
 
     @property
-    def target_ocr(self) -> OCRBackend:
-        if self._target_ocr is None:
-            self._target_ocr = NullOCRBackend()
+    def target_ocr(self):
         return self._target_ocr
 
     def _passthrough_page(

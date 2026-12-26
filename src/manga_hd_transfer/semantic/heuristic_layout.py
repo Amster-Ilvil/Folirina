@@ -80,5 +80,5 @@ def analyze_heuristic(image: np.ndarray, cfg, *, strategy: str = "auto") -> Sema
     route_blocks(blocks, strategy)
     return SemanticLayoutResult(True, "heuristic_manga_layout", blocks, diagnostics={
         "status": "ok", "component_count": len(comps), "group_count": len(groups), "block_count": len(blocks),
-        "note": "fallback semantic layout; PP-DocLayoutV3 runtime unavailable",
+        "note": "built-in heuristic semantic layout",
     })

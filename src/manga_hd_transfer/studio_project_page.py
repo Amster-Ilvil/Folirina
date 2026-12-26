@@ -620,9 +620,7 @@ class ProjectPage(QWidget):
         self.semantic_enabled = QCheckBox("启用漫画语义版面分析")
         self.semantic_enabled.setChecked(bool(getattr(self.window.state.config.semantic, "enabled", False)))
         self.semantic_backend = QComboBox()
-        self.semantic_backend.addItem("自动：PP-DocLayoutV3 → 内置回退", "auto")
-        self.semantic_backend.addItem("PP-DocLayoutV3", "pp_doclayout_v3")
-        self.semantic_backend.addItem("内置 Manga Layout 回退", "heuristic")
+        self.semantic_backend.addItem("内置 Manga Layout", "heuristic")
         self.semantic_strategy = QComboBox()
         self.semantic_strategy.addItem("自动：页码/页眉忽略，正文处理", "auto")
         self.semantic_strategy.addItem("严格：低置信全部复核", "strict")
@@ -822,7 +820,7 @@ class ProjectPage(QWidget):
         # Kept as an internal compatibility widget for older saved UI state, but
         # batch semantics are now explicit buttons instead of a confusing toggle.
         self.resume_check = QCheckBox("断点续跑 / 跳过已完成页面"); self.resume_check.setChecked(True); self.resume_check.setVisible(False)
-        self.cache_check = QCheckBox("复用配准、OCR 与气泡缓存"); self.cache_check.setChecked(True)
+        self.cache_check = QCheckBox("复用配准与气泡缓存"); self.cache_check.setChecked(True)
         self.run_page = QPushButton("处理当前页")
         self.run_book = QPushButton("从头处理整本")
         self.continue_book = QPushButton("继续处理整本")
@@ -1523,7 +1521,7 @@ class ProjectPage(QWidget):
         tcfg.feather_px = int(self.transparent_feather.value())
         scfg = cfg.semantic
         scfg.enabled = bool(self.semantic_enabled.isChecked())
-        scfg.backend = str(self.semantic_backend.currentData() or "auto")
+        scfg.backend = str(self.semantic_backend.currentData() or "heuristic")
         scfg.strategy = str(self.semantic_strategy.currentData() or "auto")
         scfg.apply_to_reveal = bool(self.semantic_apply_reveal.isChecked())
         scfg.save_overlay = bool(self.semantic_save_overlay.isChecked())
@@ -1997,7 +1995,7 @@ class ProjectPage(QWidget):
             self.transparent_expand.setValue(int(tcfg.expand_px)); self.transparent_feather.setValue(int(tcfg.feather_px))
             scfg = s.config.semantic
             self.semantic_enabled.setChecked(bool(getattr(scfg, "enabled", False)))
-            si = self.semantic_backend.findData(str(getattr(scfg, "backend", "auto"))); self.semantic_backend.setCurrentIndex(si if si >= 0 else 0)
+            si = self.semantic_backend.findData("heuristic"); self.semantic_backend.setCurrentIndex(si if si >= 0 else 0)
             si = self.semantic_strategy.findData(str(getattr(scfg, "strategy", "auto"))); self.semantic_strategy.setCurrentIndex(si if si >= 0 else 0)
             self.semantic_apply_reveal.setChecked(bool(getattr(scfg, "apply_to_reveal", True)))
             self.semantic_save_overlay.setChecked(bool(getattr(scfg, "save_overlay", False)))

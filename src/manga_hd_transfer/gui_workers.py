@@ -182,9 +182,7 @@ class AutoPrepareModelsWorker(QThread):
                     if self._stop_if_cancelled():
                         return
 
-                if model_artifact_ready(local_cfg, req) and not (
-                    req.key == "paddle" and runtime_repaired
-                ):
+                if model_artifact_ready(local_cfg, req):
                     self.progress.emit(f"[{index}/{count}] {req.label} 已就绪，跳过下载。")
                     prepared.append(req.label)
                     continue

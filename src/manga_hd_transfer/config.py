@@ -1631,75 +1631,27 @@ class RegistrationConfig(BaseModel):
 
 
 class OCRConfig(BaseModel):
-    backend: str = "none"  # Kept so older project files still load. Transfer routes do not recognize text.
-    source_backend: str | None = None
-    target_backend: str | None = None
-    source_lang: str = "ch"
-    target_lang: str = "japan"
-    ocr_version: str = "PP-OCRv5"
-    # PaddleX model-hub source. ``auto`` retries ModelScope/BOS/AIStudio/HF
-    # before OCR starts; an explicit source disables fallback for reproducibility.
-    paddle_model_source: str = "auto"
-    # Model profile is independent from download source.  Keep legacy_v5_auto as
-    # the default so existing projects do not silently change OCR output.
-    paddle_model_profile: str = "ppocr_v6_medium"
-    # Advanced explicit PaddleX model names. Used when profile == custom.
-    paddle_text_detection_model_name: str | None = None
-    paddle_text_recognition_model_name: str | None = None
-    # Optional explicit local model directories. When both are set, PaddleOCR
-    # stays fully offline regardless of the selected hub source/profile.
-    paddle_text_detection_model_dir: str | None = None
-    paddle_text_recognition_model_dir: str | None = None
+    """Compatibility shell for older project files.
+
+    Transfer routes do not recognize text. Extra OCR engine fields from older
+    configs are ignored. Koharu layout fields remain here only so older saved
+    projects can still point at a local Koharu checkpoint.
+    """
+    backend: str = "none"
+    source_backend: str | None = "none"
+    target_backend: str | None = "none"
     min_confidence: float = 0.66
-    retry_confidence: float = 0.80
-    sidecar_suffix: str = ".ocr.json"
-    # Whole-book external OCR exports. Structured PaddleOCR-VL / PP-Structure
-    # JSON is preferred because it preserves per-block polygons. Markdown can be
-    # selected too; a matching JSON companion is discovered automatically when
-    # present. start_page is the 1-based local image ordinal corresponding to
-    # external result item 0 (e.g. pages 5-52 => start_page=5).
-    external_source_ocr_path: str | None = None
-    external_target_ocr_path: str | None = None
-    external_source_start_page: int = 1
-    external_target_start_page: int = 1
-    external_ocr_ignore_labels: list[str] = Field(default_factory=lambda: [
-        "number", "footnote", "header", "header_image", "footer", "footer_image",
-        "aside_text", "image", "figure", "chart", "formula", "table", "seal",
-    ])
-    # Koharu-compatible crop OCR engines. Whole-page recognition uses the
-    # optional Koharu Layout detector; recognize_region can call the crop model
-    # directly. Models are local/explicit and are never pulled at import time.
-    manga_ocr_model_path: str | None = None
-    baberu_ocr_model_path: str | None = None
-    coreml_onnx_backend: str = "auto"  # auto|ane|coreml|cpu
-    coreml_model_cache_dir: str | None = None
-    coreml_profile_compute_plan: bool = False
-    paddle_coreml_compute_units: str = "ane"  # ane|gpu|all|cpu; explicit Paddle ONNXRuntime bridge only
-    ocr_batch_auto: bool = True
-    ocr_batch_size: int = 8
-    # A batch failure must never fail an otherwise valid page. The current chunk
-    # is retried serially and the fallback reason is preserved in block metadata.
-    ocr_batch_serial_fallback: bool = True
-    ocr48px_model_path: str | None = None
-    # Hayai OCR 2.3 package, defaulting to the v2.5-nova checkpoint. It is an
-    # independent crop OCR beside Manga OCR / Baberu / 48px, never a replacement.
-    # The official Nova model exposes 256 / 384 / 512 NaFlex budgets; Folirina
-    # defaults to 384 as the balanced profile. LiteRT is fixed at 256 upstream.
-    hayai_ocr_model_cache_dir: str | None = None
-    hayai_ocr_quantize: str = "none"  # none|int8|int4
-    hayai_ocr_use_v2: bool = False  # compatibility switch; False => v2.5-nova
-    hayai_ocr_backend: str = "auto"  # auto|torch|litert|onnx_int8
-    hayai_ocr_max_num_patches: int = 384  # 256|384|512; LiteRT coerces to 256
-    hayai_ocr_assumed_confidence: float = 0.74
-    # NDL OCR Lite is an optional full-page/reference OCR path. It is kept
-    # isolated from the main GUI and from Paddle; CoreML is experimental and
-    # always falls back to the official CPU execution path.
-    ndlocr_lite_runtime_path: str | None = None
-    ndlocr_lite_source_path: str | None = None
-    ndlocr_lite_coreml_auto: bool = True
-    ndlocr_lite_coreml_compute_units: str = "ane"  # ane|gpu|all|cpu
-    ndlocr_lite_assumed_confidence: float = 0.72
-    ndlocr_lite_timeout_seconds: int = 300
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_retired_ocr_backends(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        data["backend"] = "none"
+        data["source_backend"] = "none"
+        data["target_backend"] = "none"
+        return data
     koharu_highres_text_threshold: float = 0.25
     koharu_highres_sfx_threshold: float = 0.30
     koharu_highres_bubble_threshold: float = 0.50
@@ -1708,94 +1660,6 @@ class OCRConfig(BaseModel):
     koharu_layout_text_threshold: float = 0.25
     koharu_layout_sfx_threshold: float = 0.20
     koharu_layout_shape: int = 1152
-    koharu_crop_padding_ratio: float = 0.08
-    koharu_ocr_max_new_tokens: int = 128
-    # 48px AR OCR uses a verified official checkpoint + pinned upstream network
-    # source in the isolated Torch runtime. Nothing is downloaded at startup.
-    # An external command remains an optional compatibility fallback.
-    # Placeholders: {input}, {output}. The runner writes UTF-8 text or JSON.
-    ocr48px_command: str | None = None
-    ocr48px_allow_shell: bool = False
-    ocr48px_timeout_seconds: int = 120
-    preserve_line_breaks: bool = True
-    retry_low_confidence: bool = True
-    retry_scale: float = 2.0
-    # Missing optional OCR packages must not crash Direct/Mask/Auto processing.
-    # When the requested engine is unavailable, the pipeline may fall back to a
-    # lightweight OCR already present in the current runtime instead of
-    # discarding OCR evidence entirely. Use ``none`` to keep the old Null-OCR
-    # behaviour.
-    soft_fail_missing_backend: bool = True
-    soft_fail_fallback_backend: str = "tesseract"  # tesseract|none
-    # Lightweight cloud/runtime Tesseract fallback. Manga region OCR rotates
-    # vertical crops to horizontal reading order before recognition so columns
-    # become top-to-bottom lines and can be reconstructed deterministically.
-    tesseract_rotate_vertical_regions: bool = True
-    tesseract_region_vertical_aspect: float = 1.12
-    tesseract_retry_otsu_on_empty: bool = True
-    tesseract_min_confidence: float = 0.42
-    # Hard per-process guard for cloud/headless fallback OCR. Artwork-heavy
-    # false-positive regions must never stall a whole page/book.
-    # Cloud/runtime Tesseract is a fallback, never a reason to stall a page.
-    # Bound both each subprocess call and the total work spent on one manga
-    # region; difficult false-positive art regions are then held for review.
-    tesseract_call_timeout_seconds: float = 3.0
-    tesseract_region_budget_seconds: float = 7.0
-    # Column refinement is bounded: manga text regions normally contain only a
-    # handful of vertical columns. Art/linework false positives can expose dozens
-    # of narrow bands and must never fan out into unbounded OCR calls.
-    tesseract_column_refine_enabled: bool = True
-    tesseract_max_column_retries: int = 8
-    tesseract_column_replace_conf_gain: float = 0.08
-    tesseract_consensus_min_routes: int = 2
-    tesseract_consensus_min_char_coverage: float = 0.74
-    tesseract_consensus_min_length_ratio: float = 0.88
-    tesseract_consensus_min_pairwise_agreement: float = 0.50
-    # Tesseract fallback may contain one weak vertical column even when the
-    # region median looks healthy. Cap such regions below the publication gate
-    # so the target remains intact and the GUI exposes a review item.
-    tesseract_region_review_min_child_confidence: float = 0.62
-    tesseract_region_review_min_consensus_coverage: float = 0.90
-    tesseract_region_review_min_consensus_agreement: float = 0.55
-    tesseract_region_review_confidence_cap: float = 0.64
-    # When the projected SOURCE text covers only part of the paired bubble,
-    # compare OCR on the masked and original bounded crop. A material transcript
-    # disagreement is review-only even if one route reports high confidence;
-    # this catches high-confidence common-mode errors caused by mask clipping.
-    tesseract_unmasked_compare_projection_coverage: float = 0.72
-    tesseract_unmasked_disagreement_min_ratio: float = 0.96
-    tesseract_unmasked_override_confidence_gain: float = 0.10
-    # Multi-route column consensus is reserved for genuinely suspicious columns
-    # (missing, low confidence, or PSM disagreement).  Rechecking every healthy
-    # column multiplies OCR calls without improving publication quality.
-    tesseract_max_consensus_columns: int = 3
-    tesseract_consensus_trigger_confidence: float = 0.90
-    tesseract_psm_column_conf_gain: float = 0.08
-    # Extra deterministic variants for photographed/reflective old editions.
-    photo_ocr_preprocess: bool = True
-    photo_ocr_clahe_clip: float = 2.2
-    photo_ocr_deskew_local: bool = True
-    rectify_source_with_registration: bool = True
-    rectify_min_registration_confidence: float = 0.65
-    # Preserve the old photo's sampling density during registration-assisted OCR.
-    # A 2400px phone photo must not be collapsed to an 850px master before OCR.
-    rectify_preserve_source_resolution: bool = True
-    rectify_max_scale: float = 3.0
-    rectify_max_long_side: int = 3600
-    # v0.8.9: default macOS Apple OCR follows Novel-formatter: a Swift
-    # VisionKit ImageAnalyzer/Live Text helper first, then the user's macOS
-    # ExtractText shortcut.  This path is text-only; manga bubble geometry is
-    # supplied by the paired-difference detector instead of Vision bounding boxes.
-    apple_shortcut_name: str = "ExtractText"
-    apple_live_text_timeout: float = 45.0
-    apple_live_text_assumed_confidence: float = 0.88
-    apple_live_text_region_padding_ratio: float = 0.08
-    apple_live_text_region_min_side_px: int = 28
-    apple_live_text_region_whiten_outside_mask: bool = True
-    # If both VisionKit and ExtractText are unavailable, mask_replace must still
-    # finish with its reversible low-confidence Chinese glyph candidate instead
-    # of failing every page in a long batch. QA will mark missing OCR evidence.
-    apple_live_text_soft_fail: bool = True
 
 
 class BubbleConfig(BaseModel):
@@ -2097,22 +1961,16 @@ class ExportConfig(BaseModel):
 class SemanticLayoutConfig(BaseModel):
     """Front-end semantic layout layer; renderers remain unchanged.
 
-    PP-DocLayoutV3 is the preferred provider.  When its runtime/model is absent,
-    the optional heuristic fallback still provides a deterministic analysis layer
-    for QA and safe semantic filtering without downloading anything silently.
+    Layout analysis uses the built-in heuristic. Extra fields from older
+    configs are ignored.
     """
     enabled: bool = False
-    backend: str = "auto"  # auto|pp_doclayout_v3|heuristic
+    backend: str = "heuristic"  # heuristic
     strategy: str = "auto"  # auto|strict|loose|analysis_only
     apply_to_reveal: bool = True
     apply_to_direct: bool = False  # hook reserved; stable renderer untouched in v2.2.0
     apply_to_mask: bool = False  # hook reserved; stable renderer untouched in v2.2.0
     fallback_heuristic: bool = True
-    paddle_model_name: str = "PP-DocLayoutV3"
-    paddle_model_dir: str | None = None
-    paddle_allow_model_downloads: bool = False
-    paddle_device: str = "cpu"
-    paddle_threshold: float = 0.30
     heuristic_min_components: int = 2
     max_blocks: int = 128
     header_top_ratio: float = 0.14

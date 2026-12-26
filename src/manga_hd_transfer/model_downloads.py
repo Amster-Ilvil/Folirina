@@ -268,7 +268,6 @@ def _hf(repo: str, filename: str) -> str:
 def diagnose_download_network(timeout: float = 4.0) -> dict[str, dict[str, Any]]:
     """Small DNS/TCP diagnostic for the GUI; never downloads a model."""
     hosts = [
-        "www.paddlepaddle.org.cn",
         "pypi.org",
         "pypi.tuna.tsinghua.edu.cn",
         "mirrors.aliyun.com",
@@ -290,7 +289,7 @@ def diagnose_download_network(timeout: float = 4.0) -> dict[str, dict[str, Any]]
     return out
 
 
-def apply_download_network_settings(*, proxy: str = "", hf_source: str = "auto", ca_bundle: str = "", paddle_source: str = "auto") -> None:
+def apply_download_network_settings(*, proxy: str = "", hf_source: str = "auto", ca_bundle: str = "") -> None:
     """Apply process-local model/dependency network settings."""
     global _MODEL_PROXY_OVERRIDE
     proxy = str(proxy or "").strip()

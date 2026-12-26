@@ -22,7 +22,6 @@ from .detector_policy import (
 )
 from .layout_evidence import collect_koharu_layout_evidence_cached
 from .models import BubbleInstance, TextBlock
-from .ocr import OCRBackend
 from .pipeline_bubble_service import bubbles_cached, primary_bubbles_cached
 
 
@@ -39,8 +38,7 @@ def _detector_only_blocks_and_bubbles(
     """Return geometry from the selected Detector Policy without hidden Koharu.
 
     Koharu primary can provide text/SFX and bubble instances. MangaLens/RT-DETR
-    primaries provide bubble geometry only. MTU owns its separate recognition
-    pipeline. Auxiliaries are only consulted
+    primaries provide bubble geometry only. Auxiliaries are only consulted
     through ``bubbles_cached`` according to the configured strategy.
     """
     if koharu_is_primary(config.bubbles):
@@ -96,7 +94,7 @@ def _layout_only_blocks_and_bubbles(*args, **kwargs):
 
 @dataclass
 class TextStageResult:
-    source_backend: OCRBackend | None
+    source_backend: object | None
     source_blocks: list[TextBlock]
     target_blocks: list[TextBlock]
     source_bubbles: list[BubbleInstance]
@@ -118,8 +116,8 @@ def run_text_stage(
     registration: Any,
     cache: PageStageCache,
     stats: dict[str, str],
-    get_source_backend: Callable[[], OCRBackend],
-    get_target_backend: Callable[[], OCRBackend],
+    get_source_backend: Callable[[], object],
+    get_target_backend: Callable[[], object],
 ) -> TextStageResult:
     if mode not in {"direct_patch", "mask_replace", "auto"}:
         raise RuntimeError(f"Mode {mode!r} must use its isolated route, not the legacy text stage")

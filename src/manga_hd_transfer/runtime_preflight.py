@@ -35,10 +35,6 @@ class RuntimePreflightPlan:
         return not self.requirements
 
 
-def required_paddle_profiles(config: PipelineConfig) -> tuple[str, ...]:
-    return ()
-
-
 def plan_runtime_requirements(config: PipelineConfig) -> RuntimePreflightPlan:
     """Plan model/runtime preparation for the selected mode."""
     rows: list[RuntimeRequirement] = []
@@ -111,6 +107,6 @@ def pending_model_requirements(config: PipelineConfig, plan: RuntimePreflightPla
 
 
 __all__ = [
-    "RuntimeRequirement", "RuntimePreflightPlan", "required_paddle_profiles",
+    "RuntimeRequirement", "RuntimePreflightPlan",
     "plan_runtime_requirements", "model_artifact_ready", "pending_model_requirements",
 ]
