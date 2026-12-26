@@ -106,4 +106,7 @@ def test_workspace_restore_matches_decomposed_unicode_artifact_names(monkeypatch
     row = {"source": source, "edits": [], "message": "待检测"}
 
     assert state.restore_page(source.stem, row) == "found"
-    assert row["export"].name == exported.name
+    # macOS filesystems may report an NFC spelling for an NFD-backed entry.
+    assert unicodedata.normalize("NFC", row["export"].name) == unicodedata.normalize(
+        "NFC", exported.name)
+    assert service.sha(row["export"]) == service.sha(exported)

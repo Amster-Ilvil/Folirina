@@ -226,6 +226,9 @@ def page_job_fingerprint(pair: PagePair, config: Any, *, scoped_config_payload: 
             cfg = dict(cfg); cfg['direct_patch'] = dict(cfg['direct_patch'])
             cfg['direct_patch'].pop('approved_source_exclusion_dir', None)
             payload['config'] = cfg
+    if (cfg.get("transfer") or {}).get("mode") == "mtu_replace":
+        from .modes.mtu_replace.installation import installation_fingerprint
+        payload["mtu_installation"] = installation_fingerprint(cfg.get("mtu_replace") or {})
     # External OCR is an input artifact, not merely a configuration string.
     # If the user replaces/corrects the JSON/MD in place, completed Reletter /
     # Mask/Hybrid pages must become stale instead of silently reusing old text.

@@ -20,10 +20,6 @@ from .font_catalog import discover_fonts, import_font_to_library, persist_font_e
 from .manual_effect import map_target_bbox_to_source
 from .gui_dialogs import confirm_action
 from .studio_review_views import RegionSelectView, OCRLayoutPreviewView
-from .modes.reletter import ocr_edit_blocks as _reletter_ocr_edit_blocks
-from .modes.reletter import ocr_edit_render as _reletter_ocr_edit_render
-from .modes.hybrid import ocr_edit_blocks as _hybrid_ocr_edit_blocks
-from .modes.hybrid import ocr_edit_render as _hybrid_ocr_edit_render
 from . import ocr_edit_blocks as _shared_ocr_edit_blocks
 from . import ocr_edit_render as _shared_ocr_edit_render
 
@@ -39,10 +35,6 @@ def _confirm_destructive_action(parent, title: str, message: str, *, confirm_tex
 
 def _ocr_mode_modules(mode: str):
     key = str(mode or "").strip().lower()
-    if key == "hybrid":
-        return _hybrid_ocr_edit_blocks, _hybrid_ocr_edit_render
-    if key == "reletter":
-        return _reletter_ocr_edit_blocks, _reletter_ocr_edit_render
     if _shared_ocr_edit_blocks.is_ocr_edit_mode(key):
         return _shared_ocr_edit_blocks, _shared_ocr_edit_render
     return None, None
@@ -143,7 +135,7 @@ class OCRBlockEditorDialog(QDialog):
         # locator and therefore could not run.
         self._preview_box_role="locator"
         self._preview_timer=QTimer(self); self._preview_timer.setSingleShot(True); self._preview_timer.setInterval(150); self._preview_timer.timeout.connect(self._start_preview)
-        mode_label={"direct_patch":"Direct · 人工 OCR","mask_replace":"精准蒙版 · 人工 OCR","hybrid":"精准蒙版+OCR","reletter":"OCR重排"}.get(self.mode,"人工 OCR")
+        mode_label={"direct_patch":"Direct · 人工 OCR","mask_replace":"精准蒙版 · 人工 OCR",}.get(self.mode,"人工 OCR")
         self.setWindowTitle("人工 OCR 实时排版编辑器 · " + mode_label)
         _configure_responsive_dialog(self,(1740,1050),(1120,740))
         root=QVBoxLayout(self); root.setContentsMargins(10,10,10,10); root.setSpacing(7)
@@ -506,3 +498,4 @@ class OCRBlockEditorDialog(QDialog):
         try: row=import_font_to_library(path)
         except Exception as exc: self.ocr_status.setText(f"字体导入失败：{exc}"); return
         self.font.setText(str(row.get("path") or "")); self._refresh_font_catalog(); self.ocr_status.setText(f"已导入字体库：{row.get('name') or Path(path).stem}"); self._schedule_preview()
+

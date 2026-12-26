@@ -7,6 +7,10 @@ from typing import Any
 from .config import PipelineConfig
 from .models import PagePair
 
+# Interactive route only: this key is never written to PipelineConfig.transfer.mode.
+TEXT_LAYER_REPLACE = "text_layer_replace"
+TEXT_LAYER_REPLACE_LABEL = "中日文字图层替换（复核）"
+
 
 def studio_default_config() -> PipelineConfig:
     """Return GUI defaults without importing Qt.
@@ -45,6 +49,7 @@ class StudioState:
     # that a full-book pairing has been performed.
     book_pairing_ready: bool = False
     restored_processed_only: bool = False
+    studio_transfer_route: str = ""
 
     def remember_completed_project(self, project, *, limit: int = 2) -> None:
         """Bound GUI-only array retention; persisted page workspaces stay intact."""
@@ -56,4 +61,4 @@ class StudioState:
             self.projects_by_page.pop(next(iter(self.projects_by_page)))
 
 
-__all__ = ["StudioState", "studio_default_config"]
+__all__ = ["StudioState", "studio_default_config", "TEXT_LAYER_REPLACE", "TEXT_LAYER_REPLACE_LABEL"]

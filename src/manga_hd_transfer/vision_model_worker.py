@@ -440,6 +440,40 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
         model_context.device = torch.device(effective_device)
 
     variant = str(req.get("variant", "1152"))
+    if bool(req.get("mr_groups")):
+        try:
+            from .koharu_mr_groups import detect_highres_groups, detect_native_1152_groups, encode_groups
+        except ImportError:
+            from koharu_mr_groups import detect_highres_groups, detect_native_1152_groups, encode_groups
+        started = time.perf_counter()
+        if variant == "highres":
+            groups = detect_highres_groups(model, image, effective_device, precision)
+        else:
+            from PIL import Image
+            orig_h, orig_w = image.shape[:2]
+            model_shape = max(512, int(req.get("shape", 1152)))
+            rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            pil = Image.fromarray(rgb)
+            threshold = min(0.35, 0.40, 0.50)
+            kwargs = {"threshold": threshold, "shape": (model_shape, model_shape), "include_source_image": False}
+            with torch.inference_mode():
+                try:
+                    det = model.predict(pil, **kwargs)
+                except TypeError:
+                    kwargs.pop("include_source_image", None)
+                    det = model.predict(pil, **kwargs)
+            groups = detect_native_1152_groups(det, (orig_h, orig_w), (orig_h, orig_w))
+        return {
+            "groups": encode_groups(groups),
+            "counts": [len(group) for group in groups],
+            "device": effective_device,
+            "model_variant": variant,
+            "mr_groups": True,
+            "model_cache_hit": model_cache_hit,
+            "model_load_seconds": model_load_seconds,
+            "predict_seconds": round(time.perf_counter() - started, 4),
+            "isolated_runtime": True,
+        }
     if variant == "highres":
         try:
             from .koharu_highres import predict_highres

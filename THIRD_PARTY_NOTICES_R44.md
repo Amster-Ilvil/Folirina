@@ -1,0 +1,2 @@
+# MR compatibility mode
+The two upstream functions grow and compose are copied verbatim from KeeE-dor/manga-remake-rs (commit a435520ab3a95685a34d6d3ee2fafc492011b24d), under MIT. Copyright (c) 2026 KeeE-dor / manga-remake-rs contributors. The upstream license is included in third_party/manga-remake-rs-MIT.txt. No upstream model weight, inference runtime, external project or data is redistributed. Folirina's own existing ONNX runtime is used and the mode explicitly differs from MR full Hybrid/1920/RoMa.

@@ -9,18 +9,18 @@ from .roundtrip_composite import read,align,apply
 def save_json(path,x):path.write_text(json.dumps(x,ensure_ascii=False,indent=2),encoding='utf-8')
 def sha(p):return hashlib.sha256(p.read_bytes()).hexdigest()
 
-def detect(s,im,*,focused=False,include_sfx=True):
+def detect(s,im,*,focused=False,include_sfx=True,paired=False):
     from .roundtrip_focus import apply_focus
     h,w=im.shape[:2]
     rgb=cv.resize(im,(1152,1152),interpolation=cv.INTER_LINEAR).astype('float32')/255.
     rgb=(rgb-np.float32([.485,.456,.406]))/np.float32([.229,.224,.225])
-    outputs=s.run(['dets','labels','masks'] if focused else ['dets','labels'],{'input':np.ascontiguousarray(rgb.transpose(2,0,1)[None])})
+    outputs=s.run(['dets','labels','masks'] if (focused or paired) else ['dets','labels'],{'input':np.ascontiguousarray(rgb.transpose(2,0,1)[None])})
     dets,logits=outputs[:2]
     bubbles=[]
     reg=[]
     for i,(b,l) in enumerate(zip(dets[0],logits[0])):
         k=int(l[:4].argmax());score=float(1/(1+np.exp(-float(l[k]))))
-        if k>(2 if focused else 1) or (k==1 and not include_sfx) or score<[.25,.20,.50][k]:continue
+        if k>(2 if focused else 1) or (k==1 and not include_sfx) or score<([.15,.15,.50] if paired else [.25,.20,.50])[k]:continue
         x,y,ww,hh=map(float,b)
         a=max(0,int((x-ww/2)*w));c=min(w,math.ceil((x+ww/2)*w));b=max(0,int((y-hh/2)*h));d=min(h,math.ceil((y+hh/2)*h))
         if c-a<5 or d-b<5:continue
@@ -28,11 +28,14 @@ def detect(s,im,*,focused=False,include_sfx=True):
             bubbles.append(dict(bbox_xyxy=[a,b,c,d],mask=outputs[2][0][i]>0));continue
         dx=min(83,max(29,round((c-a)*.32)));dy=min(100,max(32,round((d-b)*.24)))
         reg.append(dict(id=f'q{i:03d}',origin='koharu',label=['text','sfx'][k],score=score,bbox_xyxy=[a,b,c,d],gemini_context_bbox_xyxy=[max(0,a-dx),max(0,b-dy),min(w,c+dx),min(h,d+dy)]))
-        if focused:
+        if focused or paired:
             from .koharu_mask_codec import encode_mask
             payload=encode_mask(outputs[2][0][i]>0)
             if payload is not None:
                 reg[-1]['cleanup_glyph_mask']=payload
+    if paired:
+        from .roundtrip_candidate_fusion import fuse_candidates
+        reg=fuse_candidates(reg,w,h)
     return apply_focus(reg,bubbles,w,h) if focused else widen_sparse_context(reg,w,h)
 
 def widen_sparse_context(reg,w,h):
@@ -46,6 +49,8 @@ def widen_sparse_context(reg,w,h):
     return reg
 
 def export(model, originals, out):
+    import os
+    os.environ.setdefault('ORT_DISABLE_TELEMETRY','1')
     import onnxruntime as ort
     so=ort.SessionOptions();so.intra_op_num_threads=4;so.inter_op_num_threads=1
     session=ort.InferenceSession(str(model),sess_options=so,providers=['CPUExecutionProvider'])

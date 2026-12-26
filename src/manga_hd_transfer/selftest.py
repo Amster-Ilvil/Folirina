@@ -9,6 +9,7 @@ import socket
 import threading
 import tomllib
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -16,13 +17,12 @@ import numpy as np
 from .config import PipelineConfig
 from .io_utils import write_image, read_image, save_json, load_json
 from .models import PagePair, TextBlock, TextUnit, BubbleInstance
-from .ocr import InjectedOCRBackend, NullOCRBackend, OCRBackend
+from .ocr import InjectedOCRBackend, NullOCRBackend
 from .pipeline import TransferPipeline
 from .qa import qa_summary
-from .review_apply import apply_manual_force_transfer_review, reset_manual_force_transfer_review, apply_review_page
+from .review_apply import apply_manual_force_transfer_review, reset_manual_force_transfer_review
 from .manual_effect import _augment_colored_manual_text_masks
 from .lettering import fit_text, textbox_safe_mask, find_default_font, find_font_for_text
-from .reletter_regions import detect_target_text_regions
 from .mode_contracts import get_mode_contract, archive_review_state_if_mode_changed, mode_execution_violations
 from .cache import page_job_fingerprint
 from .page_management import PageMark
@@ -105,21 +105,36 @@ def _run_selftest_fixtures() -> dict:
         sb=tuple(v*.7 for v in box)
         cv2.rectangle(source,(int(sb[0]),int(sb[1])),(int(sb[2]),int(sb[3])),(255,255,255),-1); _fake_text(source,sb,2)
         sp,tp=root/"cn.png",root/"jp.png"; write_image(sp,source); write_image(tp,target)
-        sblock=TextBlock("s",[(sb[0],sb[1]),(sb[2],sb[1]),(sb[2],sb[3]),(sb[0],sb[3])],"这是离线自检中文译文。",.99,reading_order=0)
-        tblock=TextBlock("t",[(box[0],box[1]),(box[2],box[1]),(box[2],box[3]),(box[0],box[3])],"日本語",.99,reading_order=0)
-        cfg=PipelineConfig(); cfg.transfer.mode="reletter"; cfg.registration.backend="opencv"; cfg.registration.feature="orb"; cfg.registration.min_matches=6; cfg.registration.review_confidence=.35; cfg.qa.registration_min_confidence=.35; cfg.matching.review_confidence=.35; cfg.qa.match_min_confidence=.35; cfg.export.layer_bundle=False
-        p=TransferPipeline(cfg,InjectedOCRBackend([sblock]),InjectedOCRBackend([tblock]))
-        pair=PagePair(str(sp),str(tp),0,0,.99,.01,[])
-        _selftest_stage("reletter_pipeline")
-        project=p.process_page(pair,root/"out")
-        summary=qa_summary(project.qa)
-        checks={
+        cfg = PipelineConfig()
+        cfg.registration.backend = "opencv"
+        cfg.registration.feature = "orb"
+        cfg.registration.min_matches = 6
+        cfg.registration.review_confidence = .35
+        cfg.qa.registration_min_confidence = .35
+        cfg.matching.review_confidence = .35
+        cfg.qa.match_min_confidence = .35
+        cfg.export.layer_bundle = False
+        mtu_cfg = cfg.model_copy(deep=True)
+        mtu_cfg.transfer.mode = "mtu_replace"
+        pair = PagePair(str(sp), str(tp), 0, 0, .99, .01, [])
+        mtu_out = root / "out"
+        repaired = target.copy()
+        repaired[660:740, 235:365] = 255
+        rendered = repaired.copy()
+        _fake_text(rendered, box, 2)
+        erase_mask = np.zeros(target.shape[:2], dtype=np.uint8)
+        erase_mask[660:740, 235:365] = 255
+        worker_reply = (rendered, repaired, erase_mask, {"device": "fixture", "regions": [], "applied_count": 1})
+        _selftest_stage("mtu_replace_pipeline")
+        with patch("manga_hd_transfer.modes.mtu_replace.route._run_worker", return_value=worker_reply):
+            project = TransferPipeline(mtu_cfg).process_page(pair, mtu_out)
+        summary = qa_summary(project.qa)
+        checks = {
             "registration_confidence": project.registration.confidence >= .35,
-            "auto_match": int(project.meta.get("auto_applied_count") or 0)>=1,
-            "lettering": bool(project.lettering and project.lettering[0].success),
+            "mtu_pipeline_applied": project.meta.get("auto_applied_count") == 1,
+            "mtu_final_matches_worker": bool(np.array_equal(read_image(mtu_out / "final.png"), rendered)),
             "qa": summary["pass"],
-            "final_exists": (root/"out"/"final.png").exists(),
-            "project_exists": (root/"out"/"project.json").exists(),
+            "project_exists": (mtu_out / "project.json").exists(),
         }
 
         # Use a same-size mask fixture so the release selftest validates the
@@ -292,41 +307,6 @@ def _run_selftest_fixtures() -> dict:
             "baseline_preservation_recorded": bool(gdiag.get("baseline_source_preserved")),
         }
 
-        # v2.0.30: HD reletter must use paired-diff geometry even with a
-        # transcript-only OCR backend, and must not inherit paired_diff's OCR-skip
-        # shortcut. This is the real macOS failure mode that made the selector
-        # appear to have no effect.
-        class _FakeRegionTextOCR(OCRBackend):
-            region_text_only = True
-            def recognize(self, image, *, image_path=None):
-                h,w=image.shape[:2]
-                return [TextBlock("region",[(0,0),(w,0),(w,h),(0,h)],"高清重排回归测试",.99,reading_order=0)]
-
-        rroot=root/"reletter_paired_regions"; rroot.mkdir(parents=True,exist_ok=True)
-        rh,rw=900,650
-        rt=np.full((rh,rw,3),255,np.uint8); rs=rt.copy()
-        for im in (rt,rs):
-            cv2.rectangle(im,(25,25),(625,875),(0,0,0),4)
-            cv2.ellipse(im,(330,255),(130,90),0,0,360,(0,0,0),4)
-        for x in (300,320,340,360,380): cv2.rectangle(rt,(x,205),(x+8,305),(0,0,0),-1)
-        for y in (225,250,275): cv2.rectangle(rs,(260,y),(400,y+9),(0,0,0),-1)
-        rsp,rtp=rroot/"cn.png",rroot/"jp.png"; write_image(rsp,rs); write_image(rtp,rt)
-        rcfg=PipelineConfig(); rcfg.transfer.mode="reletter"; rcfg.registration.backend="opencv"; rcfg.registration.feature="orb"; rcfg.registration.min_matches=6
-        rcfg.registration.review_confidence=.35; rcfg.qa.registration_min_confidence=.35; rcfg.matching.review_confidence=.35; rcfg.qa.match_min_confidence=.35
-        rcfg.export.layer_bundle=False; rcfg.mask_replace.paired_diff_enabled=True; rcfg.mask_replace.paired_diff_skip_ocr=True
-        _selftest_stage("reletter_paired_pipeline")
-        rproject=TransferPipeline(rcfg,_FakeRegionTextOCR(),NullOCRBackend()).process_page(PagePair(str(rsp),str(rtp),0,0,.99,.01,[]),rroot/"out")
-        rcache=dict(rproject.meta.get("cache") or {})
-        rmeta=dict(rproject.meta.get("reletter") or {})
-        reletter_checks={
-            "paired_region_ocr_used": str(rcache.get("ocr_source","")) in {"hit_paired_regions","miss_paired_regions"},
-            "target_geometry_synthetic": str(rcache.get("ocr_target","")) == "geometry_only",
-            "not_skipped_ocr": not str(rcache.get("ocr_source","")).startswith("skipped"),
-            "reletter_applied": bool(rproject.lettering and any(x.success for x in rproject.lettering)),
-            "diagnostics_recorded": bool(rmeta.get("requested")) and bool(rmeta.get("paired_geometry_used")),
-            "final_exists": (rroot/"out"/"final.png").exists(),
-        }
-
         # A source-derived preferred pitch is a preference, not a hard failure.
         # Verify that a too-large hint falls back to a smaller safe size rather
         # than producing an empty balloon.
@@ -342,7 +322,7 @@ def _run_selftest_fixtures() -> dict:
             "safe_coverage": bool(lres.success and lres.coverage_inside_safe >= lcfg.min_safe_coverage),
         }
 
-        # v2.0.31: constrain HD relettering to the detected text-box region
+        # Retained generic manual-layout regression: constrain text to its user-approved box
         # rather than the full bubble interior, so text stays aligned with the
         # original Japanese placement.
         bh,bw=220,260
@@ -360,36 +340,6 @@ def _run_selftest_fixtures() -> dict:
             "textbox_mask_is_tighter_than_bubble": bool(tmask is not None and cv2.countNonZero(tmask) < cv2.countNonZero(bb)*0.72),
             "textbox_fit_succeeds": bool(tres.success),
             "textbox_fit_centered_near_text_region": bool(abs(rcx-tcx) <= 26 and abs(rcy-tcy) <= 26),
-        }
-
-        # v2.0.33: target-driven reletter region identity. A compound balloon
-        # with two diagonal text islands must split into two immutable regions,
-        # while tiny non-text structural noise must be rejected. This geometry is
-        # isolated to reletter and is never used by Direct/Mask/Hybrid.
-        th,tw=300,320
-        target_region_img=np.full((th,tw,3),255,np.uint8)
-        tmask=np.zeros((th,tw),np.uint8); cv2.ellipse(tmask,(160,145),(130,115),0,0,360,255,-1)
-        tsafe=cv2.erode(tmask,cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(9,9)))
-        # upper-right vertical block
-        for x in (190,212,234):
-            for y in (62,82,102,122,142): cv2.rectangle(target_region_img,(x,y),(x+10,y+13),(0,0,0),-1)
-        # lower-left vertical block
-        for x in (72,94,116):
-            for y in (150,170,190,210): cv2.rectangle(target_region_img,(x,y),(x+10,y+13),(0,0,0),-1)
-        compound=BubbleInstance("compound",[(25,25),(295,25),(295,270),(25,270)],1.0,"speech",[],tmask,tsafe,{})
-        compound_regions=detect_target_text_regions(target_region_img,compound)
-        noise_img=np.full((120,180,3),255,np.uint8); noise_mask=np.zeros((120,180),np.uint8); cv2.rectangle(noise_mask,(20,20),(160,100),255,-1)
-        for x,y in ((50,45),(65,51),(80,57),(95,63),(110,69)):
-            cv2.rectangle(noise_img,(x,y),(x+3,y+1),(0,0,0),-1)
-        noise=BubbleInstance("noise",[(20,20),(160,20),(160,100),(20,100)],1.0,"speech",[],noise_mask,noise_mask.copy(),{})
-        noise_regions=detect_target_text_regions(noise_img,noise)
-        target_driven_region_checks={
-            "compound_split_into_two": len(compound_regions)==2,
-            "compound_regions_vertical": len(compound_regions)==2 and all(r.orientation=="vertical" for r in compound_regions),
-            "compound_ids_unique": len({r.id for r in compound_regions})==len(compound_regions),
-            "tiny_artifact_rejected": len(noise_regions)==0,
-            "target_grid_hints_exist": bool(compound_regions and all(int(r.diagnostics.get("estimated_columns") or 0) >= 1 and float(r.diagnostics.get("target_glyph_pitch_px") or 0) > 0 for r in compound_regions)),
-            "non_reletter_mode_unchanged": mproject.meta.get("transfer_mode")=="mask_replace" and not bool((mproject.meta.get("reletter") or {}).get("target_driven_regions_used")),
         }
 
         # v2.0.34: phrase-aware line breaking and font replacement/fallback.
@@ -423,43 +373,40 @@ def _run_selftest_fixtures() -> dict:
 
         # v2.0.39: explicit mode capability matrix and workspace isolation.
         contracts={name:get_mode_contract(name) for name in (
-            "auto","direct_patch","mask_replace","hybrid","reletter",
+            "auto","direct_patch","mask_replace","mtu_replace",
             "transparent_bubble_reveal","aligned_overlay_reveal",
         )}
         mode_contract_checks={
-            "all_compat_modes_defined": len(contracts)==7,
+            "six_supported_modes_defined": len(contracts)==6,
             "direct_has_no_text_renderer": bool(contracts["direct_patch"].direct and not contracts["direct_patch"].may_render_text and not contracts["direct_patch"].reletter),
             "mask_has_no_text_renderer": bool(contracts["mask_replace"].mask_replace and not contracts["mask_replace"].may_render_text and not contracts["mask_replace"].reletter),
-            "reletter_has_no_pixel_transfer": bool(contracts["reletter"].reletter and not contracts["reletter"].direct and not contracts["reletter"].mask_replace),
-            "hybrid_is_explicit_link": bool(contracts["hybrid"].mask_replace and contracts["hybrid"].reletter and contracts["hybrid"].may_fallback_to_reletter),
             "auto_is_legacy_orchestrator": bool(contracts["auto"].orchestrator and not any(contracts[x].orchestrator for x in contracts if x!="auto")),
-            "reletter_artifact_isolation": bool((project.meta.get("mode_isolation") or {}).get("pass")),
+            "mtu_artifact_isolation": bool((project.meta.get("mode_isolation") or {}).get("pass")),
             "mask_artifact_isolation": bool((mproject.meta.get("mode_isolation") or {}).get("pass")),
             "direct_artifact_isolation": bool((dproject.meta.get("mode_isolation") or {}).get("pass")),
             "mask_contract_forces_no_reletter": bool((mproject.meta.get("mask_replace") or {}).get("mode_contract_no_text_renderer")),
-            "reletter_runtime_execution_isolated": bool((project.meta.get("mode_execution") or {}).get("pass")),
+            "mtu_runtime_execution_isolated": bool((project.meta.get("mode_execution") or {}).get("pass")),
             "mask_runtime_execution_isolated": bool((mproject.meta.get("mode_execution") or {}).get("pass")),
             "direct_runtime_execution_isolated": bool((dproject.meta.get("mode_execution") or {}).get("pass")),
             "runtime_contract_rejects_reletter_in_direct": mode_execution_violations("direct_patch",reletter_used=True)==["reletter"],
-            "runtime_contract_allows_hybrid_reletter": not mode_execution_violations("hybrid",mask_used=True,reletter_used=True),
         }
         # Resume fingerprints are scoped by mode. Unrelated settings must not
         # invalidate completed pages, while settings owned by the current mode do.
         fp_pair=PagePair(str(sp),str(tp),0,0,.99,.01,[])
         dc1=PipelineConfig(); dc1.transfer.mode="direct_patch"
         dc2=dc1.model_copy(deep=True); dc2.lettering.font_path="serif"
-        rc1=PipelineConfig(); rc1.transfer.mode="reletter"
-        rc2=rc1.model_copy(deep=True); rc2.reletter.lettering.font_path="serif"
+        rc1=PipelineConfig(); rc1.transfer.mode="mtu_replace"
+        rc2=rc1.model_copy(deep=True); rc2.mtu_replace.installation_dir=str(root / "other_mtu")
         rc3=rc1.model_copy(deep=True); rc3.mask_replace.strict_mask_replace_no_ocr_reletter=not bool(rc1.mask_replace.strict_mask_replace_no_ocr_reletter)
-        rc4=rc1.model_copy(deep=True); rc4.reletter.candidates.paired_diff_min_registration_confidence=max(0.01,min(0.99,float(rc1.reletter.candidates.paired_diff_min_registration_confidence)+0.03))
+        rc4=rc1.model_copy(deep=True); rc4.runtime.device="cpu"
         mc1=PipelineConfig(); mc1.transfer.mode="mask_replace"
         mc2=mc1.model_copy(deep=True); mc2.lettering.font_path="serif"
         mode_contract_checks.update({
             "direct_fingerprint_ignores_reletter_font": page_job_fingerprint(fp_pair,dc1)==page_job_fingerprint(fp_pair,dc2),
             "mask_fingerprint_ignores_reletter_font": page_job_fingerprint(fp_pair,mc1)==page_job_fingerprint(fp_pair,mc2),
-            "reletter_fingerprint_tracks_font": page_job_fingerprint(fp_pair,rc1)!=page_job_fingerprint(fp_pair,rc2),
-            "reletter_fingerprint_ignores_mask_renderer_flag": page_job_fingerprint(fp_pair,rc1)==page_job_fingerprint(fp_pair,rc3),
-            "reletter_fingerprint_tracks_geometry": page_job_fingerprint(fp_pair,rc1)!=page_job_fingerprint(fp_pair,rc4),
+            "mtu_fingerprint_tracks_installation": page_job_fingerprint(fp_pair,rc1)!=page_job_fingerprint(fp_pair,rc2),
+            "mtu_fingerprint_ignores_mask_renderer_flag": page_job_fingerprint(fp_pair,rc1)==page_job_fingerprint(fp_pair,rc3),
+            "mtu_fingerprint_tracks_device": page_job_fingerprint(fp_pair,rc1)!=page_job_fingerprint(fp_pair,rc4),
         })
 
         # Mode switches archive old review inputs instead of silently applying
@@ -496,52 +443,6 @@ def _run_selftest_fixtures() -> dict:
             "passthrough_stale_mask_removed": not (proot/"mask_transfer_mask.png").exists(),
             "passthrough_stale_transparent_layer_removed": not (proot/"jp_layer_rgba.png").exists(),
         })
-
-        # v2.0.36: any successfully relettered region is editable by stable ID.
-        editable_rows=list((project.meta.get("reletter") or {}).get("editable_regions") or [])
-        manual_region_checks={"editable_regions_exported": bool(editable_rows)}
-        if editable_rows:
-            er=dict(editable_rows[0]); outdir=root/"out"
-            auto_img=read_image(outdir/"final.png").copy()
-            save_json(outdir/"review_overrides.json",{
-                "manual_reletter":[{
-                    "review_kind":"reletter_auto",
-                    "target_region_id":er.get("target_region_id"),
-                    "target_unit_id":er.get("target_unit_id"),
-                    "target_bubble_id":er.get("target_bubble_id"),
-                    "target_bbox":er.get("target_bbox"),
-                    "text":"人工修改后的中文。",
-                    "orientation":er.get("auto_orientation") or "auto",
-                    "font_path":"serif",
-                    "font_size":0,
-                    "columns":int(er.get("columns") or 0),
-                    "line_break_mode":"smart",
-                    "line_spacing_ratio":0.24,
-                }],
-                "status":"reviewed_with_manual_reletter",
-                "owner_transfer_mode":"reletter",
-            })
-            _selftest_stage("manual_reletter_apply")
-            edited_path=apply_review_page(outdir,cfg)
-            edited_img=read_image(edited_path)
-            edited_report=load_json(outdir/"review_applied.json")
-            save_json(outdir/"review_overrides.json",{"manual_reletter":[],"status":"reviewed","owner_transfer_mode":"reletter"})
-            reset_path=apply_review_page(outdir,cfg)
-            reset_img=read_image(reset_path)
-            manual_region_checks.update({
-                "single_region_edit_applied": int(edited_report.get("edited_region_count") or 0)==1,
-                "manual_edit_changes_pixels": bool(not np.array_equal(edited_img,auto_img)),
-                "reset_returns_exact_automatic": bool(np.array_equal(reset_img,auto_img)),
-                "stable_auto_baseline_exists": (outdir/"final_auto.png").exists(),
-                "manual_spacing_recorded": bool((edited_report.get("manual_reletter_applied") or [{}])[0].get("line_spacing_ratio") is not None) if edited_report.get("manual_reletter_applied") else False,
-            })
-            save_json(outdir/"review_overrides.json",{"manual_reletter":[],"status":"reviewed","owner_transfer_mode":"mask_replace"})
-            mismatch_blocked=False
-            try:
-                apply_review_page(outdir,cfg)
-            except ValueError as exc:
-                mismatch_blocked="belongs to transfer mode" in str(exc)
-            manual_region_checks["cross_mode_review_blocked"] = bool(mismatch_blocked)
 
         # v2.0.40: persistent review undo/redo, layout-policy separation and font
         # catalog discovery. History stores JSON only and therefore cannot pollute
@@ -602,26 +503,23 @@ def _run_selftest_fixtures() -> dict:
             "page_guard_blocks_concurrent_writer": bool(concurrent_blocked),
             "page_guard_recovers_stale_lock": bool(stale_diag.get("recovered_stale")),
             "orphan_atomic_temp_cleanup": bool(temp_diag.get("count")==1 and not orphan.exists()),
-            "reletter_workspace_integrity": bool((project.meta.get("workspace_integrity") or {}).get("pass")),
+            "mtu_workspace_integrity": bool((project.meta.get("workspace_integrity") or {}).get("pass")),
             "mask_workspace_integrity": bool((mproject.meta.get("workspace_integrity") or {}).get("pass")),
             "direct_workspace_integrity": bool((dproject.meta.get("workspace_integrity") or {}).get("pass")),
             "passthrough_workspace_integrity": bool((pproj.meta.get("workspace_integrity") or {}).get("pass")),
         }
 
         return {
-            "pass": all(checks.values()) and all(mask_checks.values()) and all(direct_checks.values()) and all(force_checks.values()) and all(auto_checks.values()) and all(colored_regression_checks.values()) and all(reletter_checks.values()) and all(layout_fallback_checks.values()) and all(textbox_region_checks.values()) and all(target_driven_region_checks.values()) and all(typography_checks.values()) and all(manual_region_checks.values()) and all(mode_contract_checks.values()) and all(maintenance_checks.values()),
+            "pass": all(checks.values()) and all(mask_checks.values()) and all(direct_checks.values()) and all(force_checks.values()) and all(auto_checks.values()) and all(colored_regression_checks.values()) and all(layout_fallback_checks.values()) and all(textbox_region_checks.values()) and all(typography_checks.values()) and all(mode_contract_checks.values()) and all(maintenance_checks.values()),
             "checks": checks,
             "mask_replace_checks": mask_checks,
             "direct_patch_checks": direct_checks,
             "manual_force_checks": force_checks,
             "manual_force_auto_evidence_checks": auto_checks,
             "colored_manual_regression_checks": colored_regression_checks,
-            "reletter_paired_region_checks": reletter_checks,
-            "reletter_layout_fallback_checks": layout_fallback_checks,
-            "reletter_textbox_region_checks": textbox_region_checks,
-            "target_driven_reletter_region_checks": target_driven_region_checks,
+            "manual_text_layout_fallback_checks": layout_fallback_checks,
+            "manual_textbox_region_checks": textbox_region_checks,
             "typography_checks": typography_checks,
-            "manual_reletter_region_edit_checks": manual_region_checks,
             "mode_contract_checks": mode_contract_checks,
             "maintenance_checks": maintenance_checks,
             "registration": project.registration.to_dict(),

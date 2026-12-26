@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 
-from .review_outline_guard import conservative_outline_mask, exact_gray
+from .structured_background_guard import conservative_outline_mask, exact_gray
 from .roundtrip_flat_lettering import base_and_clear, lifted_alpha
 
 
@@ -167,9 +167,11 @@ def plan(src, cn, old_scope, donor_scope, row):
     old_scope=np.asarray(old_scope,dtype=bool); donor_scope=np.asarray(donor_scope,dtype=bool)
     union=old_scope|donor_scope
     x,y,w,h=cv.boundingRect(union.astype(np.uint8))
-    from .roundtrip_area_budget import within_roi_budget
-    if not (w>=6 and h>=6 and within_roi_budget(w,h)):
-        raise ValueError('LaMa 选区过小或超过当前设备安全内存预算。')
+    from .roundtrip_area_budget import budget_error_message, within_roi_budget
+    if w < 6 or h < 6:
+        raise ValueError('LaMa 选区过小。')
+    if not within_roi_budget(w,h):
+        raise ValueError(budget_error_message('LaMa 选区'))
     # Local arrays keep temporary allocations proportional to a text group.
     # Retain real surrounding pixels for the outline guard. Cropping exactly to
     # the reviewed rectangle makes all pixels in scope and defeats that guard.

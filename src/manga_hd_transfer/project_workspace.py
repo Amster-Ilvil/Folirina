@@ -188,6 +188,16 @@ class ProjectWorkspaceManager:
                     raise ValueError("项目正在处理页面，请等待任务结束")
         return project
 
+    def rename_project(self,path: str | Path,name: str) -> FolirinaProjectInfo:
+        from .workspace_rename import rename_workspace
+        project=self._owned_lifecycle_project(path)
+        active=self.active_project is not None and self.active_project.resolve()==project
+        renamed=rename_workspace(project,name,marker=PROJECT_FILE,
+                                 sections=('metadata','output','exports','cache'),
+                                 reserved=('projects','提取与回贴'))
+        if active:self.active_project=renamed
+        return self._info_from_payload(renamed,self._project_payload(renamed))
+
     def delete_project(self, path: str | Path) -> Path:
         from .workspace_lifecycle import retire
         project = self._owned_lifecycle_project(path)
@@ -458,6 +468,8 @@ class ProjectWorkspaceManager:
         active_stage: str | None = None,
     ) -> None:
         project = self._require_project()
+        pairs = list(pairs)
+        index = max(0, min(int(selected_index or 0), max(0,len(pairs)-1)))
         payload = {
             "schema_version": SCHEMA_VERSION,
             "source_dir": self._encode_path(source_dir),
@@ -466,7 +478,8 @@ class ProjectWorkspaceManager:
             # still point to a free-standing Folirina_Output directory; never
             # persist that path as the destination of a managed project.
             "output_dir": self._encode_path(str(self.output_dir or "")),
-            "selected_index": max(0, int(selected_index or 0)),
+            "selected_index": index,
+            "selected_target": self._encode_path(pairs[index].target_path) if pairs else {},
             "book_pairing_ready": bool(book_pairing_ready),
             "restored_processed_only": bool(restored_processed_only),
             "page_marks": dict(page_marks or {}),
@@ -477,6 +490,23 @@ class ProjectWorkspaceManager:
         }
         save_json(project / SESSION_FILE, payload)
         self.touch(active_stage=active_stage)
+
+    def remember_selected_page(self, index: int, pair: PagePair) -> None:
+        """Atomically update the cursor, without serializing unrelated GUI state."""
+        path = self._require_project() / SESSION_FILE
+        if not path.is_file():
+            return  # A new project's full session will be written by its owner.
+        raw = load_json(path)
+        if not isinstance(raw,dict) or raw.get("schema_version") != SCHEMA_VERSION:
+            return
+        target = self._encode_path(pair.target_path)
+        if raw.get("selected_index")==index and raw.get("selected_target")==target:
+            return
+        if not any(isinstance(entry,dict) and entry.get("target_path")==target
+                   for entry in raw.get("pairs",[])):
+            return  # Do not attach an unsaved pair to the old session.
+        raw.update(selected_index=index, selected_target=target)
+        save_json(path,raw)
 
     def load_session(self) -> dict[str, Any]:
         project = self._require_project()
@@ -507,6 +537,14 @@ class ProjectWorkspaceManager:
             raise ValueError("项目 session.json 版本不受支持")
         old_output = self._decode_path(raw.get("output_dir"))
         managed_output = str(self.output_dir or "")
+        pairs = [self._pair_from_dict(row) for row in list(raw.get("pairs") or []) if isinstance(row, dict)]
+        index = raw.get("selected_index",0)
+        if type(index) is not int:
+            index=0
+        index=max(0,min(index,max(0,len(pairs)-1)))
+        selected_target=self._decode_path(raw.get("selected_target"))
+        if selected_target:
+            index=next((i for i,pair in enumerate(pairs) if pair.target_path==selected_target),index)
         return {
             "source_dir": self._decode_path(raw.get("source_dir")),
             "target_dir": self._decode_path(raw.get("target_dir")),
@@ -514,8 +552,8 @@ class ProjectWorkspaceManager:
             # Keep a breadcrumb for opt-in migration; NEVER move, overwrite or
             # silently delete pre-existing legacy outputs on project restore.
             "legacy_output_dir": old_output if old_output and Path(old_output).resolve() != Path(managed_output).resolve() else "",
-            "pairs": [self._pair_from_dict(row) for row in list(raw.get("pairs") or []) if isinstance(row, dict)],
-            "selected_index": max(0, int(raw.get("selected_index") or 0)),
+            "pairs": pairs,
+            "selected_index": index,
             "page_marks": dict(raw.get("page_marks") or {}),
             "config": dict(raw.get("config") or {}),
             "studio_transfer_route": str(raw.get("studio_transfer_route") or ""),

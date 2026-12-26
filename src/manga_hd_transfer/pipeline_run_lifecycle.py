@@ -205,8 +205,8 @@ def run_page_lifecycle(
                 "run_start",
                 selected_mode=mode, version=version,
                 source=str(pair.source_path), target=str(pair.target_path),
-                ocr_source=str(getattr(config.ocr, "source_backend", None) or getattr(config.ocr, "backend", "")),
-                ocr_target=str(getattr(config.ocr, "target_backend", None) or getattr(config.ocr, "backend", "")),
+                ocr_source="mtu" if mode == "mtu_replace" else "disabled_non_mtu",
+                ocr_target="mtu" if mode == "mtu_replace" else "disabled_non_mtu",
                 registration_backend=str(getattr(config.registration, "backend", "")),
                 previous_result_snapshot=run_snapshot_has_existing(snapshot),
             )
