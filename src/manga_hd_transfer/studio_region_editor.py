@@ -256,13 +256,6 @@ class RegionCompositeDialog(QDialog):
         tool_panel=QFrame(); tool_panel.setObjectName("selectionPanel")
         tp=QVBoxLayout(tool_panel); tp.setContentsMargins(8,7,8,7); tp.setSpacing(5)
         tools_head=QLabel("② 区域处理工具"); tools_head.setObjectName("sectionTitle"); tp.addWidget(tools_head)
-        self.verified_assets_btn=QPushButton("载入透明导出和回传图")
-        self.verified_preview_btn=QPushButton("一键预览回贴")
-        self.verified_preview_btn.setObjectName("softPrimary")
-        self.verified_assets_btn.clicked.connect(self._choose_verified_reveal)
-        self.verified_preview_btn.clicked.connect(self._preview_verified_reveal)
-        tp.addWidget(self.verified_assets_btn)
-        tp.addWidget(self.verified_preview_btn)
         tools_widget=QWidget(); tg=QGridLayout(tools_widget); tg.setContentsMargins(0,0,0,0); tg.setHorizontalSpacing(5); tg.setVerticalSpacing(5)
         self.tool_group=QButtonGroup(self); self.tool_group.setExclusive(True); self.tool_buttons=[]
         for i,(label,key,_hint) in enumerate(self._TOOLS):
@@ -498,10 +491,6 @@ class RegionCompositeDialog(QDialog):
 
     def _update_region_action_state(self):
         if not hasattr(self,"apply_btn"): return
-        if hasattr(self,'verified_preview_btn'):
-            self.verified_assets_btn.setEnabled(not self._link_state.applying)
-            self.verified_preview_btn.setEnabled(bool(self._verified_paths) and bool(self.target_view.box())
-                                                and not self._link_state.applying)
         if self._pending_repair_preview is not None:
             self.apply_btn.setText("确认回贴" if self._pending_repair_preview[0].get("_verified_guard") is not None else "应用修复预览")
             self.apply_btn.setEnabled(not self._link_state.applying)

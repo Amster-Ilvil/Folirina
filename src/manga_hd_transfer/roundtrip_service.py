@@ -620,10 +620,10 @@ def paired_preview(jp, cn, registered, meta, candidates, out, *, stopped=lambda:
         pending=pending, unmatched=meta.get('paired_detection',{}),outside_changed=0))
     return dst,pending
 
-def detect_paired(session, jp, aligned_cn):
+def detect_paired(session, jp, aligned_cn, include_sfx=True):
     """Suggest only mutually supported regions; isolated text remains a manual review task."""
-    t=detect_page(session,jp,focused=False,paired=True)
-    c=detect_page(session,aligned_cn,focused=False,paired=True)
+    t=detect_page(session,jp,focused=False,include_sfx=include_sfx,paired=True)
+    c=detect_page(session,aligned_cn,focused=False,include_sfx=include_sfx,paired=True)
     return pair_detected_regions(t,c)
 
 
