@@ -27,7 +27,7 @@ def get_mode_contract(mode: str) -> ModeContract:
 
 MODE_DERIVED_ARTIFACTS: dict[str, tuple[str, ...]] = {
     key: tuple(get_mode_spec(key).owned_artifacts)
-    for key in SUPPORTED_MODE_ORDER + RETIRED_MODE_ORDER
+    for key in SUPPORTED_MODE_ORDER
     if get_mode_spec(key).owned_artifacts
 }
 
@@ -37,6 +37,7 @@ MODE_DERIVED_ARTIFACTS: dict[str, tuple[str, ...]] = {
 MODE_DERIVED_ARTIFACTS.update({
     "retired_hybrid": ("hybrid_transfer_layer.png", "hybrid_transfer_mask.png", "hybrid_text_layer.png", "hybrid_transfer.json", "debug_hybrid.png", "hybrid_transfer_layer_reviewed.png", "hybrid_text_layer_reviewed.png"),
     "retired_reletter": ("reletter_text_layer.png", "reletter.json", "reletter_text_layer_reviewed.png"),
+    "retired_mtu_replace": ("mtu_replace.json", "mtu_inpainted.png", "mtu_erase_mask.png"),
 })
 
 
@@ -329,7 +330,6 @@ def mode_scoped_config_payload(config: object) -> dict:
         "mask_replace": ("mask_replace", "bubbles", "matching", "masking"),
         "transparent_bubble_reveal": ("transparent_bubble_reveal", "bubbles"),
         "aligned_overlay_reveal": ("aligned_overlay_reveal", "bubbles"),
-        "mtu_replace": ("mtu_replace",),
         "auto": (
             "direct_patch", "mask_replace", "aligned_overlay_reveal",
             "bubbles", "matching", "masking", "dual_source", "replace_translation",
@@ -339,8 +339,6 @@ def mode_scoped_config_payload(config: object) -> dict:
     for key in keys_by_mode[mode]:
         if key in cfg:
             payload[key] = cfg[key]
-    if mode == "mtu_replace":
-        payload["mtu_device"] = (cfg.get("runtime") or {}).get("device", "auto")
     if mode == "auto" and isinstance(payload.get("mask_replace"), dict):
         # Legacy Auto is frozen. Explicit Mask-only renderer contracts must not
         # change Auto fingerprints or execution defaults.

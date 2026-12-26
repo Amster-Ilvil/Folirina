@@ -11,8 +11,8 @@ from .workspace_guard import PageRunGuard
 from .workspace_integrity import validate_page_workspace
 from .run_receipt import write_run_receipt, validate_run_receipt
 
-REMOVED = frozenset({'hybrid', 'reletter'})
-REQUIRED_MODES = ('direct_patch','mask_replace','aligned_overlay_reveal','transparent_bubble_reveal','mtu_replace')
+REMOVED = frozenset({'hybrid', 'reletter', 'mtu_replace'})
+REQUIRED_MODES = ('direct_patch','mask_replace','aligned_overlay_reveal','transparent_bubble_reveal')
 
 
 def retired_import_violations(root: Path) -> list[str]:
@@ -52,11 +52,10 @@ def run_architecture_audit() -> dict:
         'retired_modes_no_live_imports': not imports,
         'no_mode_artifact_collisions': not collisions,
         'retired_config_fields_deleted': all(x not in __import__('manga_hd_transfer.config',fromlist=['PipelineConfig']).PipelineConfig.model_fields for x in REMOVED),
-        'mtu_mode_owns_renderer': bool(get_mode_spec('mtu_replace').contract.may_render_text),
         'direct_forbids_auto_ocr': mode_ocr_execution_violations('direct_patch',{'ocr_source':'hit'})==['ocr_source'],
         'mask_forbids_auto_ocr': mode_ocr_execution_violations('mask_replace',{'ocr_source':'hit'})==['ocr_source'],
         'mode_private_pixel_stages_preserved': all((modes_root/x/'execution_stage.py').is_file() for x in ('direct_patch','mask_replace')),
-        'mtu_worker_preserved': (modes_root/'mtu_replace'/'worker.py').exists(),
+        'mtu_mode_dir_absent': not (modes_root/'mtu_replace').exists(),
         'page_write_guard_present': callable(PageRunGuard.acquire),
         'workspace_validator_present': callable(validate_page_workspace),
         'run_receipt_present': callable(write_run_receipt) and callable(validate_run_receipt),

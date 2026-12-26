@@ -62,9 +62,8 @@ from .studio_export_page import ExportPage
 from .studio_settings_page import SettingsPage
 from .models import PagePair
 from .pairing import pair_directories, pairing_method
-from .model_downloads import apply_config_updates, model_home, model_local_paths, import_builtin_model, apply_download_network_settings, paddle_profile_marker_status
+from .model_downloads import apply_config_updates, model_home, model_local_paths, import_builtin_model, apply_download_network_settings
 from .dependency_install import missing_dependency_modules, dependency_summary
-from .paddle_profiles import PADDLE_MODEL_PROFILES, profile_label, backend_profile_key
 from .runtime_preflight import plan_runtime_requirements, pending_model_requirements
 from .app_icon import apply_application_icon
 from .gui_processing_policy import (
@@ -76,10 +75,8 @@ from .region_workspace_state import RegionWorkspaceLinkState, selection_signatur
 from .selection_overlay import selection_edge_mask, selection_edge_thickness_for_scale
 from .review_action_state import review_action_availability
 from .font_catalog import discover_fonts, import_font_to_library, persist_font_expression, font_library_dir
-from .review_apply import apply_review_page, apply_manual_ocr_review, clear_ocr_review_blocks, generate_remove_text_preview, apply_target_layer_erase_review, reset_target_layer_erase_review, apply_target_layer_restore_review, reset_target_layer_restore_review, apply_manual_force_transfer_review, reset_manual_force_transfer_review, manual_force_auto_evidence_masks
+from .review_apply import apply_review_page, generate_remove_text_preview, apply_target_layer_erase_review, reset_target_layer_erase_review, apply_target_layer_restore_review, reset_target_layer_restore_review, apply_manual_force_transfer_review, reset_manual_force_transfer_review, manual_force_auto_evidence_masks
 from .manual_effect import map_target_bbox_to_source, registration_homography, build_manual_effect_masks, build_reveal_seed_mask, estimate_source_background, composite_source_text_delta, clean_manual_target_text
-from . import ocr_edit_blocks as _shared_ocr_edit_blocks
-from . import ocr_edit_render as _shared_ocr_edit_render
 
 
 from .workspace import page_id_for_pair, resolve_page_workspace
@@ -164,14 +161,6 @@ from .studio_workbench_page import (
     RevealMaskDialog, RegionSelectView, OCRLayoutPreviewView,
     RegionCompositeDialog, ManualEffectDialog, WorkbenchPage,
 )
-from .studio_ocr_editor import (
-    OCRBlockEditorDialog,
-    is_ocr_edit_mode, ocr_edit_scope, load_ocr_blocks, upsert_ocr_block,
-    delete_ocr_block, save_ocr_blocks, recognize_manual_ocr_block,
-    apply_ocr_edit_blocks, preview_ocr_edit_blocks, reset_ocr_edit_blocks,
-)
-
-
 class StudioWindow(StudioProjectControllerMixin, QMainWindow):
     NAV_SECTIONS = [(route.label, route.english) for route in ROUTES]
 

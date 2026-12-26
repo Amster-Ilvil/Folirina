@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,10 +18,9 @@ def studio_default_config() -> PipelineConfig:
     configuration without loading the large GUI module or PySide6.
     """
     cfg = PipelineConfig()
-    if sys.platform == "darwin":
-        cfg.ocr.backend = "apple"
-        cfg.ocr.source_backend = "apple"
-        cfg.ocr.target_backend = "apple"
+    cfg.ocr.backend = "none"
+    cfg.ocr.source_backend = "none"
+    cfg.ocr.target_backend = "none"
     return cfg
 
 

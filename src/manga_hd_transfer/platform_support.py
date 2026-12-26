@@ -31,11 +31,11 @@ def desktop_platform_badge(platform_name: str | None = None) -> str:
 def desktop_platform_summary(platform_name: str | None = None) -> str:
     family = platform_family(platform_name)
     if family == "macos":
-        return "macOS：Apple Live Text / MPS（可选）/ CPU"
+        return "macOS：Apple MPS（可选）/ CPU"
     if family == "windows":
-        return "Windows：PaddleOCR / CUDA（可选）/ CPU"
+        return "Windows：CUDA（可选）/ CPU"
     if family == "linux":
-        return "Linux：PaddleOCR / CUDA（可选）/ CPU"
+        return "Linux：CUDA（可选）/ CPU"
     return f"{platform_name or platform.system()}：CPU / 可用外部 OCR"
 
 

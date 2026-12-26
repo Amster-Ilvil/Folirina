@@ -20,8 +20,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ocr = ["paddleocr>=3.7,<4", "paddlepaddle>=3.0,<4"]
-semantic = ["paddlex>=3.3,<4"]
+semantic = []
 apple = ["torch>=2.14,<2.15", "onnxruntime>=1.26,<1.31"]
 lightglue = ["torch>=2.2", "kornia>=0.8", "lightglue @ git+https://github.com/cvg/LightGlue.git"]
 bubbles = ["ultralytics>=8.3"]

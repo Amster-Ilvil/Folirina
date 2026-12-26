@@ -31,7 +31,6 @@ from .region_selection import project_selection_spec
 from .manual_effect import map_target_bbox_to_source, registration_homography
 from .region_alignment import aligned_source_roi as _aligned_source_roi
 from .studio_review_views import RegionSelectView, RevealMaskDialog, ManualTextMaskPreviewDialog
-from .studio_ocr_editor import _ocr_mode_modules
 from .schema_compat import as_dict_rows, as_list
 
 QComboBox = StableComboBox
@@ -94,7 +93,7 @@ class RegionCompositeDialog(QDialog):
         ("挖孔揭示", "region_hole_reveal", "框住中日文字并留一点底纹，边缘羽化只混合匹配的背景。"),
         ("透明文字", "region_transparent", "只在中文版字形及描边处打透明洞；背景修补请单独使用 LaMa。"),
         ("白底气泡", "region_white_bubble", "框选白底气泡：先把完整气泡内区清成纯白，再显示配准后的中文笔画；保留气泡边框。"),
-        ("OCR / 排字", "region_ocr", "只 OCR 当前选区；可修改中文、方向、字号、断句和排版后再应用。"),
+        ("手动排字", "region_ocr", "在当前选区输入或粘贴中文，再调整方向、字号、断句和排版后应用。"),
         ("跨底保字", "region_review_cross_tone", "框一次，分别核对中文保留和日文清除；加减笔可修正，不移动或重排原字。"),
         ("窄孔 + LaMa", "region_review_hole_lama", "独立选择中日文字，窄孔透出中文并清除旧字。"),
         ("极性清底 / 字形", "region_review_glyph_polar", "白底吸附、独立清底、字芯点选和 SOURCE 排除。"),
@@ -138,7 +137,7 @@ class RegionCompositeDialog(QDialog):
         # UI was creating stale QThreads at 60Hz even while a drag invalidated
         # their output; coalesce into a few 30fps previews and flush at release.
         self._preview_timer.setInterval(36); self._preview_timer.timeout.connect(self._flush_brush_preview)
-        self.setWindowTitle("区域复合工具 · 选区系统 / Direct / 蒙版 / 挖孔 / 透明 / OCR")
+        self.setWindowTitle("区域复合工具 · 选区系统 / Direct / 蒙版 / 挖孔 / 透明 / 排字")
         # v2.3.43: the old bottom-toolbar layout could advertise a safe dialog
         # size but still grow beyond the real macOS content area because child
         # size hints were wider/taller than the requested window.  Keep the
@@ -288,10 +287,10 @@ class RegionCompositeDialog(QDialog):
 
         self.ocr_box=QFrame(); self.ocr_box.setObjectName("card")
         op=QVBoxLayout(self.ocr_box); op.setContentsMargins(7,6,7,6); op.setSpacing(5)
-        ocrrow=QHBoxLayout(); self.ocr_btn=QPushButton("识别当前选区"); self.ocr_btn.setObjectName("softPrimary")
-        self.ocr_status=QLabel("可先识别，再直接修改中文"); self.ocr_status.setObjectName("quiet"); self.ocr_status.setWordWrap(True); self.ocr_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
+        ocrrow=QHBoxLayout(); self.ocr_btn=QPushButton("识别当前选区"); self.ocr_btn.setObjectName("softPrimary"); self.ocr_btn.setVisible(False)
+        self.ocr_status=QLabel("可直接输入当前区域中文"); self.ocr_status.setObjectName("quiet"); self.ocr_status.setWordWrap(True); self.ocr_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         ocrrow.addWidget(self.ocr_btn); ocrrow.addWidget(self.ocr_status,1); op.addLayout(ocrrow)
-        self.ocr_text=QPlainTextEdit(); self.ocr_text.setMaximumHeight(74); self.ocr_text.setPlaceholderText("区域 OCR 中文结果；可手工修改后再应用。"); op.addWidget(self.ocr_text)
+        self.ocr_text=QPlainTextEdit(); self.ocr_text.setMaximumHeight(74); self.ocr_text.setPlaceholderText("当前区域中文；可手工输入后再应用。"); op.addWidget(self.ocr_text)
         og=QGridLayout(); og.setHorizontalSpacing(5); og.setVerticalSpacing(4)
         self.ocr_orientation=QComboBox(); self.ocr_orientation.addItem("竖排","vertical"); self.ocr_orientation.addItem("横排","horizontal"); self.ocr_orientation.addItem("自动","auto"); self.ocr_orientation.setCurrentIndex(0)
         self.ocr_font_size=QSpinBox(); self.ocr_font_size.setRange(0,160); self.ocr_font_size.setSpecialValueText("自动"); self.ocr_font_size.setSuffix(" px")
@@ -1517,71 +1516,7 @@ class RegionCompositeDialog(QDialog):
         if self._closing: event.accept()
         else: event.ignore()
     def _recognize_ocr(self):
-        box=self.target_view.box()
-        if len(box)!=4:
-            notify(self, "请先选择 OCR 区域。", "warning"); return
-        worker=getattr(self,"_ocr_worker",None)
-        if worker is not None and worker.isRunning():
-            self.ocr_status.setText("区域 OCR 正在处理中，请稍候…")
-            return
-        modules=_ocr_mode_modules(self._ocr_mode_key())
-        if modules[0] is None:
-            self.ocr_status.setText("当前模式没有可用的区域 OCR 后端。")
-            return
-        recognizer=modules[0].recognize_manual_ocr_block
-        request_sig=selection_signature(self.target_view.selection_spec())
-        self._ocr_request_signature=request_sig
-        project=copy.deepcopy(self.project); source_path=Path(self.source_path); target_path=Path(self.target_path)
-        bbox=[int(v) for v in box]; cfg=self.config.model_copy(deep=True)
-        self._ocr_busy=True; self.ocr_btn.setEnabled(False); self.ocr_btn.setText("识别中…")
-        self.ocr_status.setText("正在识别当前选区… 可继续查看，不会卡住界面")
-        self._update_region_action_state()
-        worker=PageActionWorker(
-            "区域复合 OCR",
-            lambda: recognizer(project,source_path,target_path,bbox,cfg,existing=None),
-            parent=self,
-        )
-        self._ocr_worker=worker
-
-        def done(payload):
-            row=dict(payload or {})
-            current_sig=selection_signature(self.target_view.selection_spec())
-            same_selection=bool(current_sig) and current_sig==request_sig
-            self._ocr_payload=row
-            if same_selection:
-                self._link_state.bind_ocr(self.target_view.selection_spec())
-            else:
-                self._link_state.clear_ocr()
-            self._ocr_programmatic_change=True
-            try:
-                self.ocr_text.setPlainText(str(row.get("render_text") or row.get("ocr_text") or ""))
-            finally:
-                self._ocr_programmatic_change=False
-            backend=str(row.get("source_backend") or "OCR")
-            serr=str(row.get("source_ocr_error") or "").strip()
-            text_value=str(row.get("render_text") or row.get("ocr_text") or "").strip()
-            self._ocr_dirty=bool(text_value)
-            if not same_selection:
-                self.ocr_status.setText("OCR 已完成，但选区已变化 · 文本已填入，请确认后重新识别")
-            elif serr:
-                self.ocr_status.setText(f"{backend} · SOURCE OCR 失败：{serr[:180]}")
-            elif not text_value:
-                self.ocr_status.setText("OCR 已执行，但 SOURCE ROI 没识别到文字；可调整选区或手动输入。")
-            else:
-                self.ocr_status.setText(f"{backend} · 识别完成 · 置信度 {float(row.get('confidence') or 0.0):.2f}")
-
-        def failed(message):
-            detail=str(message or "区域 OCR 未返回错误信息").strip()
-            self.ocr_status.setText("区域 OCR 失败："+detail.splitlines()[0][:220])
-
-        def finished():
-            self._ocr_busy=False
-            self._ocr_worker=None
-            self.ocr_btn.setEnabled(True); self.ocr_btn.setText("识别当前选区")
-            self._update_region_action_state()
-
-        worker.done.connect(done, Qt.ConnectionType.QueuedConnection); worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection); worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection); worker.finished.connect(worker.deleteLater)
-        worker.start()
+        self.ocr_status.setText("可直接输入或粘贴当前区域中文。")
 
     def _row(self, *, selection_spec:dict[str,Any]|None=None, selection_box:list[int]|None=None, tool_key:str|None=None)->dict[str,Any]:
         import uuid

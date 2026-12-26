@@ -188,17 +188,6 @@ def run_page_flow(
         project=run(config,pair,page_root,final_path,mark,source,target,registration,pair_check,cache_stats,
                     cancel_cb=cancel_cb,check_cancel=check_cancel,emit_progress=emit_progress,source_exclusion=source_exclusion_diag is not None)
         return _attach_timings(project)
-    if mode == "mtu_replace":
-        from .modes.mtu_replace.route import run_page
-        stage_started = time.perf_counter()
-        project = run_page(
-            config, pair, page_root, final_path, mark, source=source, target=target,
-            registration=registration, pair_check=pair_check, cache_stats=cache_stats,
-            cancel_cb=cancel_cb, check_cancel=check_cancel, emit_progress=emit_progress,
-        )
-        _stage_done("mtu_replace", stage_started)
-        emit_progress(96, "mtu_replace", "MTU 结果已写入工作区")
-        return _attach_timings(project)
     stage_started = time.perf_counter()
     emit_progress(27, "layout", "正在运行主布局检测器")
 

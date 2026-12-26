@@ -11,18 +11,16 @@ class TransferModeConfig(BaseModel):
     # old project compatibility; new projects start from explicit Direct Patch.
     mode: Literal[
         "auto", "direct_patch", "mask_replace", "aligned_overlay_reveal",
-        "transparent_bubble_reveal", "mtu_replace",
+        "transparent_bubble_reveal",
     ] = "direct_patch"
 
-
-class MTUReplaceConfig(BaseModel):
-    installation_dir: str = ""
-    timeout_seconds: int = Field(default=300, ge=1)
-    font_path: str | None = None
-    render_direction: Literal["profile", "auto", "vertical", "horizontal"] = "profile"
-    # MTU profiles may use 50px dilation, which can erase small speech-balloon
-    # outlines. Folirina limits the additional dilation passed to MTU by default.
-    mask_dilation_cap_px: int = Field(default=4, ge=0, le=8)
+    @model_validator(mode="before")
+    @classmethod
+    def _retire_ocr_modes(cls, data):
+        if isinstance(data, dict) and str(data.get("mode") or "").strip().lower() == "mtu_replace":
+            data = dict(data)
+            data["mode"] = "direct_patch"
+        return data
 
 
 class RuntimeConfig(BaseModel):
@@ -1633,7 +1631,7 @@ class RegistrationConfig(BaseModel):
 
 
 class OCRConfig(BaseModel):
-    backend: str = "paddle"  # paddle_*|paddle|manga_ocr|baberu_ocr|ocr48px|hayai_ocr|ndlocr_lite|m6_japanese_auto|external|apple|sidecar|none
+    backend: str = "none"  # Kept so older project files still load. Transfer routes do not recognize text.
     source_backend: str | None = None
     target_backend: str | None = None
     source_lang: str = "ch"
@@ -2134,7 +2132,6 @@ class PipelineConfig(BaseModel):
     mask_replace: MaskReplaceConfig = Field(default_factory=MaskReplaceConfig)
     aligned_overlay_reveal: AlignedOverlayRevealConfig = Field(default_factory=AlignedOverlayRevealConfig)
     transparent_bubble_reveal: TransparentBubbleRevealConfig = Field(default_factory=TransparentBubbleRevealConfig)
-    mtu_replace: MTUReplaceConfig = Field(default_factory=MTUReplaceConfig)
     semantic: SemanticLayoutConfig = Field(default_factory=SemanticLayoutConfig)
     pairing: PairingConfig = Field(default_factory=PairingConfig)
     registration: RegistrationConfig = Field(default_factory=RegistrationConfig)

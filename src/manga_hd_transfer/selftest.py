@@ -17,7 +17,6 @@ import numpy as np
 from .config import PipelineConfig
 from .io_utils import write_image, read_image, save_json, load_json
 from .models import PagePair, TextBlock, TextUnit, BubbleInstance
-from .ocr import InjectedOCRBackend, NullOCRBackend
 from .pipeline import TransferPipeline
 from .qa import qa_summary
 from .review_apply import apply_manual_force_transfer_review, reset_manual_force_transfer_review
@@ -114,25 +113,18 @@ def _run_selftest_fixtures() -> dict:
         cfg.matching.review_confidence = .35
         cfg.qa.match_min_confidence = .35
         cfg.export.layer_bundle = False
-        mtu_cfg = cfg.model_copy(deep=True)
-        mtu_cfg.transfer.mode = "mtu_replace"
         pair = PagePair(str(sp), str(tp), 0, 0, .99, .01, [])
+        direct_cfg = cfg.model_copy(deep=True)
+        direct_cfg.transfer.mode = "direct_patch"
+        direct_cfg.qa.fail_empty_mask_replace = False
         mtu_out = root / "out"
-        repaired = target.copy()
-        repaired[660:740, 235:365] = 255
-        rendered = repaired.copy()
-        _fake_text(rendered, box, 2)
-        erase_mask = np.zeros(target.shape[:2], dtype=np.uint8)
-        erase_mask[660:740, 235:365] = 255
-        worker_reply = (rendered, repaired, erase_mask, {"device": "fixture", "regions": [], "applied_count": 1})
-        _selftest_stage("mtu_replace_pipeline")
-        with patch("manga_hd_transfer.modes.mtu_replace.route._run_worker", return_value=worker_reply):
-            project = TransferPipeline(mtu_cfg).process_page(pair, mtu_out)
+        _selftest_stage("direct_fixture_pipeline")
+        project = TransferPipeline(direct_cfg).process_page(pair, mtu_out)
         summary = qa_summary(project.qa)
         checks = {
             "registration_confidence": project.registration.confidence >= .35,
-            "mtu_pipeline_applied": project.meta.get("auto_applied_count") == 1,
-            "mtu_final_matches_worker": bool(np.array_equal(read_image(mtu_out / "final.png"), rendered)),
+            "direct_fixture_mode": project.meta.get("transfer_mode") == "direct_patch",
+            "direct_fixture_no_ocr": str(project.meta.get("cache", {}).get("ocr_source", "")).startswith("skipped"),
             "qa": summary["pass"],
             "project_exists": (mtu_out / "project.json").exists(),
         }
@@ -152,7 +144,7 @@ def _run_selftest_fixtures() -> dict:
         mcfg.mask_replace.min_match_confidence=.30; mcfg.mask_replace.min_mask_iou=.58
         mcfg.mask_replace.min_target_coverage=.86; mcfg.mask_replace.max_spill_ratio=.18
         mcfg.mask_replace.local_fit="bbox"; mcfg.mask_replace.feather_px=0
-        mp=TransferPipeline(mcfg,InjectedOCRBackend([msblock]),InjectedOCRBackend([mtblock]))
+        mp=TransferPipeline(mcfg)
         _selftest_stage("mask_pipeline")
         mproject=mp.process_page(mask_pair,root/"mask_out")
         mask_meta = mproject.meta.get("mask_replace", {})
@@ -373,19 +365,17 @@ def _run_selftest_fixtures() -> dict:
 
         # v2.0.39: explicit mode capability matrix and workspace isolation.
         contracts={name:get_mode_contract(name) for name in (
-            "auto","direct_patch","mask_replace","mtu_replace",
+            "auto","direct_patch","mask_replace",
             "transparent_bubble_reveal","aligned_overlay_reveal",
         )}
         mode_contract_checks={
-            "six_supported_modes_defined": len(contracts)==6,
+            "five_supported_modes_defined": len(contracts)==5,
             "direct_has_no_text_renderer": bool(contracts["direct_patch"].direct and not contracts["direct_patch"].may_render_text and not contracts["direct_patch"].reletter),
             "mask_has_no_text_renderer": bool(contracts["mask_replace"].mask_replace and not contracts["mask_replace"].may_render_text and not contracts["mask_replace"].reletter),
             "auto_is_legacy_orchestrator": bool(contracts["auto"].orchestrator and not any(contracts[x].orchestrator for x in contracts if x!="auto")),
-            "mtu_artifact_isolation": bool((project.meta.get("mode_isolation") or {}).get("pass")),
             "mask_artifact_isolation": bool((mproject.meta.get("mode_isolation") or {}).get("pass")),
             "direct_artifact_isolation": bool((dproject.meta.get("mode_isolation") or {}).get("pass")),
             "mask_contract_forces_no_reletter": bool((mproject.meta.get("mask_replace") or {}).get("mode_contract_no_text_renderer")),
-            "mtu_runtime_execution_isolated": bool((project.meta.get("mode_execution") or {}).get("pass")),
             "mask_runtime_execution_isolated": bool((mproject.meta.get("mode_execution") or {}).get("pass")),
             "direct_runtime_execution_isolated": bool((dproject.meta.get("mode_execution") or {}).get("pass")),
             "runtime_contract_rejects_reletter_in_direct": mode_execution_violations("direct_patch",reletter_used=True)==["reletter"],
@@ -395,18 +385,11 @@ def _run_selftest_fixtures() -> dict:
         fp_pair=PagePair(str(sp),str(tp),0,0,.99,.01,[])
         dc1=PipelineConfig(); dc1.transfer.mode="direct_patch"
         dc2=dc1.model_copy(deep=True); dc2.lettering.font_path="serif"
-        rc1=PipelineConfig(); rc1.transfer.mode="mtu_replace"
-        rc2=rc1.model_copy(deep=True); rc2.mtu_replace.installation_dir=str(root / "other_mtu")
-        rc3=rc1.model_copy(deep=True); rc3.mask_replace.strict_mask_replace_no_ocr_reletter=not bool(rc1.mask_replace.strict_mask_replace_no_ocr_reletter)
-        rc4=rc1.model_copy(deep=True); rc4.runtime.device="cpu"
         mc1=PipelineConfig(); mc1.transfer.mode="mask_replace"
         mc2=mc1.model_copy(deep=True); mc2.lettering.font_path="serif"
         mode_contract_checks.update({
             "direct_fingerprint_ignores_reletter_font": page_job_fingerprint(fp_pair,dc1)==page_job_fingerprint(fp_pair,dc2),
             "mask_fingerprint_ignores_reletter_font": page_job_fingerprint(fp_pair,mc1)==page_job_fingerprint(fp_pair,mc2),
-            "mtu_fingerprint_tracks_installation": page_job_fingerprint(fp_pair,rc1)!=page_job_fingerprint(fp_pair,rc2),
-            "mtu_fingerprint_ignores_mask_renderer_flag": page_job_fingerprint(fp_pair,rc1)==page_job_fingerprint(fp_pair,rc3),
-            "mtu_fingerprint_tracks_device": page_job_fingerprint(fp_pair,rc1)!=page_job_fingerprint(fp_pair,rc4),
         })
 
         # Mode switches archive old review inputs instead of silently applying
@@ -503,7 +486,7 @@ def _run_selftest_fixtures() -> dict:
             "page_guard_blocks_concurrent_writer": bool(concurrent_blocked),
             "page_guard_recovers_stale_lock": bool(stale_diag.get("recovered_stale")),
             "orphan_atomic_temp_cleanup": bool(temp_diag.get("count")==1 and not orphan.exists()),
-            "mtu_workspace_integrity": bool((project.meta.get("workspace_integrity") or {}).get("pass")),
+            "direct_workspace_integrity": bool((project.meta.get("workspace_integrity") or {}).get("pass")),
             "mask_workspace_integrity": bool((mproject.meta.get("workspace_integrity") or {}).get("pass")),
             "direct_workspace_integrity": bool((dproject.meta.get("workspace_integrity") or {}).get("pass")),
             "passthrough_workspace_integrity": bool((pproj.meta.get("workspace_integrity") or {}).get("pass")),

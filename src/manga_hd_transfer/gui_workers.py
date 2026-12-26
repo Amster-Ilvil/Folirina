@@ -166,8 +166,6 @@ class AutoPrepareModelsWorker(QThread):
                 if self._stop_if_cancelled():
                     return
                 local_cfg = self.config.model_copy(deep=True)
-                if req.key == "paddle" and req.profile:
-                    local_cfg.ocr.paddle_model_profile = req.profile
                 runtime_key = str(req.runtime_key or req.key)
                 missing = tuple(missing_dependency_modules(runtime_key))
                 runtime_repaired = bool(missing)

@@ -19,7 +19,6 @@ _GUI_FILES = (
     "studio_workbench_page.py",
     "studio_workbench_actions.py",
     "studio_review_views.py",
-    "studio_ocr_editor.py",
     "studio_region_editor.py",
     "studio_project_page.py",
     "studio_model_page.py",
@@ -47,7 +46,6 @@ def read_studio_ui_source(package_root: str | Path | None = None) -> str:
     root = Path(package_root) if package_root is not None else Path(__file__).resolve().parent
     ordered = (
         "studio_review_views.py",
-        "studio_ocr_editor.py",
         "studio_region_editor.py",
         "studio_workbench_actions.py",
         "studio_workbench_page.py",
@@ -103,7 +101,6 @@ def run_gui_interaction_audit(package_root: str | Path | None = None) -> dict[st
     project = sources["studio_project_page.py"]
     models = sources["studio_model_page.py"]
     export = sources["studio_export_page.py"]
-    mtu_editor = _read(root, "studio_mtu_text_editor.py")
     page_prep = _read(root, "pipeline_page_prep.py")
     project_controller = sources["studio_project_controller.py"]
     restore_block = project_controller.split("def restore_existing_results(self):", 1)[1].split("def _pair_now", 1)[0]
@@ -114,17 +111,8 @@ def run_gui_interaction_audit(package_root: str | Path | None = None) -> dict[st
         "no_native_question_sheets": "QMessageBox.question" not in all_source,
         "retired_ocr_modes_physically_absent": all(
             not (root / 'modes' / name).exists() for name in ('hybrid','reletter')),
-        "mtu_spacing_and_direction_editor_wired": all(token in mtu_editor for token in (
-            'self.line_spacing.valueChanged.connect(self._edit)',
-            'self.letter_spacing.valueChanged.connect(self._edit)',
-            'self.direction.currentIndexChanged.connect(self._edit)',
-            'self.alignment.currentIndexChanged.connect(self._edit)',
-        )),
-        "mtu_font_and_stroke_inputs_wired": all(token in mtu_editor for token in (
-            'self.font_family.textChanged.connect(self._edit)',
-            'self.stroke_width',
-        )),
-        "mtu_layout_preflight_active": 'analyze_layout(rows,saved,self.changes' in mtu_editor,
+        "retired_mtu_editor_absent": not (root / "studio_mtu_text_editor.py").exists(),
+        "retired_ocr_editor_absent": not (root / "studio_ocr_editor.py").exists(),
         "global_stop_becomes_visible_off_project_page": "self.stop_button.setVisible(visible)" in gui and "self.stack.currentIndex() != self.page_index(\"project\")" in gui,
         "global_stop_is_attached_to_rail_layout": "rail_tools.addWidget(self.stop_button,2,0,1,2)" in gui,
         "pipeline_worker_released_after_finish": "worker = self.worker" in gui and "self.worker = None" in gui and "worker.deleteLater()" in gui,

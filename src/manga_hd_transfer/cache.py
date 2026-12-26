@@ -226,37 +226,6 @@ def page_job_fingerprint(pair: PagePair, config: Any, *, scoped_config_payload: 
             cfg = dict(cfg); cfg['direct_patch'] = dict(cfg['direct_patch'])
             cfg['direct_patch'].pop('approved_source_exclusion_dir', None)
             payload['config'] = cfg
-    if (cfg.get("transfer") or {}).get("mode") == "mtu_replace":
-        from .modes.mtu_replace.installation import installation_fingerprint
-        payload["mtu_installation"] = installation_fingerprint(cfg.get("mtu_replace") or {})
-    # External OCR is an input artifact, not merely a configuration string.
-    # If the user replaces/corrects the JSON/MD in place, completed Reletter /
-    # Mask/Hybrid pages must become stale instead of silently reusing old text.
-    ocr_cfg = cfg.get("ocr") if isinstance(cfg, dict) else None
-    if isinstance(ocr_cfg, dict):
-        external_inputs = {}
-        for key in ("external_source_ocr_path", "external_target_ocr_path"):
-            raw = str(ocr_cfg.get(key) or "").strip()
-            if raw:
-                try:
-                    external_inputs[key] = file_signature(raw)
-                    # A selected Markdown can transparently use a structured JSON
-                    # companion. Include that real geometry input too, otherwise
-                    # replacing the JSON in place would incorrectly keep old
-                    # completed-page results.
-                    path_obj = Path(raw).expanduser()
-                    if path_obj.suffix.lower() in {".md", ".markdown"}:
-                        try:
-                            from .external_ocr import find_json_companion
-                            companion = find_json_companion(path_obj)
-                        except Exception:
-                            companion = None
-                        if companion is not None:
-                            external_inputs[key + "_companion_json"] = file_signature(companion)
-                except Exception:
-                    external_inputs[key] = {"path": raw, "missing": True}
-        if external_inputs:
-            payload["external_ocr_inputs"] = external_inputs
     return _json_hash(payload)
 
 

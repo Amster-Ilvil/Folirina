@@ -240,59 +240,6 @@ def choose_detector_size(model: str, requested: int, image_shape: tuple[int, int
     return effective_model_size(model, requested, image_shape=image_shape, hw=hw, dynamic=(enabled and dynamic))
 
 
-def choose_ocr_batch_size(backend: str, requested: int, config: Any | None = None, *, hw: AppleHardwareInfo | None = None) -> int:
-    """Return a safe OCR batch size for the selected backend.
-
-    Hayai and 48px expose real batched inference; Baberu currently stays
-    conservative because its public wrapper is single-image oriented; NDL is a
-    full-page subprocess backend and therefore uses one page per request.
-    """
-    plan = build_m6_runtime_plan(config, hw=hw)
-    base = max(1, int(requested or 1))
-    name = str(backend or "").lower().strip()
-    if name in {"hayai_ocr", "ocr48px", "manga_ocr"}:
-        cost = 0.72 if name == "hayai_ocr" else 0.22
-        cap = 12 if name == "hayai_ocr" else 16
-        if name == "manga_ocr":
-            cap = 12
-        calibrated = recommended_batch(hw or detect_apple_hardware(), memory_cost_per_item=cost, cap=cap, cpu_default=2)
-        if plan.enabled:
-            try:
-                from .runtime_calibration import safe_batch_ceiling
-                ceiling = safe_batch_ceiling(name)
-                if ceiling:
-                    calibrated = min(calibrated, int(ceiling))
-            except Exception:
-                pass
-        return min(base, calibrated if plan.enabled else base)
-    if name == "baberu_ocr":
-        calibrated = recommended_batch(hw or detect_apple_hardware(), memory_cost_per_item=0.5, cap=2, cpu_default=1)
-        if plan.enabled:
-            try:
-                from .runtime_calibration import safe_batch_ceiling
-                ceiling = safe_batch_ceiling(name)
-                if ceiling:
-                    calibrated = min(calibrated, int(ceiling))
-            except Exception:
-                pass
-        return min(base, calibrated if plan.enabled else 1)
-    return 1
-
-
-def m6_ocr_backend_order(*, prefer: str = "auto", japanese_vertical: bool = True, config: Any | None = None, hw: AppleHardwareInfo | None = None) -> tuple[str, ...]:
-    """Stable preference order for the user's Japanese manga OCR stack.
-
-    This function does not change the existing Paddle default. It is consumed
-    only by the explicit M6 Japanese-auto backend and diagnostics.
-    """
-    key = str(prefer or "auto").lower().strip()
-    if key in {"hayai_ocr", "ndlocr_lite", "ocr48px"}:
-        return (key,)
-    if japanese_vertical:
-        return ("hayai_ocr", "ocr48px", "ndlocr_lite")
-    return ("hayai_ocr", "ndlocr_lite", "ocr48px")
-
-
 def m6_cache_token(config: Any | None = None, *, hw: AppleHardwareInfo | None = None) -> str:
     """Cache discriminator for runtime choices that can change rendered pixels.
 
@@ -347,6 +294,6 @@ def should_auto_decode_prefetch(config: Any | None = None, *, hw: AppleHardwareI
 
 __all__ = [
     "M6RuntimePlan", "AdaptiveRuntimePlan", "build_m6_runtime_plan", "choose_detector_size",
-    "effective_model_size", "choose_ocr_batch_size", "m6_ocr_backend_order",
+    "effective_model_size",
     "m6_cache_token", "m6_layout_cache_token", "should_auto_decode_prefetch",
 ]

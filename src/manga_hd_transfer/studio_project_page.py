@@ -41,7 +41,6 @@ from .schema_compat import as_dict, normalize_project
 from .workspace import page_id_for_pair, resolve_page_workspace
 from .modes.registry import active_mode_ui_items, compact_mode_ui_label, get_mode_spec, is_legacy_mode
 from .studio_state import TEXT_LAYER_REPLACE, TEXT_LAYER_REPLACE_LABEL
-from .modes.mtu_replace.installation import installation_root, installation_paths
 from .page_management import (
     PAGE_TYPE_INFO, MANUAL_PAGE_TYPES, page_type_color, page_type_label,
 )
@@ -516,8 +515,8 @@ class ProjectPage(QWidget):
         mtu_layout.setSpacing(6)
         mtu_install_row = QHBoxLayout(); mtu_install_row.setContentsMargins(0, 0, 0, 0)
         self.mtu_dir = QLineEdit()
-        self.mtu_dir.setPlaceholderText(str(installation_root({})))
-        self.mtu_dir.setText(self.window.state.config.mtu_replace.installation_dir)
+        self.mtu_dir.setPlaceholderText("")
+        self.mtu_dir.setText("")
         self.mtu_dir.setToolTip("字体、字号和修复模型使用该 MTU 安装的配置。")
         self.mtu_dir.textChanged.connect(self._set_mtu_directory)
         mtu_pick = QPushButton("选择 MTU")
@@ -530,7 +529,7 @@ class ProjectPage(QWidget):
         self.mtu_direction = QComboBox()
         for label, key in [("沿用 MTU 配置", "profile"), ("自动识别", "auto"), ("强制竖排", "vertical"), ("强制横排", "horizontal")]:
             self.mtu_direction.addItem(label, key)
-        self.mtu_direction.setCurrentIndex(max(0, self.mtu_direction.findData(self.window.state.config.mtu_replace.render_direction)))
+        self.mtu_direction.setCurrentIndex(max(0, self.mtu_direction.findData("profile")))
         self.mtu_direction.setToolTip("对原生 MTU 替换生效；默认保持旧项目配置。混合排版请在工作台选择 MTU 候选。")
         direction_row.addWidget(self.mtu_direction, 1)
         mtu_layout.addLayout(direction_row)
@@ -1195,7 +1194,7 @@ class ProjectPage(QWidget):
         mode = str(self.mode.currentData() or "direct_patch") if hasattr(self, "mode") else "direct_patch"
         if hasattr(self, "mode_summary"):
             self.mode_summary.setText(self._mode_summary_text(mode))
-        self.mtu_section.setVisible(mode == "mtu_replace")
+        self.mtu_section.setVisible(False)
 
         # High-frequency rules: hidden when they do not apply instead of leaving
         # disabled rows that consume vertical space.
@@ -1274,10 +1273,6 @@ class ProjectPage(QWidget):
         return None
 
     def _save_mode_specific_ui(self, mode: str):
-        if mode == "mtu_replace":
-            font_path = str(self.mtu_font.currentData() or "").strip()
-            self.window.state.config.mtu_replace.font_path = font_path or None
-            self.window.state.config.mtu_replace.render_direction = self.mtu_direction.currentData() or "profile"
         candidate = self._mode_candidate_config(mode)
         if mode == "direct_patch":
             self.window.state.config.direct_patch.smart_direct_enabled = bool(self.smart_direct_enabled.isChecked())
@@ -1326,8 +1321,8 @@ class ProjectPage(QWidget):
                     self.direct_white_clarity_pure_white_floor.setValue(int(getattr(candidate, "direct_white_clarity_pure_white_floor", 248)))
                     self.direct_white_clarity_min_text_pixels.setValue(int(getattr(candidate, "direct_white_clarity_min_text_pixels", 18)))
             if mode == "mtu_replace":
-                self.mtu_direction.setCurrentIndex(max(0, self.mtu_direction.findData(self.window.state.config.mtu_replace.render_direction)))
-                current_mtu_font = str(self.window.state.config.mtu_replace.font_path or "")
+                self.mtu_direction.setCurrentIndex(max(0, self.mtu_direction.findData("profile")))
+                current_mtu_font = str(self.mtu_font.currentData() or "")
                 font_index = self.mtu_font.findData(current_mtu_font)
                 if font_index < 0 and current_mtu_font:
                     display = (
@@ -1367,16 +1362,14 @@ class ProjectPage(QWidget):
             self.window.workbench.refresh_mode_controls()
 
     def _set_mtu_directory(self, path: str):
-        self.window.state.config.mtu_replace.installation_dir = path.strip()
+        return
 
     def _set_mtu_direction(self, _index: int = -1):
-        self.window.state.config.mtu_replace.render_direction = self.mtu_direction.currentData() or "profile"
+        return
 
     def _set_mtu_font(self, _index: int = -1):
         if not hasattr(self, "mtu_font"):
             return
-        value = str(self.mtu_font.currentData() or "").strip()
-        self.window.state.config.mtu_replace.font_path = value or None
         self._update_mtu_font_preview()
         if hasattr(self, "mode"):
             self._sync_config()
@@ -1384,10 +1377,7 @@ class ProjectPage(QWidget):
     def _mtu_profile_font(self) -> str:
         """Read MTU's configured font for the inherited-font preview."""
         try:
-            _root, _python, profile = installation_paths(
-                self.window.state.config.mtu_replace.model_dump()
-            )
-            value = load_json(profile)
+            value = {}
             render = value.get("render", {}) if isinstance(value, dict) else {}
             if isinstance(render, dict):
                 return str(render.get("font_family") or "").strip()
@@ -1454,7 +1444,7 @@ class ProjectPage(QWidget):
     def _refresh_mtu_font_catalog(self, *, force: bool = False):
         if not hasattr(self, "mtu_font"):
             return
-        current = str(self.window.state.config.mtu_replace.font_path or self.mtu_font.currentData() or "")
+        current = str(self.mtu_font.currentData() or "")
         self.mtu_font.blockSignals(True)
         self.mtu_font.clear()
         self.mtu_font.addItem("沿用 MTU 配置", "")
@@ -1501,8 +1491,7 @@ class ProjectPage(QWidget):
         self._set_mtu_font(self.mtu_font.currentIndex())
 
     def _pick_mtu_directory(self):
-        root = installation_root(self.window.state.config.mtu_replace.model_dump())
-        path = QFileDialog.getExistingDirectory(self, "选择已安装的 MTU 目录", str(root))
+        path = QFileDialog.getExistingDirectory(self, "选择已安装的 MTU 目录", "")
         if path:
             self.mtu_dir.setText(path)
 
@@ -1937,8 +1926,6 @@ class ProjectPage(QWidget):
         control_signature = (
             str(s.config.transfer.mode),
             str(s.studio_transfer_route),
-            s.config.mtu_replace.installation_dir,
-            s.config.mtu_replace.render_direction,
             bool(getattr(self._mode_candidate_config(str(s.config.transfer.mode)), "paired_diff_enabled", False)),
             bool(getattr(self._mode_candidate_config(str(s.config.transfer.mode)), "exact_identity_copy", False)),
             bool(s.config.pairing.prefer_name_pairing), bool(s.config.pairing.prefer_order_pairing),
@@ -2015,7 +2002,7 @@ class ProjectPage(QWidget):
             self.semantic_apply_reveal.setChecked(bool(getattr(scfg, "apply_to_reveal", True)))
             self.semantic_save_overlay.setChecked(bool(getattr(scfg, "save_overlay", False)))
             stored_mode = s.studio_transfer_route or ("mr_compat_direct" if s.config.transfer.mode=="direct_patch" and s.config.direct_patch.mr_compat_direct else str(s.config.transfer.mode or "direct_patch"))
-            self.mtu_dir.setText(s.config.mtu_replace.installation_dir)
+            self.mtu_dir.setText("")
             self._ensure_legacy_mode_item(stored_mode)
             idx = self.mode.findData(stored_mode)
             if idx >= 0: self.mode.setCurrentIndex(idx)

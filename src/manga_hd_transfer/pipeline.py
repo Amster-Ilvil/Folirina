@@ -14,9 +14,7 @@ from .pipeline_passthrough import emit_passthrough_page
 from .pipeline_run_lifecycle import run_page_lifecycle
 from .pipeline_page_flow import run_page_flow
 from .pipeline_page_prep import prefetch_page_images
-from .pipeline_ocr_service import (
-    build_ocr_backend_soft, recognize_cached, recognize_source_rectified_cached,
-)
+from .ocr import NullOCRBackend
 from .pipeline_bubble_service import detect_bubbles, bubbles_cached
 from .pipeline_match_service import accepted_matches
 from .book_orchestration import run_book_orchestration
@@ -65,25 +63,16 @@ class TransferPipeline:
         if mode in {"direct_patch", "auto"} and self.config.direct_patch.sr_device == "auto":
             self.config.direct_patch.sr_device = self.config.runtime.device
 
-    def _build_ocr_backend_soft(self, lang: str, backend_name: str, *, role: str) -> OCRBackend:
-        return build_ocr_backend_soft(
-            self.config.ocr, lang, backend_name, role=role, soft_failures=self._ocr_soft_failures
-        )
-
     @property
     def source_ocr(self) -> OCRBackend:
         if self._source_ocr is None:
-            backend_name = self.config.ocr.source_backend or self.config.ocr.backend
-            self._source_ocr = self._build_ocr_backend_soft(
-                self.config.ocr.source_lang, backend_name, role="source"
-            )
+            self._source_ocr = NullOCRBackend()
         return self._source_ocr
 
     @property
     def target_ocr(self) -> OCRBackend:
         if self._target_ocr is None:
-            backend_name = self.config.ocr.target_backend or self.config.ocr.backend
-            self._target_ocr = self._build_ocr_backend_soft(self.config.ocr.target_lang, backend_name, role="target")
+            self._target_ocr = NullOCRBackend()
         return self._target_ocr
 
     def _passthrough_page(
@@ -133,24 +122,6 @@ class TransferPipeline:
     def _bubbles(self, image: np.ndarray, blocks, image_path: str | Path) -> list[BubbleInstance]:
         """Compatibility delegate to the isolated bubble service."""
         return detect_bubbles(image, blocks, image_path, self.config.bubbles)
-
-    def _recognize_cached(self, role: str, backend: OCRBackend, image: np.ndarray, image_path: str | Path, cache: PageStageCache, stats: dict) -> list:
-        """Compatibility delegate to the isolated OCR cache service."""
-        return recognize_cached(
-            role, backend, image, image_path, ocr_config=self.config.ocr, cache=cache,
-            cache_enabled=bool(self.config.cache.ocr), stats=stats,
-        )
-
-    def _recognize_source_rectified_cached(
-        self, backend: OCRBackend, source: np.ndarray, source_path: str | Path,
-        target_shape: tuple[int, int], registration, cache: PageStageCache, stats: dict,
-    ) -> list:
-        """Compatibility delegate to the isolated OCR rectification service."""
-        return recognize_source_rectified_cached(
-            backend, source, source_path, target_shape, registration,
-            ocr_config=self.config.ocr, cache=cache,
-            cache_enabled=bool(self.config.cache.ocr), stats=stats,
-        )
 
     def _bubbles_cached(self, role: str, image: np.ndarray, blocks, image_path: str | Path, cache: PageStageCache, stats: dict) -> list[BubbleInstance]:
         """Compatibility delegate to the isolated bubble cache service."""

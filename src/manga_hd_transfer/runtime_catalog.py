@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from .config import PipelineConfig
-from .model_downloads import model_local_paths, discovered_model_path, paddle_profile_marker_status
+from .model_downloads import model_local_paths, discovered_model_path
 from .dependency_install import missing_dependency_modules
 
 
@@ -167,8 +167,6 @@ def probe_components(config: PipelineConfig | None = None, *, deep: bool = False
     )
     for key, label, configured, required in (
         ("koharu_layout", "Koharu Layout", cfg.bubbles.koharu_layout_model_path, ("inference_config.json","load_model.py","model.safetensors")),
-        ("manga_ocr", "Manga OCR", cfg.ocr.manga_ocr_model_path, ("config.json","preprocessor_config.json","model.safetensors")),
-        ("baberu_ocr", "Baberu OCR", cfg.ocr.baberu_ocr_model_path, ("onnx_infer.py","onnx/vision_int4.onnx","onnx/decoder_prefill_int8.onnx","onnx/decoder_step_int8.onnx","tokenizer/vocab.json")),
     ):
         check_cancel()
         path=Path(configured).expanduser() if configured else local_models[key]
@@ -181,73 +179,6 @@ def probe_components(config: PipelineConfig | None = None, *, deep: bool = False
             key,label,runtime_ready and files,runtime_ready,
             (f"本地模型：{path}" if files else "模型尚未下载/导入。")+" "+detail,
         )
-    mit48_path = Path(cfg.ocr.ocr48px_model_path).expanduser() if cfg.ocr.ocr48px_model_path else local_models["ocr48px"]
-    mit48_files = bool(mit48_path.is_dir() and all((mit48_path / n).is_file() for n in ("ocr_ar_48px.ckpt", "alphabet-all-v7.txt", "upstream-source/manga_48px_core.py", "upstream-source/manga_48px_xpos.py")))
-    mit48_runner = bool(str(cfg.ocr.ocr48px_command or "").strip())
-    check_cancel()
-    try:
-        status=_vision_runtime_status("ocr48px"); mit48_native_runtime=bool(status.ready); mit48_detail=status.detail
-    except Exception as exc:
-        mit48_native_runtime=False; mit48_detail=f"独立运行环境探测失败：{exc}"
-    rows["ocr48px"] = ComponentStatus(
-        "ocr48px", "48px AR OCR", bool((mit48_files and mit48_native_runtime) or mit48_runner), bool(mit48_native_runtime or mit48_runner),
-        (f"本地模型：{mit48_path}" if mit48_files else "模型尚未下载/导入。") +
-        (f" 原生独立运行时已就绪。 {mit48_detail}" if mit48_native_runtime else "") +
-        (" 外部 runner 已配置。" if mit48_runner else ""),
-    )
-
-    # M6 Japanese vertical OCR additions.  Hayai owns its HF/model cache, while
-    # NDLOCR-Lite owns a fully isolated venv and does not share Paddle assets.
-    try:
-        hayai_status = _vision_runtime_status("hayai_ocr")
-        hayai_runtime_ready = bool(hayai_status.ready)
-        hayai_detail = hayai_status.detail
-    except Exception as exc:
-        hayai_runtime_ready = False
-        hayai_detail = f"独立运行环境探测失败：{exc}"
-    from .hayai_support import hayai_ready_marker_matches, normalize_hayai_patch_budget
-    hayai_cache = discovered_model_path("hayai_ocr", getattr(cfg.ocr, "hayai_ocr_model_cache_dir", None))
-    hayai_marker = False; hayai_marker_detail = "模型尚未在模型中心预热。"
-    if hayai_cache is not None:
-        hayai_marker, hayai_marker_detail = hayai_ready_marker_matches(
-            hayai_cache, quantize=getattr(cfg.ocr, "hayai_ocr_quantize", "none"),
-            use_v2=bool(getattr(cfg.ocr, "hayai_ocr_use_v2", False)),
-            backend=getattr(cfg.ocr, "hayai_ocr_backend", "auto"),
-            max_num_patches=normalize_hayai_patch_budget(getattr(cfg.ocr, "hayai_ocr_max_num_patches", 384), backend=getattr(cfg.ocr, "hayai_ocr_backend", "auto")),
-        )
-    check_cancel()
-    hayai_ready = bool(hayai_runtime_ready and hayai_marker)
-    from .novel_ocr_runtime import shared_hayai_ready, use_shared_hayai
-    if use_shared_hayai(getattr(cfg.ocr, "hayai_ocr_backend", "auto")):
-        hayai_ready = hayai_runtime_ready = shared_hayai_ready()
-        hayai_marker = False
-        hayai_marker_detail = "复用 Novel Formatter · Hayai v2.7 ONNX INT8"
-        hayai_detail = "CPU" if hayai_ready else "本地环境缺失"
-    rows["hayai_ocr"] = ComponentStatus(
-        "hayai_ocr", "Hayai OCR", hayai_ready, hayai_runtime_ready,
-        ((f"模型缓存：{hayai_cache}" if hayai_marker else hayai_marker_detail) + " " + hayai_detail),
-    )
-
-    try:
-        from .ndlocr_lite_runtime import runtime_status as ndl_runtime_status
-        ndl = ndl_runtime_status()
-        ndl_ready = bool(ndl.ready)
-        ndl_detail = ndl.detail
-    except Exception as exc:
-        ndl_ready = False
-        ndl_detail = f"NDLOCR-Lite 运行时探测失败：{exc}"
-    ndl_cache = local_models.get("ndlocr_lite")
-    ndl_marker = bool(ndl_cache and (ndl_cache / "folirina.ndl.ready.json").is_file())
-    rows["ndlocr_lite"] = ComponentStatus(
-        "ndlocr_lite", "NDLOCR-Lite", ndl_ready, ndl_ready,
-        ((f"状态标记：{ndl_cache / 'folirina.ndl.ready.json'}" if ndl_marker else "独立运行时已就绪；模型随官方运行时管理。") + " " + ndl_detail),
-    )
-    auto_ready = bool(ndl_ready or hayai_ready or mit48_native_runtime or mit48_runner)
-    rows["m6_japanese_auto"] = ComponentStatus(
-        "m6_japanese_auto", "M6 Japanese Auto", auto_ready, auto_ready,
-        "整页优先 NDLOCR-Lite；局部优先 Hayai OCR；48px AR 作为安全 fallback。"
-        + (" 当前至少有一条后端可用。" if auto_ready else " 当前三条后端均未就绪。"),
-    )
     for key,label,path_value,command in (
         ("lama_manga","LaMa Manga",cfg.inpainting.lama_model_path,cfg.inpainting.lama_manga_command or cfg.inpainting.lama_command),
         ("aot_inpainting","AOT Inpainting",cfg.inpainting.aot_model_path,cfg.inpainting.aot_command),
@@ -275,62 +206,5 @@ def probe_components(config: PipelineConfig | None = None, *, deep: bool = False
     rows["torch_sr"] = ComponentStatus(
         "torch_sr", "Torch 局部超分", torch_sr_pkg and bool(cfg.mask_replace.sr_model_path and Path(cfg.mask_replace.sr_model_path).expanduser().is_file()),
         torch_sr_pkg, "需要显式选择本地超分模型；MPS 可用时走 MPS。" + ("" if torch_sr_pkg else " 缺依赖：" + ", ".join(torch_sr_missing)),
-    )
-    active_profile = str(getattr(cfg.ocr, "paddle_model_profile", "legacy_v5_auto") or "legacy_v5_auto")
-    try:
-        from .paddle_profiles import get_paddle_model_profile
-        active_pipeline = get_paddle_model_profile(active_profile).pipeline
-    except Exception:
-        active_pipeline = "ocr"
-    paddle_dependency_key = "paddle_doc" if active_pipeline in {"vl", "structure"} else "paddle"
-    check_cancel()
-    paddle_missing = missing_dependency_modules(paddle_dependency_key)
-    paddle_runtime = not paddle_missing
-    paddle_marker = local_models["paddle"].is_file()
-    selected_profile_ready, warmed_profiles = paddle_profile_marker_status(active_profile)
-    # Explicit local det+rec directories are authoritative and need no marker.
-    if getattr(cfg.ocr, "paddle_text_detection_model_dir", None) and getattr(cfg.ocr, "paddle_text_recognition_model_dir", None):
-        selected_profile_ready = True
-    check_cancel()
-    try:
-        if active_pipeline in {"vl", "structure"}:
-            from .paddle_doc_runtime import runtime_status as _paddle_runtime_status
-        else:
-            from .paddle_runtime import runtime_status as _paddle_runtime_status
-        paddle_status = _paddle_runtime_status()
-        paddle_detail = paddle_status.detail
-    except Exception as exc:
-        paddle_detail = f"独立 Paddle 运行环境探测失败：{exc}"
-    try:
-        from .paddle_profiles import profile_label as _paddle_profile_label
-        active_profile_label = _paddle_profile_label(active_profile)
-    except Exception:
-        active_profile_label = active_profile
-    warmed_text = "、".join(warmed_profiles) if warmed_profiles else "无"
-    rows["paddle"] = ComponentStatus(
-        "paddle", "PaddleOCR", paddle_runtime and selected_profile_ready, paddle_runtime,
-        ((f"当前模型已预热：{active_profile_label}。" if selected_profile_ready else f"当前模型尚未预热：{active_profile_label}。已缓存档位：{warmed_text}。"))
-        + (" " + paddle_detail if paddle_detail else ""),
-    )
-    helper_root = Path(__file__).resolve().parents[2] / "tools" / "apple_live_text_helper"
-    helper_sources = (
-        helper_root / "AppleLiveTextOCRHelper.m",
-        helper_root / "AppleLiveTextOCRHelper.swift",
-    )
-    helper_binary = Path(__file__).resolve().parents[2] / "tools" / "apple_live_text_helper" / "bin" / "apple_live_text_helper"
-    xcrun_ok = bool(shutil.which("xcrun")) if is_mac else False
-    shortcuts_ok = bool(shutil.which("shortcuts")) if is_mac else False
-    live_ready = bool(is_mac and any(path.exists() for path in helper_sources) and (helper_binary.exists() or xcrun_ok))
-    rows["apple_live_text"] = ComponentStatus(
-        "apple_live_text", "Apple Live Text", live_ready, helper_binary.exists(),
-        ("Apple Vision OCR Helper 已就绪。" if helper_binary.exists() else
-         "首次 OCR 时可用 xcrun 编译 Apple Vision OCR Helper。" if live_ready else
-         "需要 macOS + Xcode Command Line Tools；仍可使用 ExtractText 快捷指令回退。"),
-        "system",
-    )
-    rows["apple_shortcut"] = ComponentStatus(
-        "apple_shortcut", "ExtractText 快捷指令", bool(is_mac and shortcuts_ok), bool(is_mac and shortcuts_ok),
-        "调用 macOS shortcuts；需在快捷指令 App 中存在 ExtractText（从图像中提取文字）。" if shortcuts_ok else "未检测到 shortcuts 命令。",
-        "system",
     )
     return rows

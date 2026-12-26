@@ -151,9 +151,8 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.structured_layers_button=QPushButton("结构化图层"); self.structured_layers_button.setEnabled(False)
         self.structured_layers_button.clicked.connect(self._open_structured_layers)
         zoom_row.insertWidget(1, self.structured_layers_button)
-        self.mtu_candidate_button=QPushButton("MTU 模式选择"); self.mtu_candidate_button.setEnabled(False)
+        self.mtu_candidate_button=QPushButton("MTU 模式选择"); self.mtu_candidate_button.setEnabled(False); self.mtu_candidate_button.setVisible(False)
         self.mtu_candidate_button.clicked.connect(self._open_mtu_candidate)
-        zoom_row.insertWidget(2, self.mtu_candidate_button)
         canvas_header.addLayout(zoom_row)
         preview.layout.addLayout(toolbar)
         footer=QHBoxLayout()
@@ -325,6 +324,8 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.edit_mtu_text.setEnabled(False)
         self.edit_mtu_text.clicked.connect(self._open_mtu_text_editor)
         mtu_text.layout.addWidget(self.edit_mtu_text)
+        mtu_text.setVisible(False)
+        self.mtu_text_card = mtu_text
 
         # Keep the sidebar controls within the viewport on narrow windows.
         for widget in [self.local, self.sr, self.fidelity, self.sr_model, self.detector_strategy, self.primary_detector,
@@ -740,15 +741,7 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.window.state.config.inpainting.backend=self.inpaint_backend.currentData() or "auto"
 
     def _open_mtu_candidate(self):
-        if getattr(self.window,"_busy_running",lambda:False)():
-            return
-        paths=getattr(self,"_view_paths",{})
-        target=paths.get("target", "")
-        if not target:
-            QMessageBox.information(self,"MTU 模式选择","请先选择配对页面。")
-            return
-        from .structured_mtu_gui import StructuredMTUDialog
-        StructuredMTUDialog(self.window.state.config,self._koharu_review_root,paths.get("source"),target,self).exec()
+        return
 
     def _open_structured_layers(self):
         if getattr(self.window,"_busy_running",lambda:False)():
@@ -826,6 +819,7 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         return result or target
 
     def _open_mtu_text_editor(self):
+        return
         if self._mtu_text_editor is not None:
             self._editor_stack.setCurrentWidget(self._mtu_text_editor)
             return

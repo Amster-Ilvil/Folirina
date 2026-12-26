@@ -27,29 +27,14 @@ MODULE_CONTRACTS: tuple[ModuleContract, ...] = (
         "Renderer-neutral Koharu layout evidence dataclasses and semantic mask operations without cache/runtime ownership",
     ),
     ModuleContract(
-        "ocr_base", "domain-protocol",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer", "ocr", "koharu_ocr", "model_downloads"),
-        "Minimal OCR backend protocol shared by OCR factories and crop recognizers without backend-factory cycles",
-    ),
-    ModuleContract(
         "storage_paths", "infrastructure",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer", "model_downloads", "paddle_runtime", "paddle_doc_runtime", "standalone_python"),
+        ("pipeline", "gui_qt", "review_apply", "mask_transfer", "model_downloads", "standalone_python"),
         "Stable user model/runtime roots independent from download and isolated-runtime installers",
     ),
     ModuleContract(
         "cache", "infrastructure-cache",
         ("pipeline", "gui_qt", "review_apply", "mask_transfer", "layout_evidence"),
         "Stage cache persistence that may deserialize domain models but never imports the layout adapter/runtime",
-    ),
-    ModuleContract(
-        "koharu_ocr", "ocr-backend",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer", "ocr"),
-        "Koharu crop OCR backend depending only on the OCR protocol, not the OCR factory",
-    ),
-    ModuleContract(
-        "paddle_runtime", "runtime",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer", "model_downloads", "paddle_doc_runtime"),
-        "Classic Paddle OCR runtime; document parser dispatch is call-time only and storage roots are dependency-free",
     ),
     ModuleContract(
         "source_detectors", "domain-service",
@@ -167,11 +152,6 @@ MODULE_CONTRACTS: tuple[ModuleContract, ...] = (
         "Shared Koharu Layout evidence normalization plus canonical SOURCE/TARGET memory/disk cache for all modes",
     ),
     ModuleContract(
-        "pipeline_ocr_service", "application-service",
-        ("pipeline", "gui_qt", "review_apply", "mask_transfer"),
-        "OCR backend construction, caching and source rectification without transfer ownership",
-    ),
-    ModuleContract(
         "pipeline_bubble_service", "application-service",
         ("pipeline", "gui_qt", "review_apply", "mask_transfer"),
         "Bubble detector dispatch and cache restoration independent from page orchestration",
@@ -195,11 +175,6 @@ MODULE_CONTRACTS: tuple[ModuleContract, ...] = (
         "studio_review_views", "ui-editor-view",
         ("gui_qt", "pipeline"),
         "Reusable manual-review image/selection/dialog views independent from the Studio composition root",
-    ),
-    ModuleContract(
-        "studio_ocr_editor", "ui-editor",
-        ("gui_qt", "pipeline"),
-        "Mode-dispatched OCR block editor isolated from StudioWindow and page orchestration",
     ),
     ModuleContract(
         "studio_region_editor", "ui-editor",

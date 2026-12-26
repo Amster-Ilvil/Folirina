@@ -67,10 +67,8 @@ def run_cmd(
     target_dir: Path = typer.Argument(..., help="高清日文原图目录"),
     output_dir: Path = typer.Argument(..., help="输出目录"),
     config: Optional[Path] = typer.Option(None, "--config"),
-    ocr_backend: Optional[str] = typer.Option(None, "--ocr-backend", help="paddle|m6_japanese_auto|hayai_ocr|ndlocr_lite|ocr48px|sidecar|none"),
     registration_backend: Optional[str] = typer.Option(None, "--registration-backend", help="auto|opencv|lightglue|loftr"),
     mode: Optional[str] = typer.Option(None, "--mode", help="|".join(SUPPORTED_MODE_ORDER)),
-    mtu_dir: Optional[Path] = typer.Option(None, "--mtu-dir", help="本机 MTU 安装目录（MTU 替换翻译）"),
     font: Optional[Path] = typer.Option(None, "--font", help="中文字体文件路径"),
     device: str = typer.Option("auto", "--device", help="auto|mps|cuda|cpu"),
     no_resume: bool = typer.Option(False, "--no-resume", help="禁用断点续跑"),
@@ -79,8 +77,6 @@ def run_cmd(
     """Run the complete transfer engine on a book/folder pair."""
     _setup_logging(verbose)
     cfg = _load_config(config)
-    if ocr_backend:
-        cfg.ocr.backend = ocr_backend
     if registration_backend:
         cfg.registration.backend = registration_backend
     if mode:
@@ -89,8 +85,6 @@ def run_cmd(
         cfg.transfer.mode = mode
     if font:
         cfg.lettering.font_path = str(font)
-    if mtu_dir:
-        cfg.mtu_replace.installation_dir = str(mtu_dir.resolve())
     if device not in {"auto","mps","cuda","cpu"}:
         raise typer.BadParameter("--device must be auto|mps|cuda|cpu")
     cfg.runtime.device=device; cfg.registration.device=device; cfg.bubbles.device=device; cfg.mask_replace.sr_device=device; cfg.direct_patch.sr_device=device
@@ -101,9 +95,7 @@ def run_cmd(
             name=Path(pair.target_path).name if pair else ""
             typer.echo(f"[{done}/{total}] {name} · {'CACHE' if cache_hit else status} · {message}")
         book = pipe.run_book(source_dir, target_dir, output_dir, progress_cb=progress, resume=not no_resume)
-    except RuntimeError as e:
-        if "Paddle" in str(e):
-            typer.echo("Paddle 运行环境未就绪。PP-OCRv6 与 VL/PP-StructureV3 使用彼此独立的 venv；可在 GUI 模型中心自动修复，或用 doctor 查看两套运行时状态；也可改用外部 OCR JSON / MD。", err=True)
+    except RuntimeError:
         raise
     typer.echo(json.dumps(book.meta, ensure_ascii=False, indent=2))
     if book.meta.get("qa_errors", 0):
@@ -216,23 +208,9 @@ def review_history_cmd(
 def doctor_cmd():
     """Report optional backend readiness without downloading models."""
     import cv2
-    try:
-        from .paddle_runtime import runtime_status as _paddle_runtime_status
-        _paddle = _paddle_runtime_status()
-    except Exception as _paddle_exc:
-        _paddle = None
-    try:
-        from .paddle_doc_runtime import runtime_status as _paddle_doc_runtime_status
-        _paddle_doc = _paddle_doc_runtime_status()
-    except Exception as _paddle_doc_exc:
-        _paddle_doc = None
     status = {
         "opencv": cv2.__version__,
         "sift": hasattr(cv2, "SIFT_create"),
-        "paddleocr_installed": bool(_paddle and _paddle.ready),
-        "paddleocr_runtime": (_paddle.detail if _paddle else f"ERROR: {_paddle_exc}"),
-        "paddle_doc_parser_installed": bool(_paddle_doc and _paddle_doc.ready),
-        "paddle_doc_parser_runtime": (_paddle_doc.detail if _paddle_doc else f"ERROR: {_paddle_doc_exc}"),
         "lightglue_installed": importlib.util.find_spec("lightglue") is not None,
         "kornia_installed": importlib.util.find_spec("kornia") is not None,
         "imagemagick": __import__("shutil").which("magick") is not None,
@@ -257,10 +235,6 @@ def diagnose_accel_cmd():
         from .runtime_calibration import best_batch, hardware_fingerprint, safe_batch_ceiling
         calibration = {
             "hardware_fingerprint": hardware_fingerprint(),
-            "hayai_safe_batch_ceiling": safe_batch_ceiling("hayai_ocr"),
-            "hayai_best_batch": best_batch("hayai_ocr"),
-            "manga_48px_safe_batch_ceiling": safe_batch_ceiling("ocr48px"),
-            "manga_48px_best_batch": best_batch("ocr48px"),
         }
     except Exception:
         calibration = {}
@@ -277,7 +251,6 @@ def diagnose_accel_cmd():
         "m6_runtime_plan": build_m6_runtime_plan(None, hw=hw).to_dict(),
         "runtime": runtime_summary("auto", probe_torch=True),
         "onnxruntime_coreml": None,
-        "paddle_onnx_coreml": None,
         "mlx": mlx_status(),
     }
     try:
@@ -291,16 +264,6 @@ def diagnose_accel_cmd():
         }
     except Exception as exc:
         status["onnxruntime_coreml"] = {"scope": "gui_python", "available": False, "error": f"{type(exc).__name__}: {exc}"}
-    try:
-        from .paddle_onnx_coreml_runtime import runtime_status as paddle_coreml_status
-        ps = paddle_coreml_status()
-        status["paddle_onnx_coreml"] = {
-            "ready": ps.ready, "python": ps.python, "onnxruntime_version": ps.onnxruntime_version,
-            "coreml_provider": ps.coreml_available, "paddleocr_version": ps.paddleocr_version,
-            "engine_api": ps.engine_api, "detail": ps.detail,
-        }
-    except Exception as exc:
-        status["paddle_onnx_coreml"] = {"ready": False, "error": f"{type(exc).__name__}: {exc}"}
     try:
         from .deep_registration_runtime import require_runtime_python
         worker_py = require_runtime_python()

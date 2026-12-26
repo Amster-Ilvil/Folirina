@@ -877,11 +877,6 @@ def _apply_review_page_core(page_dir: str | Path, config: PipelineConfig | None 
 
 
 def _ocr_replay_modules(mode: str):
-    key = str(mode or "").strip().lower()
-    from . import ocr_edit_blocks as shared_blocks
-    if shared_blocks.is_ocr_edit_mode(key):
-        from . import ocr_edit_render as shared_renderer
-        return shared_blocks, shared_renderer
     return None, None
 
 
