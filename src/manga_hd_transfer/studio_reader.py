@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import time
 from typing import Callable
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QWidget,
@@ -15,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from .gui_components import ImageView, PageNumberControl, StableComboBox
+from .reader_navigation import ReaderWheel
 
 
 @dataclass(frozen=True)
@@ -42,15 +42,13 @@ def _key_action(event):
 class ReaderImageView(ImageView):
     actionRequested = Signal(str)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, wheel=None):
         super().__init__(parent, zoomable=True)
         self.setStyleSheet('QGraphicsView { background:#101318; border:0; }')
         self.setBackgroundBrush(QColor('#101318'))
         self._pixmap_cache_limit = 2
         self._press = None
-        self._wheel_units = 0.0
-        self._last_wheel_page = 0.0
-        self._last_wheel_event = 0.0
+        self._reader_wheel = wheel or ReaderWheel()
         self.setToolTip('左键下一页 · 右键上一页 · 滚轮翻页 · Ctrl+滚轮缩放 · 方向键 / PageUp / PageDown 翻页 · Esc 退出')
 
     def mousePressEvent(self, event):
@@ -70,24 +68,8 @@ class ReaderImageView(ImageView):
             self.actionRequested.emit('previous')
 
     def wheelEvent(self, event):
-        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
+        if not self._reader_wheel.handle(event, lambda step: self.actionRequested.emit('next' if step > 0 else 'previous')):
             super().wheelEvent(event)
-            return
-        now = time.monotonic()
-        delta = float(event.angleDelta().y())
-        threshold = 120.0
-        if not delta:
-            delta = float(event.pixelDelta().y())
-            threshold = 60.0
-        if now - self._last_wheel_event > 0.3 or delta * self._wheel_units < 0:
-            self._wheel_units = 0.0
-        self._last_wheel_event = now
-        self._wheel_units += delta
-        if abs(self._wheel_units) >= threshold and now - self._last_wheel_page >= 0.2:
-            self.actionRequested.emit('previous' if self._wheel_units > 0 else 'next')
-            self._wheel_units = 0.0
-            self._last_wheel_page = now
-        event.accept()
 
     def keyPressEvent(self, event):
         action = _key_action(event)
@@ -99,6 +81,8 @@ class ReaderImageView(ImageView):
 
 
 class MangaReaderDialog(QDialog):
+    pageChanged = Signal(int)
+
     def __init__(self, page_count: int, initial_index: int,
                  resolve_page: Callable[[int], ReadingPage], parent=None):
         super().__init__(parent, Qt.WindowType.Window)
@@ -106,6 +90,7 @@ class MangaReaderDialog(QDialog):
         self.page_count = max(0, int(page_count))
         self.page_index = max(0, min(self.page_count - 1, int(initial_index)))
         self._resolve_page = resolve_page
+        self._reader_wheel = ReaderWheel()
         self.setStyleSheet('MangaReaderDialog { background:#101318; color:#edf1f7; }')
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 8, 10, 8)
@@ -117,7 +102,7 @@ class MangaReaderDialog(QDialog):
         self.next_button = self._button('下一页 →', lambda: self._action('next'))
         self.page_number = PageNumberControl()
         self.page_number.pageRequested.connect(self._jump)
-        bar.addWidget(self.previous_button); bar.addWidget(self.page_number); bar.addWidget(self.next_button)
+        bar.addWidget(self.page_number)
         bar.addStretch(1)
         self.mode = StableComboBox()
         self.mode.addItem('处理后 · 单图', False)
@@ -129,21 +114,38 @@ class MangaReaderDialog(QDialog):
         bar.addWidget(self._button('适应窗口', self._fit))
         bar.addWidget(self._button('退出阅读', self.reject))
         root.addLayout(bar)
+        reader_row = QHBoxLayout()
+        reader_row.setSpacing(8)
+        for button, label in ((self.previous_button, '上一页'), (self.next_button, '下一页')):
+            button.setMinimumSize(76, 48)
+            button.setAccessibleName(label)
+        reader_row.addWidget(self.previous_button, 0, Qt.AlignmentFlag.AlignVCenter)
         columns = QHBoxLayout()
+        reader_row.addLayout(columns, 1)
+        reader_row.addWidget(self.next_button, 0, Qt.AlignmentFlag.AlignVCenter)
         self.panels = {}
         for role, caption in [('source', '中文原图'), ('target', '日文原图'), ('result', '处理后')]:
             panel = QWidget(); layout = QVBoxLayout(panel); layout.setContentsMargins(0, 0, 0, 0)
             label = QLabel(caption); label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setStyleSheet('color:#edf1f7'); layout.addWidget(label)
-            stack = QStackedWidget(); view = ReaderImageView()
+            stack = QStackedWidget(); view = ReaderImageView(wheel=self._reader_wheel)
             missing = QLabel(); missing.setAlignment(Qt.AlignmentFlag.AlignCenter)
             missing.setStyleSheet('color:#cbd2dd')
+            missing.installEventFilter(self)
             stack.addWidget(view); stack.addWidget(missing); layout.addWidget(stack, 1)
             view.actionRequested.connect(self._action)
             columns.addWidget(panel, 1)
             self.panels[role] = (panel, stack, view, missing)
-        root.addLayout(columns, 1)
+        root.addLayout(reader_row, 1)
         self._render()
+
+    def eventFilter(self, watched, event):
+        # Missing pages display a label instead of a graphics view; they
+        # must still support wheel navigation to the next available page.
+        if event.type() == QEvent.Type.Wheel and self._reader_wheel.handle(
+                event, lambda step: self._action('next' if step > 0 else 'previous')):
+            return True
+        return super().eventFilter(watched, event)
 
     def _button(self, text, callback):
         button = QPushButton(text)
@@ -170,7 +172,10 @@ class MangaReaderDialog(QDialog):
         self.page_number.set_page(self.page_index + 1, self.page_count)
         self.previous_button.setEnabled(self.page_count > 0 and self.page_index > 0)
         self.next_button.setEnabled(self.page_index + 1 < self.page_count)
-        self.panels['result'][2].setFocus()
+        if self.panels['result'][2].isVisible():
+            self.panels['result'][2].setFocus()
+        else:
+            self.setFocus()
 
     def _jump(self, page):
         if not self.page_count:
@@ -180,10 +185,14 @@ class MangaReaderDialog(QDialog):
         self.page_index = index
         if changed:
             self._render()
+            self.pageChanged.emit(index)
         else:
             self.page_number.set_page(index + 1, self.page_count)
         self.page_number.clearFocus()
-        self.panels['result'][2].setFocus()
+        if self.panels['result'][2].isVisible():
+            self.panels['result'][2].setFocus()
+        else:
+            self.setFocus()
 
     def _action(self, action):
         if action == 'close':

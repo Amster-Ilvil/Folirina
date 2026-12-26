@@ -514,6 +514,7 @@ def run_koharu_layout(
     shape: int = 1152, postprocess_max_side: int = 1152,
     postprocess_downscale_trigger_side: int = 2048,
     optimize_weights_fp16: bool = False, variant: str | None = None,
+    mr_groups: bool = False,
 ) -> dict[str, Any]:
     if variant is None:
         try:
@@ -542,6 +543,7 @@ def run_koharu_layout(
             "text_threshold": float(text_threshold), "sfx_threshold": float(sfx_threshold),
             "bubble_threshold": float(bubble_threshold), "panel_threshold": float(panel_threshold),
             "optimize_weights_fp16": bool(optimize_weights_fp16),
+            "mr_groups": bool(mr_groups),
         }, timeout=koharu_timeout, retry_timeout_once=True)
         if leased:
             result["memory_lease"] = "serialized_cpu_recycle"
@@ -553,6 +555,15 @@ def run_koharu_layout(
         else:
             _KOHARU_CPU_REQUESTS = 0
         return result
+
+
+def run_koharu_mr_groups(image: np.ndarray, *, model_dir: str, device: str = "auto") -> dict[str, Any]:
+    """Return MR class masks from the already-installed local Koharu checkpoint."""
+    return run_koharu_layout(
+        image, model_dir=model_dir, device=device, mr_groups=True,
+        text_threshold=.35, sfx_threshold=.40, bubble_threshold=.40, panel_threshold=.50,
+        optimize_weights_fp16=False,
+    )
 
 
 def run_manga_ocr(image: np.ndarray, *, model_dir: str, device: str, max_new_tokens: int = 128) -> dict[str, Any]:

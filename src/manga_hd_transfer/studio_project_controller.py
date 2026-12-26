@@ -21,7 +21,7 @@ from .page_management import (
 )
 from .pairing import pair_directories, pairing_method
 from .project_workspace import ProjectWorkspaceManager
-from .studio_state import studio_default_config
+from .studio_state import studio_default_config, TEXT_LAYER_REPLACE
 from .session_restore import scan_existing_results
 
 
@@ -37,7 +37,7 @@ class StudioProjectControllerMixin:
     def _workspace_settings() -> QSettings:
         return QSettings("Folirina", "Folirina")
 
-    def _save_workspace_session(self, *, active_stage: str | None = None) -> None:
+    def _save_workspace_session(self, *, active_stage: str | None = None, strict: bool = False) -> None:
         manager: ProjectWorkspaceManager = self.project_workspace_manager
         if manager.active_project is None:
             return
@@ -52,13 +52,20 @@ class StudioProjectControllerMixin:
                 book_pairing_ready=self.state.book_pairing_ready,
                 restored_processed_only=self.state.restored_processed_only,
                 config=self.state.config.model_dump(mode="json") if hasattr(self.state.config, "model_dump") else {},
+                studio_transfer_route=self.state.studio_transfer_route,
                 active_stage=active_stage,
             )
             self._workspace_settings().setValue(_WORKSPACE_ACTIVE_KEY, str(manager.active_project))
         except Exception as exc:
             self.statusBar().showMessage(f"工作区状态保存失败：{exc}", 5000)
+            if strict:raise
 
     def _clear_project_runtime_state(self) -> None:
+        roundtrip = self.loaded_page("roundtrip") if hasattr(self, "_lazy_pages") else None
+        detach = getattr(roundtrip, "detach_project_pairs", None)
+        if callable(detach):
+            detach()
+        self.state.studio_transfer_route = ""
         self.state.pairs = []
         self.state.selected_index = 0
         self.state.last_project = None
@@ -86,6 +93,18 @@ class StudioProjectControllerMixin:
             else str(session.get("output_dir") or "")
         )
         self.state.pairs = list(session.get("pairs") or [])
+        if any("pairing=unordered" in pair.reasons for pair in self.state.pairs):
+            from .io_utils import list_images
+            for direction in ("source","target"):
+                directory=getattr(self.state,f"{direction}_dir")
+                present={getattr(pair,f"{direction}_path") for pair in self.state.pairs}
+                if directory:
+                    try:
+                        missing=[str(p) for p in list_images(directory) if str(p) not in present]
+                        setattr(self.state,f"unmatched_{direction}",missing)
+                    except OSError:
+                        pass
+
         self.state.selected_index = min(
             max(0, int(session.get("selected_index") or 0)),
             max(0, len(self.state.pairs) - 1),
@@ -103,6 +122,8 @@ class StudioProjectControllerMixin:
             except Exception:
                 # Malformed old config: prefer safe defaults over foreign state.
                 pass
+        if session.get("studio_transfer_route") == TEXT_LAYER_REPLACE:
+            self.state.studio_transfer_route = TEXT_LAYER_REPLACE
         self.state.book_pairing_ready = bool(session.get("book_pairing_ready"))
         self.state.restored_processed_only = bool(session.get("restored_processed_only"))
         # page_management.json remains the page-manager authority when present;
@@ -138,6 +159,7 @@ class StudioProjectControllerMixin:
         manager.active_project = None
         pane = self.loaded_page("roundtrip")
         if pane is not None:
+            pane.detach_project_pairs()
             pane.reset_standalone()
         settings = self._workspace_settings()
         settings.setValue(_WORKSPACE_ROOT_KEY, str(manager.workspace_root))
@@ -552,7 +574,7 @@ class StudioProjectControllerMixin:
             self, '仅清理项目级可再生缓存',
             f"确认删除 project/cache 下的 {preview['files']} 个文件，"
             f"预计释放 {preview['bytes'] / 1024**2:.1f} MiB 吗？\n"
-            '不会删除逐页 .cache、清字底图、手工补漏、蒙版、原图或最终成品。'
+            '不会删除逐页 .cache、MTU 清字底图、手工补漏、蒙版、原图或最终成品。'
             '该缓存清理不可撤销，必要时可以先备份项目。',
             confirm_text='清理项目缓存', cancel_text='取消', destructive=True):
             return
@@ -767,11 +789,81 @@ class StudioProjectControllerMixin:
         if hasattr(self, "workspace"):
             self.workspace.refresh()
 
+    def auto_pair_unordered(self):
+        """Match outside filename-order intervals, with an apply/cancel preview."""
+        s = self.state
+        if not s.source_dir or not s.target_dir:
+            QMessageBox.warning(self, "缺少输入", "请先选择旧中文版和高清日文版目录。")
+            return
+        if self._busy_running():
+            notify(self, "请先停止或等待当前任务完成。", "warning")
+            return
+        from .unordered_pairing_gui import search, preview
+        from .unordered_pairing import folder_snapshot
+        from .workspace import resolve_page_workspace
+        inputs=(s.source_dir,s.target_dir)
+        active=self.project_workspace_manager.active_project
+        try:
+            witness=folder_snapshot(*inputs)
+            result=search(self,*inputs)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "乱序配对失败", str(exc))
+            return
+        if result is None:
+            self.statusBar().showMessage("已取消乱序配对，原配对不变。",4500)
+            return
+        pairs,us,ut=result
+        previous={q.target_path:q.source_path for q in s.pairs}
+        current={q.target_path:q.source_path for q in pairs}
+        changed={p for p in previous.keys()|current.keys() if previous.get(p)!=current.get(p)}
+        affected=[q for q in [*pairs,*s.pairs] if q.target_path in changed]
+        protected=bool(affected and any(
+            q.target_path in s.restored_page_roots or
+            resolve_page_workspace(s.output_dir or None,q).processed
+            for q in affected))
+        if not preview(self,pairs,us,ut,prior=len(previous),changes=len(changed),protected=protected):
+            return
+        try:
+            unchanged=folder_snapshot(*inputs)==witness
+        except OSError:
+            unchanged=False
+        if (not unchanged or inputs!=(s.source_dir,s.target_dir)
+                or active!=self.project_workspace_manager.active_project):
+            QMessageBox.warning(self, "输入已变化", "没有应用配对；请用当前目录重新运行。")
+            return
+        old=self.current_pair()
+        wanted=old.target_path if old else None
+        s.pairs=pairs; s.unmatched_source=list(us); s.unmatched_target=list(ut)
+        s.selected_index=next((i for i,p in enumerate(pairs) if p.target_path==wanted),0)
+        s.book_pairing_ready=True; s.restored_processed_only=False
+        for p in changed:s.batch_status.pop(Path(p).name,None)
+        self.load_page_marks()
+        self.project._table_signature=None; self.project._thumb_signature=None
+        self._save_workspace_session(active_stage="pages")
+        self.project.refresh()
+        self.statusBar().showMessage(f"图像核验通过 {len(pairs)} 对；未配中文 {len(us)} / 日文 {len(ut)}。",7500)
+        if hasattr(self,"workspace"):self.workspace.refresh()
+
+    def remember_selected_page(self,index: int) -> None:
+        """Update the project cursor without refreshing hidden editor widgets."""
+        if not self.state.pairs:
+            return
+        idx=max(0,min(int(index),len(self.state.pairs)-1))
+        if idx==self.state.selected_index:
+            return
+        self.state.selected_index=idx
+        manager=self.project_workspace_manager
+        if manager.active_project is not None:
+            try:
+                manager.remember_selected_page(idx,self.state.pairs[idx])
+            except (OSError,ValueError,TypeError) as exc:
+                self.statusBar().showMessage(f"上次所在页保存失败：{exc}",5000)
+
     def set_selected_page(self, index: int, *, sync_table: bool = True):
         if not self.state.pairs:
             self.state.selected_index = 0; return
         idx = max(0, min(int(index), len(self.state.pairs)-1))
-        self.state.selected_index = idx
+        self.remember_selected_page(idx)
         if hasattr(self, "project"):
             self.project.set_current_page(idx, sync_table=sync_table)
         self.refresh_preview()

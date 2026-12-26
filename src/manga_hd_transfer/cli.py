@@ -69,7 +69,8 @@ def run_cmd(
     config: Optional[Path] = typer.Option(None, "--config"),
     ocr_backend: Optional[str] = typer.Option(None, "--ocr-backend", help="paddle|m6_japanese_auto|hayai_ocr|ndlocr_lite|ocr48px|sidecar|none"),
     registration_backend: Optional[str] = typer.Option(None, "--registration-backend", help="auto|opencv|lightglue|loftr"),
-    mode: Optional[str] = typer.Option(None, "--mode", help="direct_patch|mask_replace|aligned_overlay_reveal|transparent_bubble_reveal|hybrid|reletter (legacy: auto)"),
+    mode: Optional[str] = typer.Option(None, "--mode", help="|".join(SUPPORTED_MODE_ORDER)),
+    mtu_dir: Optional[Path] = typer.Option(None, "--mtu-dir", help="本机 MTU 安装目录（MTU 替换翻译）"),
     font: Optional[Path] = typer.Option(None, "--font", help="中文字体文件路径"),
     device: str = typer.Option("auto", "--device", help="auto|mps|cuda|cpu"),
     no_resume: bool = typer.Option(False, "--no-resume", help="禁用断点续跑"),
@@ -88,6 +89,8 @@ def run_cmd(
         cfg.transfer.mode = mode
     if font:
         cfg.lettering.font_path = str(font)
+    if mtu_dir:
+        cfg.mtu_replace.installation_dir = str(mtu_dir.resolve())
     if device not in {"auto","mps","cuda","cpu"}:
         raise typer.BadParameter("--device must be auto|mps|cuda|cpu")
     cfg.runtime.device=device; cfg.registration.device=device; cfg.bubbles.device=device; cfg.mask_replace.sr_device=device; cfg.direct_patch.sr_device=device
@@ -143,6 +146,70 @@ def apply_review_cmd(
     """Apply a page's review_overrides.json/manual_clear_mask.png and regenerate layers."""
     out = apply_review_page(page_dir, _load_config(config))
     typer.echo(str(out))
+
+
+@app.command("review-queue")
+def review_queue_cmd(
+    output_dir: Path,
+    preview_dir: Optional[Path] = typer.Option(None, "--preview-dir"),
+    limit: int = typer.Option(0, "--limit", min=0, help="最多生成几页对照，0 表示全部"),
+    jobs: int = typer.Option(4, "--jobs", min=1, max=8),
+):
+    """按问题优先级列出复核队列，可并行生成日文、配准中文与成品对照。"""
+    from .review_queue import collect_review_queue, write_review_previews
+
+    try:
+        queue = collect_review_queue(output_dir)
+        if preview_dir is not None:
+            write_review_previews(output_dir, queue, preview_dir, limit=limit, jobs=jobs)
+    except OSError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(json.dumps(queue, ensure_ascii=False, indent=2))
+
+
+@app.command("review-patch")
+def review_patch_cmd(
+    page_dir: Path,
+    candidate: Path,
+    mask: Path,
+    preview_dir: Optional[Path] = typer.Option(None, "--preview-dir"),
+    apply_preview: Optional[Path] = typer.Option(None, "--apply-preview"),
+    config: Optional[Path] = typer.Option(None, "--config"),
+):
+    """Preview a masked raster repair or commit a previously inspected preview."""
+    from .review_cli_patch import apply_patch, preview_patch
+
+    if (preview_dir is None) == (apply_preview is None):
+        raise typer.BadParameter("指定 --preview-dir 或 --apply-preview，二选一")
+    try:
+        if preview_dir is not None:
+            typer.echo(str(preview_patch(page_dir, candidate, mask, preview_dir)))
+        else:
+            result = apply_patch(page_dir, candidate, mask, apply_preview, _load_config(config))
+            typer.echo(str(result.final_reviewed))
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+
+
+@app.command("review-history")
+def review_history_cmd(
+    page_dir: Path,
+    direction: str = typer.Argument(..., help="undo 或 redo"),
+    config: Optional[Path] = typer.Option(None, "--config"),
+):
+    """Undo or redo one review edit and synchronize the page result."""
+    from .manual_review_service import apply_review_history_step
+
+    if direction not in {"undo", "redo"}:
+        raise typer.BadParameter("仅支持 undo 或 redo")
+    try:
+        result = apply_review_history_step(page_dir, direction, _load_config(config))
+    except (OSError, ValueError, RuntimeError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(str(result.final_reviewed) if result else "没有可撤销或重做的复核操作")
 
 
 @app.command("doctor")

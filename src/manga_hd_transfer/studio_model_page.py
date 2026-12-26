@@ -25,7 +25,8 @@ from .gui_dialogs import confirm_action
 from .gui_workers import ComponentProbeWorker, ModelDownloadWorker, DependencyInstallWorker, ModelNetworkProbeWorker
 from .model_downloads import (
     apply_config_updates, model_home, model_local_paths, import_builtin_model,
-    apply_download_network_settings, paddle_profile_marker_status,
+    koharu_model_dir_for_variant, koharu_variant_for_model_dir,
+    discovered_model_path, apply_download_network_settings, paddle_profile_marker_status,
 )
 from .dependency_install import missing_dependency_modules, dependency_summary
 from .paddle_profiles import PADDLE_MODEL_PROFILES, profile_label, backend_profile_key
@@ -126,7 +127,7 @@ class ModelPage(QWidget):
         self.pipeline_note.setObjectName("quiet"); self.pipeline_note.setWordWrap(True); pipeline.layout.addWidget(self.pipeline_note)
         root.addWidget(pipeline)
 
-        self.ocr = self._choice_card("OCR", "只负责识别文字内容，不负责页面配准，也不取代 Koharu 布局。仅 Auto / 精准蒙版+OCR / OCR重排可能调用；安全的视觉路线会自动跳过 OCR。SOURCE 与 TARGET 可单独覆盖。", [
+        self.ocr = self._choice_card("OCR", "Folirina 自带的文字识别设置。SOURCE 与 TARGET 可单独覆盖。", [
             ("Apple Live Text（推荐）", "apple", "系统 Vision；无需下载本地模型"),
             ("Apple 快捷指令", "apple_shortcut", "直接调用 ExtractText / 从图像中提取文字"),
             ("PaddleOCR v6 Medium", "paddle_v6_medium", "传统 detection + recognition · 质量优先"),
@@ -136,24 +137,36 @@ class ModelPage(QWidget):
             ("Manga OCR", "manga_ocr", "日文漫画专用 · Koharu Layout 分区后逐区识别"),
             ("Baberu OCR", "baberu_ocr", "ONNX 轻量漫画 OCR · 日/中/英 · Layout 分区"),
             ("48px AR OCR", "ocr48px", "经典 Manga Image Translator 48px 自回归 OCR；原生独立 Torch/MPS 运行，外部 runner 仅作兼容回退"),
-            ("Hayai OCR 2.3 · v2.5-nova", "hayai_ocr", "日文/中韩漫画 OCR；多行识别 + 真 batch，M6 优先共享 Torch/MPS"),
-            ("NDLOCR-Lite 1.2.3", "ndlocr_lite", "整页 OCR / 校验路线；独立 ONNXRuntime，Apple Silicon 可探测 CoreML"),
+            ("Hayai OCR", "hayai_ocr", "日文/中韩漫画 OCR；多行识别 + 真 batch，M6 优先共享 Torch/MPS"),
+            ("NDLOCR-Lite", "ndlocr_lite", "整页 OCR / 校验路线；独立 ONNXRuntime，Apple Silicon 可探测 CoreML"),
             ("M6 Japanese Auto", "m6_japanese_auto", "日文竖排自动路由：整页优先 NDL，分区优先 Hayai，48px 作为安全 fallback"),
             ("PP-StructureV3", "paddle_structure_v3", "独立版面结构解析接口"),
             ("外部 OCR JSON / MD", "external", "导入云端/别台机器 OCR 结果，不在本机跑模型"),
             ("Sidecar", "sidecar", "每页 .ocr.json 外部结果"),
             ("关闭", "none", "纯蒙版替换可用"),
         ], self._set_ocr)
-        self.reg = self._choice_card("页面配准", "所有自动迁移模式都会先做 SOURCE→TARGET 几何对齐，然后才运行 Koharu Global Layout。Auto / SIFT 会按成本逐级升级；显式 LightGlue / LoFTR 会直接使用所选深度后端（缓存命中除外）。", [
+        self.reg = self._choice_card("页面配准", "所有自动迁移模式都会先做 SOURCE → TARGET 几何对齐。Auto / SIFT 按需要升级，LightGlue 和 LoFTR 可以单独指定。", [
             ("Auto / SIFT", "auto", "离线默认，优先稳健"),
             ("LightGlue", "lightglue", "SIFT / ALIKED / DISK"),
             ("LoFTR", "loftr", "困难页 dense fallback"),
         ], self._set_reg)
-        self.bubble = self._choice_card("主检测器", "所有模式共用同一个主检测器；它永远先运行、结果优先。Koharu Layout 能同时给出 text / SFX / bubble / panel 实例分割，因此仍是默认推荐。", [
+        self.bubble = self._choice_card("主检测器", "Folirina 视觉迁移模式的主检测器。Koharu Layout 可分割文字、拟声词、气泡和分格。", [
             ("Koharu Layout RF-DETR Seg 2XL（推荐）", "koharu_layout", "完整漫画语义实例分割；作为主检测器时启用 ALLOW / PROTECT / UNKNOWN Authority Map"),
             ("MangaLens", "mangalens", "YOLO11 气泡实例分割；作为主检测器时不具备 Koharu 的 panel 保护语义"),
             ("Comic Translate RT-DETR-v2", "rtdetr_v2", "文字/气泡候选检测；作为主检测器时优先于所有辅助结果"),
         ], self._set_primary_detector)
+        koharu_version_row = QHBoxLayout(); koharu_version_row.setSpacing(8)
+        koharu_version_row.addWidget(QLabel("Koharu 版本"))
+        self.koharu_variant = QComboBox()
+        self.koharu_variant.addItem("旧版 Koharu 1152", "1152")
+        self.koharu_variant.addItem("新版 HighRes 1920", "highres")
+        self.koharu_variant.currentIndexChanged.connect(self._set_koharu_variant)
+        koharu_version_row.addWidget(self.koharu_variant, 1)
+        self.koharu_variant_status = QLabel("检查本地权重中…")
+        self.koharu_variant_status.setObjectName("quiet")
+        self.koharu_variant_status.setWordWrap(True)
+        self.bubble.layout.addLayout(koharu_version_row)
+        self.bubble.layout.addWidget(self.koharu_variant_status)
 
         detector_policy = Card("检测策略 / 辅助检测器", "主检测器单选；辅助检测器可多选。按需辅助只在主结果不足时触发；始终辅助用于模型组合对比，但最终仍保持主检测器优先。")
         policy_form = QFormLayout(); policy_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -200,8 +213,8 @@ class ModelPage(QWidget):
         top_cards.setColumnStretch(0, 1); top_cards.setColumnStretch(1, 1)
         root.addLayout(top_cards)
 
-        self._ocr_card_subtitle_enabled = "OCR 只识字，不决定页面布局；Koharu 先给出布局/保护语义。仅 Auto / 精准蒙版+OCR / OCR重排按需要调用 OCR，SOURCE 与 TARGET 可单独覆盖。"
-        self._ocr_card_subtitle_disabled = "当前迁移方式是 0 OCR 路线：OCR 选项已锁定，历史 OCR 配置不会参与处理，也不会触发 OCR 模型预准备/下载。切回 Auto / 精准蒙版+OCR / OCR重排后恢复。"
+        self._ocr_card_subtitle_enabled = "Folirina 自带的文字识别设置。SOURCE 与 TARGET 可单独覆盖。"
+        self._ocr_card_subtitle_disabled = "当前自动迁移方式未使用 Folirina 的 OCR 设置。"
         self._ocr_settings_subtitle_enabled = "不知道选哪一个时：普通漫画优先 Apple Live Text 或 PaddleOCR v6 Medium；本机跑不了模型时直接切到“外部 OCR JSON / MD”。"
         self._ocr_settings_subtitle_disabled = "当前迁移方式不使用 OCR：OCR 回填、SOURCE/TARGET 覆盖与 48px 回退均锁定；原有选择只保留配置，不会加载/下载 OCR，切回 OCR 模式后自动恢复。"
         settings = Card("OCR 回填来源与下载设置", self._ocr_settings_subtitle_enabled)
@@ -245,7 +258,8 @@ class ModelPage(QWidget):
 
         net.addWidget(QLabel("Hayai 后端"),13,0)
         self.hayai_ocr_backend=QComboBox()
-        self.hayai_ocr_backend.addItem("Auto · M6 优先 Torch/MPS", "auto")
+        self.hayai_ocr_backend.addItem("自动 · 优先复用本机 Novel Formatter", "auto")
+        self.hayai_ocr_backend.addItem("Hayai v2.7 · Novel Formatter ONNX INT8", "onnx_int8")
         self.hayai_ocr_backend.addItem("Torch/MPS", "torch")
         self.hayai_ocr_backend.addItem("LiteRT（实验）", "litert")
         net.addWidget(self.hayai_ocr_backend,13,1,1,3)
@@ -289,8 +303,8 @@ class ModelPage(QWidget):
             ("Manga OCR", "manga_ocr"),
             ("Baberu OCR", "baberu_ocr"),
             ("48px AR OCR", "ocr48px"),
-            ("Hayai OCR 2.3 · v2.5-nova", "hayai_ocr"),
-            ("NDLOCR-Lite 1.2.3", "ndlocr_lite"),
+            ("Hayai OCR", "hayai_ocr"),
+            ("NDLOCR-Lite", "ndlocr_lite"),
             ("M6 Japanese Auto", "m6_japanese_auto"),
             ("PP-StructureV3", "paddle_structure_v3"),
             ("外部 OCR JSON / MD", "external"),
@@ -341,7 +355,7 @@ class ModelPage(QWidget):
             ("paddle","PaddleOCR"), ("lightglue","LightGlue"), ("loftr","LoFTR"),
             ("mangalens","MangaLens"), ("ysg_obb","YSG YOLO OBB"), ("rtdetr_v2","RT-DETR-v2"), ("sam2","SAM 2.1"),
             ("koharu_layout","Koharu Layout"), ("manga_ocr","Manga OCR"), ("baberu_ocr","Baberu OCR"),
-            ("ocr48px","48px AR OCR"), ("hayai_ocr","Hayai OCR 2.3 · v2.5-nova"), ("ndlocr_lite","NDLOCR-Lite 1.2.3"), ("lama_manga","LaMa Manga"), ("aot_inpainting","AOT"), ("flux2_klein","FLUX.2 Klein"), ("rorem_mixed","RORem Mixed"),
+            ("ocr48px","48px AR OCR"), ("hayai_ocr","Hayai OCR"), ("ndlocr_lite","NDLOCR-Lite"), ("lama_manga","LaMa Manga"), ("aot_inpainting","AOT"), ("flux2_klein","FLUX.2 Klein"), ("rorem_mixed","RORem Mixed"),
             ("torch_sr","Torch 局部超分"), ("apple_live_text","Apple Live Text"),
             ("apple_shortcut","ExtractText 快捷指令"),
         ]
@@ -586,6 +600,8 @@ class ModelPage(QWidget):
         # Keep the selection state coupled to the same capability contract used
         # by the pipeline runtime so future mode changes cannot drift apart.
         try:
+            if mode == "mtu_replace":
+                return False
             return bool(get_mode_contract(str(mode or "auto")).may_use_ocr)
         except ValueError:
             # Invalid/unknown UI state should fail open visually rather than
@@ -607,7 +623,11 @@ class ModelPage(QWidget):
         self._ocr_lock_enabled_state = bool(enabled)
         self._set_choice_card_enabled(self.ocr, enabled)
         if getattr(self.ocr, "subtitle_label", None) is not None:
-            self.ocr.subtitle_label.setText(self._ocr_card_subtitle_enabled if enabled else self._ocr_card_subtitle_disabled)
+            self.ocr.subtitle_label.setText(
+                "MTU 替换翻译使用 MTU 自己的识别配置。"
+                if mode_value == "mtu_replace"
+                else self._ocr_card_subtitle_enabled if enabled else self._ocr_card_subtitle_disabled
+            )
         if hasattr(self, "ocr_settings_card") and getattr(self.ocr_settings_card, "subtitle_label", None) is not None:
             self.ocr_settings_card.subtitle_label.setText(self._ocr_settings_subtitle_enabled if enabled else self._ocr_settings_subtitle_disabled)
         for widget in getattr(self, "_ocr_settings_widgets", []):
@@ -618,7 +638,9 @@ class ModelPage(QWidget):
             self.paddle_rec_label.setEnabled(bool(enabled) and str(self.paddle_model_profile.currentData() or "") == "custom")
         if previous is not None and previous != bool(enabled) and hasattr(self, "window") and hasattr(self.window, "statusBar"):
             self.window.statusBar().showMessage(
-                (f"当前迁移方式 {mode_value} 不使用 OCR，OCR 选项已锁定" if not enabled else f"当前迁移方式 {mode_value} 允许 OCR，OCR 选项已恢复"),
+                ("MTU 替换翻译使用本机 MTU 的识别设置" if mode_value == "mtu_replace"
+                 else f"当前迁移方式 {mode_value} 不使用 OCR，OCR 选项已锁定" if not enabled
+                 else f"当前迁移方式 {mode_value} 允许 OCR，OCR 选项已恢复"),
                 2200,
             )
 
@@ -702,6 +724,8 @@ class ModelPage(QWidget):
 
     def _refresh_model_write_controls(self) -> None:
         blocked = bool(self._global_busy or self.has_write_task_running())
+        if hasattr(self, "koharu_variant"):
+            self.koharu_variant.setEnabled(not blocked)
         for key, button in self.dependency_buttons.items():
             button.setEnabled(bool(self._dependency_installable.get(key, True)) and not blocked)
         for button in self.model_download_buttons.values():
@@ -840,7 +864,7 @@ class ModelPage(QWidget):
             return
         self._apply_model_network_settings(show_message=False)
         sizes={"paddle":"模型大小随档位变化","hayai_ocr":"约 90 MB Python 包 + 首次模型缓存","ndlocr_lite":"独立 ONNXRuntime + 官方模型文件","lightglue":"约 45 MB","loftr":"约 45 MB","mangalens":"约 12 MB","ysg_obb":"YSG OBB 模型","rtdetr_v2":"约 172 MB + 配置","sam2":"约 156 MB","baberu_ocr":"约 121 MB ONNX","manga_ocr":"约 460 MB","ocr48px":"约 195 MB checkpoint + 字表 + 固定网络源码","lama_manga":"约 200 MB","koharu_layout":"大型实例分割模型","aot_inpainting":"模型 + 配置","flux2_klein":"超大型目录，建议离线导入","rorem_mixed":"约 1.9 GiB UNet + SDXL 运行组件"}
-        label={"paddle":self.paddle_model_profile.currentText(),"lightglue":"LightGlue SIFT","loftr":"LoFTR outdoor","mangalens":"MangaLens","ysg_obb":"YSG YOLO OBB","rtdetr_v2":"RT-DETR-v2","sam2":"SAM 2.1 Hiera Tiny","koharu_layout":"Koharu Layout RF-DETR Seg 2XL","manga_ocr":"Manga OCR","baberu_ocr":"Baberu OCR","ocr48px":"48px AR OCR","hayai_ocr":"Hayai OCR 2.3 · v2.5-nova","ndlocr_lite":"NDLOCR-Lite 1.2.3","m6_japanese_auto":"M6 Japanese Auto","lama_manga":"LaMa Manga","aot_inpainting":"AOT Inpainting","flux2_klein":"FLUX.2 Klein","rorem_mixed":"RORem Mixed"}.get(key,key)
+        label={"paddle":self.paddle_model_profile.currentText(),"lightglue":"LightGlue SIFT","loftr":"LoFTR outdoor","mangalens":"MangaLens","ysg_obb":"YSG YOLO OBB","rtdetr_v2":"RT-DETR-v2","sam2":"SAM 2.1 Hiera Tiny","koharu_layout":"Koharu Layout RF-DETR Seg 2XL","manga_ocr":"Manga OCR","baberu_ocr":"Baberu OCR","ocr48px":"48px AR OCR","hayai_ocr":"Hayai OCR","ndlocr_lite":"NDLOCR-Lite","m6_japanese_auto":"M6 Japanese Auto","lama_manga":"LaMa Manga","aot_inpainting":"AOT Inpainting","flux2_klein":"FLUX.2 Klein","rorem_mixed":"RORem Mixed"}.get(key,key)
         self.model_download_status.setText(f"正在主动下载 {label} · {sizes.get(key,'')}。下载使用临时 .part 文件，完成后原子替换。")
         self._model_download_key=str(key); self._set_model_download_busy(True,key)
         self.model_progress.setRange(0,0)
@@ -959,6 +983,45 @@ class ModelPage(QWidget):
         cfg.inpainting.rorem_mixed_negative_prompt=self.rorem_negative.text().strip() or "letters, text, watermark, artifacts"
         self.window.statusBar().showMessage("本地模型 Runner 配置已更新",2500)
     def _set_reg(self,key): self.window.state.config.registration.backend=key; self.window.statusBar().showMessage(f"配准：{key}",2500)
+    @staticmethod
+    def _koharu_version_locations(current_path=None):
+        return {
+            "1152": koharu_model_dir_for_variant("1152", configured=current_path),
+            "highres": koharu_model_dir_for_variant("highres", configured=current_path),
+        }
+
+    @staticmethod
+    def _koharu_version_for_path(path):
+        active = path or discovered_model_path("koharu_layout")
+        return koharu_variant_for_model_dir(active) or "1152"
+
+    def _set_koharu_variant(self, _index=0):
+        variant = str(self.koharu_variant.currentData() or "1152")
+        cfg = self.window.state.config
+        current_path = getattr(cfg.bubbles, "koharu_layout_model_path", None)
+        path = koharu_model_dir_for_variant(variant, configured=current_path)
+        required = ("model.safetensors", "load_model.py", "inference_config.json")
+        if not path.is_dir() or not all((path / name).is_file() for name in required) or koharu_variant_for_model_dir(path) != variant:
+            self.refresh()
+            notify(self, f"缺少 Koharu {variant} 完整权重：{path}。请先在模型状态区离线导入。", "warning")
+            return
+        resolved = str(path.resolve())
+        resolution = 1920 if variant == "highres" else 1152
+        cfg.bubbles.koharu_layout_model_path = resolved
+        cfg.bubbles.koharu_layout_shape = resolution
+        cfg.bubbles.koharu_layout_postprocess_max_side = resolution
+        cfg.ocr.koharu_layout_model_path = resolved
+        cfg.ocr.koharu_layout_shape = resolution
+        try:
+            from .layout_evidence import _LAYOUT_EVIDENCE_MEMO
+            _LAYOUT_EVIDENCE_MEMO.clear()
+        except Exception:
+            logger.debug("failed to clear Koharu layout memo", exc_info=True)
+        self._probe_cache = None
+        self._probe_cache_at = 0.0
+        self.window.statusBar().showMessage(f"已选择 Koharu {variant}：{resolved}", 5000)
+        self.refresh(force_probe=True)
+
     def _set_primary_detector(self,key):
         cfg=self.window.state.config.bubbles
         cfg.primary_detector=key
@@ -1074,6 +1137,13 @@ class ModelPage(QWidget):
             self.pipeline_detector.setText("主检测 · "+detector_labels.get(det_key,det_key))
             self.pipeline_ocr.setText("OCR · "+(ocr_labels.get(ocr_key,ocr_key) if may_ocr else "当前模式 0 OCR"))
             self.pipeline_inpaint.setText("修补 · "+inpaint_labels.get(inp_key,inp_key))
+            if mode == "mtu_replace":
+                self.pipeline_detector.setText("主检测 · MTU")
+                self.pipeline_ocr.setText("OCR · MTU")
+                self.pipeline_inpaint.setText("修补 · MTU")
+                self.pipeline_note.setText("页面配准 → MTU 识别与匹配 → 修补日文背景 → 中文排版")
+            else:
+                self.pipeline_note.setText("页面配准 → 主检测器 → 模式处理 → 合成与写入")
         if hasattr(self, "hero_preview"):
             self._refresh_hero_preview()
         ocr_key=str(cfg.ocr.backend or "none")
@@ -1084,6 +1154,24 @@ class ModelPage(QWidget):
         for card,key in ((self.ocr,ocr_key),(self.reg,cfg.registration.backend),(self.bubble,getattr(cfg.bubbles,"primary_detector","koharu_layout")),(self.inpaint,cfg.inpainting.backend)):
             if key in card.radios and not card.radios[key].isChecked():
                 card.radios[key].blockSignals(True); card.radios[key].setChecked(True); card.radios[key].blockSignals(False)
+        if hasattr(self, "koharu_variant"):
+            configured = getattr(cfg.bubbles, "koharu_layout_model_path", None)
+            active_path = configured or discovered_model_path("koharu_layout")
+            variant = koharu_variant_for_model_dir(active_path) or "1152"
+            idx = self.koharu_variant.findData(variant)
+            if idx >= 0 and self.koharu_variant.currentIndex() != idx:
+                self.koharu_variant.blockSignals(True)
+                self.koharu_variant.setCurrentIndex(idx)
+                self.koharu_variant.blockSignals(False)
+            path = Path(active_path).expanduser() if active_path else koharu_model_dir_for_variant(variant)
+            valid = (
+                path.is_dir()
+                and koharu_variant_for_model_dir(path) == variant
+                and all((path / name).is_file() for name in ("model.safetensors", "load_model.py", "inference_config.json"))
+            )
+            self.koharu_variant_status.setText(
+                f"{'已安装 · 当前使用' if valid else '缺少完整权重'} · {path}"
+            )
         self._refresh_detector_policy_controls()
         if hasattr(self,"source_ocr_backend"):
             for combo,value in ((self.source_ocr_backend,getattr(cfg.ocr,"source_backend",None)),(self.target_ocr_backend,getattr(cfg.ocr,"target_backend",None))):

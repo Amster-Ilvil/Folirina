@@ -11,6 +11,7 @@ from .modes.aligned_overlay_reveal.route import execute_isolated_hole_route
 from .modes.aligned_overlay_reveal.renderer import apply_detector_policy_guard, build_aligned_overlay_plan, execute_aligned_overlay
 from .modes.aligned_overlay_reveal.persist import persist_aligned_hole_page
 from .config import PipelineConfig
+from .mode_contracts import AUTO_KOHARU_CLEANUP_FILES, mode_ocr_execution_violations
 from .models import PagePair, PageProject, QAItem, RegistrationResult
 from .page_management import PageMark
 from .pipeline_direct_arbitration import arbitrate_direct_source
@@ -18,64 +19,8 @@ from .pipeline_passthrough import emit_passthrough_page
 from .modes.transparent_bubble_reveal.persist import persist_transparent_page
 from .modes.transparent_bubble_reveal.route import execute_isolated_transparent_route
 from .transfer_planner import TransferDecision, choose_transfer_strategy
-from .pipeline_ocr_service import build_ocr_backend_soft
-from .ocr import NullOCRBackend
 
 logger = logging.getLogger(__name__)
-
-
-class _LazyBudgetTargetOCR:
-    """Create the optional TARGET OCR backend only when a weak candidate needs it."""
-
-    def __init__(self, config: PipelineConfig, cache_stats: dict) -> None:
-        self.config = config
-        self.cache_stats = cache_stats
-        self.backend = None
-        self.calls = 0
-        self.max_calls = max(0, int(getattr(
-            config.transparent_bubble_reveal,
-            "target_text_presence_ocr_max_regions",
-            6,
-        )))
-        self.cache_stats["transparent_ocr_target"] = "deferred"
-        self.cache_stats["transparent_ocr_target_queries"] = 0
-
-    def _ensure(self):
-        if self.backend is not None:
-            return self.backend
-        backend_name = str(self.config.ocr.target_backend or self.config.ocr.backend or "none")
-        failures: list[str] = []
-        backend = build_ocr_backend_soft(
-            self.config.ocr,
-            str(self.config.ocr.target_lang or "japan"),
-            backend_name,
-            role="target",
-            soft_failures=failures,
-        )
-        if isinstance(backend, NullOCRBackend):
-            self.cache_stats["transparent_ocr_target"] = "unavailable"
-            if failures:
-                self.cache_stats["transparent_ocr_target_error"] = failures[-1]
-            raise RuntimeError("transparent target OCR unavailable")
-        self.backend = backend
-        self.cache_stats["transparent_ocr_target"] = f"ready:{type(backend).__name__}"
-        return backend
-
-    def recognize_region(self, *args, **kwargs):
-        if self.max_calls <= 0 or self.calls >= self.max_calls:
-            self.cache_stats["transparent_ocr_target_budget_exhausted"] = True
-            raise RuntimeError("transparent target OCR candidate budget exhausted")
-        self.calls += 1
-        self.cache_stats["transparent_ocr_target_queries"] = int(self.calls)
-        return self._ensure().recognize_region(*args, **kwargs)
-
-
-def _build_transparent_target_ocr(config: PipelineConfig, cache_stats: dict) -> object | None:
-    tcfg = config.transparent_bubble_reveal
-    if not bool(getattr(tcfg, "target_text_presence_ocr_enabled", False)):
-        cache_stats["transparent_ocr_target"] = "disabled"
-        return None
-    return _LazyBudgetTargetOCR(config, cache_stats)
 
 
 @dataclass(slots=True)
@@ -130,19 +75,48 @@ def run_page_route_stage(
         selected_arbitration_evidence={},
     )
 
+    # The page-level verdict includes any upstream semantic-layout rescue.
+    # Strong registration alone is not authorization to write onto another
+    # page. Stop before paired-difference extraction and all supplemental
+    # Mask routes; a collection of plausible local matches is not an override.
+    if mode == "mask_replace" and not pair_check.same_page:
+        # Rejected runs skip the exporter which normally replaces/removes
+        # these generated sidecars. A previous erasure mask must never be
+        # mistaken for fresh authority. The active transaction snapshots both.
+        for name in AUTO_KOHARU_CLEANUP_FILES:
+            (Path(page_root) / name).unlink(missing_ok=True)
+        verdict = pair_check.to_dict()
+        reason = "page_pair_verification_failed"
+        decision = TransferDecision(mode, "passthrough", False, reason,
+                                    float(pair_check.confidence), False,
+                                    {"same_page": False}, ["skip_unit"])
+        early = emit_passthrough_page(
+            config, pair, page_root, final_path, mark, source=source, target=target,
+            registration=registration, passthrough_reason=reason,
+            qa=[QAItem(code=reason, severity="error",
+                       message="Mask replacement refused: same-page verification failed. Original TARGET preserved; review the pair.",
+                       meta=verdict)],
+            extra_meta={"page_pairing_check": verdict, "transfer_planner": decision.to_dict(),
+                        "mask_replace": {"used": False, "accepted": False, "applied_count": 0,
+                                         "reason": reason, "records": []}},
+        )
+        return PageRouteState(**base, decision=decision, early_project=early)
+
     # Explicit whole-page transparent reveal returns before Direct/Mask/OCR.
     if mode_contract.transparent_reveal:
-        t_cfg = config.transparent_bubble_reveal
-        transparent_target_ocr = None
-        if bool(pair_check.same_page):
-            transparent_target_ocr = _build_transparent_target_ocr(config, cache_stats)
+        t_cfg = config.transparent_bubble_reveal.model_copy(update={"target_text_presence_ocr_enabled": False})
+        cache_stats["transparent_ocr_target"] = "disabled_non_mtu_contract"
+        cache_stats["transparent_ocr_target_queries"] = 0
         transparent_result = execute_isolated_transparent_route(
             mode, same_page=bool(pair_check.same_page), source=source, target=target,
             registration=registration, config=t_cfg, bubble_config=config.bubbles,
             stage_cache=stage_cache, cache_stats=cache_stats,
             target_path=str(pair.target_path), source_path=str(source_path_local),
-            target_text_ocr=transparent_target_ocr, semantic_config=config.semantic,
+            target_text_ocr=None, semantic_config=config.semantic,
         )
+        violations = mode_ocr_execution_violations(mode, cache_stats)
+        if violations:
+            raise RuntimeError("OCR mode isolation violation: " + ", ".join(violations))
         transparent_decision = choose_transfer_strategy(
             mode, same_page=bool(pair_check.same_page),
             same_page_confidence=float(pair_check.confidence),
@@ -166,6 +140,9 @@ def run_page_route_stage(
             source_path=str(source_path_local), target_path=str(pair.target_path),
             inpaint_callback=inpaint_callback,
         )
+        violations = mode_ocr_execution_violations(mode, cache_stats)
+        if violations:
+            raise RuntimeError("OCR mode isolation violation: " + ", ".join(violations))
         aligned_available = bool(aligned_result.accepted and aligned_result.applied_count > 0)
         aligned_safe = bool(aligned_available and str(aligned_result.page_triage).upper() == "SAFE")
         aligned_decision = choose_transfer_strategy(

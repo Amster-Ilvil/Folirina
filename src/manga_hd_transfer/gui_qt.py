@@ -41,6 +41,7 @@ from .gui_theme import (
 from .gui_responsive import ResponsiveCanvasView
 from .gui_shortcuts import install_shortcuts
 from .gui_dialog_polish import install_dialog_polish
+from .gui_no_hover_help import install_no_hover_help
 from .gui_window_state import restore_window_geometry, save_window_geometry
 from .gui_runtime_feedback import RuntimePreparationCache, ProcessingStageClock, format_processing_heartbeat
 from .app_logging import configure_application_logging, install_exception_hooks, runtime_log_dir
@@ -49,8 +50,7 @@ from .gui_components import (
     _configure_responsive_dialog, _fit_scene_rect, StableThumbnailList, ImageView, Card, PageHero, OptionRow,
     PathRow, ZoomPreviewView, StableComboBox, StableSpinBox, StableDoubleSpinBox, StableSlider, WorkbenchPageRail,
 )
-from .studio_state import StudioState
-from .gui_no_hover_help import install_no_hover_help
+from .studio_state import StudioState, TEXT_LAYER_REPLACE
 from .studio_project_controller import StudioProjectControllerMixin
 from .studio_workspace_page import WorkspacePage
 from .studio_navigation import ROUTES, route_index
@@ -78,10 +78,6 @@ from .review_action_state import review_action_availability
 from .font_catalog import discover_fonts, import_font_to_library, persist_font_expression, font_library_dir
 from .review_apply import apply_review_page, apply_manual_ocr_review, clear_ocr_review_blocks, generate_remove_text_preview, apply_target_layer_erase_review, reset_target_layer_erase_review, apply_target_layer_restore_review, reset_target_layer_restore_review, apply_manual_force_transfer_review, reset_manual_force_transfer_review, manual_force_auto_evidence_masks
 from .manual_effect import map_target_bbox_to_source, registration_homography, build_manual_effect_masks, build_reveal_seed_mask, estimate_source_background, composite_source_text_delta, clean_manual_target_text
-from .modes.reletter import ocr_edit_blocks as _reletter_ocr_edit_blocks
-from .modes.reletter import ocr_edit_render as _reletter_ocr_edit_render
-from .modes.hybrid import ocr_edit_blocks as _hybrid_ocr_edit_blocks
-from .modes.hybrid import ocr_edit_render as _hybrid_ocr_edit_render
 from . import ocr_edit_blocks as _shared_ocr_edit_blocks
 from . import ocr_edit_render as _shared_ocr_edit_render
 
@@ -165,8 +161,11 @@ def _saved_theme_name() -> str:
 # dedicated workbench module.
 from .studio_workbench_page import (
     RunLogDialog, MaskPaintView, MaskEditorDialog, ManualTextMaskPreviewDialog,
-    RevealMaskDialog, RegionSelectView, OCRLayoutPreviewView, OCRBlockEditorDialog,
+    RevealMaskDialog, RegionSelectView, OCRLayoutPreviewView,
     RegionCompositeDialog, ManualEffectDialog, WorkbenchPage,
+)
+from .studio_ocr_editor import (
+    OCRBlockEditorDialog,
     is_ocr_edit_mode, ocr_edit_scope, load_ocr_blocks, upsert_ocr_block,
     delete_ocr_block, save_ocr_blocks, recognize_manual_ocr_block,
     apply_ocr_edit_blocks, preview_ocr_edit_blocks, reset_ocr_edit_blocks,
@@ -276,6 +275,29 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         rail_tools.addWidget(self.theme_button,0,0); rail_tools.addWidget(self.log_button,0,1)
         rail_tools.addWidget(self.runtime_log_button,1,0,1,2)
         rail_tools.addWidget(self.stop_button,2,0,1,2)
+        quick_review_button = QPushButton("快速人工复核")
+        quick_review_button.setObjectName("railTool")
+        quick_review_button.setAccessibleName("快速人工复核")
+        quick_review_button.setToolTip("打开复核包里的 review_manifest.json，逐页对比和修补。普通输出目录请使用项目页恢复。")
+        quick_review_button.setAccessibleDescription(quick_review_button.toolTip())
+        def open_quick_review():
+            from PySide6.QtWidgets import QFileDialog, QMessageBox
+            from .quick_review_gui import QuickReviewDialog
+            path, _ = QFileDialog.getOpenFileName(self, "打开人工复核清单", "", "复核清单 (review_manifest.json)")
+            if path:
+                try:
+                    # Invalid manifests must not leave half-built dialogs on Studio.
+                    dialog = QuickReviewDialog(path)
+                    try:
+                        dialog.setParent(self, dialog.windowFlags())
+                        dialog.exec()
+                    finally:
+                        # A parented dialog otherwise retains every decoded page until Studio exits.
+                        dialog.deleteLater()
+                except Exception as exc:
+                    QMessageBox.critical(self, "打开复核包失败", str(exc))
+        quick_review_button.clicked.connect(open_quick_review)
+        rail_tools.addWidget(quick_review_button,3,0,1,2)
         rail.addLayout(rail_tools)
         platform_badge = QLabel(desktop_platform_badge()); platform_badge.setObjectName("railPlatform"); platform_badge.setAlignment(Qt.AlignmentFlag.AlignCenter); rail.addWidget(platform_badge)
         version = QLabel(f"v{VERSION}"); version.setObjectName("railVersion")
@@ -417,16 +439,22 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
     def closeEvent(self, event):
         roundtrip = self.loaded_page("roundtrip")
         if roundtrip is not None and not roundtrip.stop_for_close():
-            self.statusBar().showMessage("请先确认清底修复，或等待当前任务停止。", 5000)
+            self.statusBar().showMessage("请先确认清底修复，再关闭窗口。" if roundtrip.clean_repair_active()
+                                         else "正在停止文字回贴；当前页结束后，请再次关闭。", 5000)
+            event.ignore()
+            return
+        # Wait for the workspace maintenance worker to finish its current file.
+        pack_task = getattr(self, '_workspace_pack_task', None)
+        if pack_task is not None:
+            pack_task.cancelled.set()
+            self.statusBar().showMessage('正在停止工作区整理，完成后即可退出。', 5000)
             event.ignore()
             return
         save_window_geometry(self, self._workspace_settings())
         workbench=self.loaded_page("workbench")
-        editor=getattr(workbench,"_region_editor",None)
-        if editor is not None:
-            editor.accept()
-            if getattr(workbench,"_region_editor",None) is not None:
-                event.ignore(); return
+        if workbench is not None and not workbench.close_active_editor():
+            event.ignore()
+            return
         self._save_workspace_session()
         # Prevent QThread::~QThread aborts during PySide shutdown. The attached
         # macOS crash report showed ComponentProbeWorker still alive while QtCore
@@ -489,8 +517,8 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
 
     def _busy_running(self) -> bool:
         roundtrip = self.loaded_page("roundtrip") if hasattr(self, "_lazy_pages") else None
-        return (self._processing_busy_state().busy or getattr(roundtrip, "_task", None) is not None
-                or getattr(self, "_workspace_pack_task", None) is not None)
+        return (self._processing_busy_state().busy or getattr(self, "_workspace_pack_task", None) is not None
+                or getattr(roundtrip, "_task", None) is not None)
 
     def _refresh_global_stop_visibility(self, state=None) -> None:
         if not hasattr(self, "stop_button") or not hasattr(self, "stack"):
@@ -569,26 +597,26 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         if not 0 <= int(index) < self.stack.count():
             return
         index = int(index)
+        roundtrip=self.loaded_page("roundtrip")
+        current=self.stack.currentIndex()
+        if roundtrip is not None and self.stack.currentWidget() is roundtrip and index!=current and roundtrip.clean_repair_active():
+            for i,b in enumerate(self.pages):b.setChecked(i==current)
+            roundtrip.say('请先点「确认修复」，再切换工作区。')
+            return
         workbench=self.loaded_page("workbench")
-        editor=getattr(workbench,"_region_editor",None)
-        if editor is not None and index != self.page_index("workbench"):
-            editor.accept()
-            if getattr(workbench,"_region_editor",None) is not None:
-                return
+        if workbench is not None and index != self.page_index("workbench") and not workbench.close_active_editor():
+            return
         previous = self.stack.currentWidget()
         if previous is not None and hasattr(previous, "set_workspace_active"):
             previous.set_workspace_active(False)
-        roundtrip = self.loaded_page("roundtrip")
-        if roundtrip is not None and previous is roundtrip and index != self.page_index("roundtrip") and roundtrip.clean_repair_active():
-            for i, b in enumerate(self.pages):
-                b.setChecked(i == self.page_index("roundtrip"))
-            roundtrip.say("请先点「确认修复」，再切换工作区。")
-            return
         current = self._ensure_page_loaded(index)
         self.stack.setCurrentWidget(current)
         route_key = ROUTES[index].key
-        if route_key == "workspace" and previous is self.loaded_page("roundtrip"):
-            self.workspace.set_kind(1)
+        if route_key == "workspace" and previous is not None and previous is not current:
+            if previous is self.loaded_page("roundtrip"):
+                self.workspace.set_kind(0 if previous._project_context is not None else 1)
+            elif previous is self.project or previous is self.loaded_page("workbench"):
+                self.workspace.set_kind(0)
         if route_key not in {"workspace", "roundtrip"} and self.project_workspace_manager.active_project is not None:
             try:
                 self.project_workspace_manager.touch(active_stage=route_key)
@@ -611,8 +639,63 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         if callable(refresh):
             refresh()
 
+    def open_text_layer_replace(self, *, whole_book: bool = False, select_mode: bool = True) -> bool:
+        """Load explicitly paired SOURCE Chinese / TARGET Japanese into a project review."""
+        if self._busy_running():
+            notify(self, "请等待当前任务结束，再进入图层替换。", "warning")
+            return False
+        current = self.current_pair()
+        if current is None:
+            notify(self, "请先在页面管理导入已配准的中日图片并完成页面配对。", "warning")
+            return False
+        eligible = [pair for pair in self.state.pairs if self.page_mark_for_pair(pair).should_process]
+        if not eligible:
+            notify(self, "当前项目没有标为处理的页面。", "warning")
+            return False
+        if not whole_book and not self.page_mark_for_pair(current).should_process:
+            notify(self, "当前页标为跳过；请先改为可处理页。", "warning")
+            return False
+        # Keep the whole project's queue in both entry points, but focus the
+        # current page when invoked from the workbench. Existing review states
+        # are read by the dedicated page, never by the legacy pipeline.
+        focus = Path(current.target_path) if current in eligible else None
+        review_index = self.page_index("roundtrip")
+        if self.project_workspace_manager.active_project is None:
+            self._default_output()
+            if self.project_workspace_manager.active_project is None:
+                notify(self, "请先建立受管理的工作区项目，再使用中日图层替换。", "warning")
+                return False
+        manager = self.project_workspace_manager
+        root = manager.output_dir / TEXT_LAYER_REPLACE
+        try:
+            root.resolve().relative_to(manager.active_project.resolve())
+        except (OSError, ValueError):
+            notify(self, "图层替换目录必须位于当前工作区项目内。", "warning")
+            return False
+        previous_index = self.stack.currentIndex()
+        self.show_page(review_index)
+        if self.stack.currentIndex() != review_index:
+            return False  # An in-place workbench editor refused navigation.
+        review = self.loaded_page("roundtrip")
+        try:
+            if review.open_project_pairs(eligible, root, focus_target=focus) is False:
+                if previous_index != review_index:
+                    self.show_page(previous_index)
+                return False
+        except (OSError, ValueError, RuntimeError) as exc:
+            if previous_index != review_index:
+                self.show_page(previous_index)
+            notify(self, f"无法载入已配准的中日图：{exc}", "warning")
+            return False
+        if select_mode:
+            idx = self.project.mode.findData(TEXT_LAYER_REPLACE)
+            if idx >= 0:
+                self.project.mode.setCurrentIndex(idx)
+        self._save_workspace_session(active_stage=TEXT_LAYER_REPLACE)
+        return True
+
     # ---------- Processing ----------
-    def run_current_page(self, *, reapply_review_after_process: bool = False):
+    def run_current_page(self, *, reapply_review_after_process: bool = False, fresh_reprocess: bool = False):
         pair = self.current_pair()
         if pair is None:
             notify(self, "请先完成页面配对。", "warning"); return
@@ -621,10 +704,14 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         # Restored sessions can otherwise retain an older config snapshot until
         # another control emits a signal.
         self.project._sync_config()
+        if self.state.studio_transfer_route == TEXT_LAYER_REPLACE:
+            self.open_text_layer_replace(select_mode=False)
+            return
         self._start_worker(PipelineWorker(
             config=worker_config_snapshot(self.state.config), pair=pair,
             page_mark=mark.to_dict(), output_dir=self._default_output(),
             reapply_review_after_process=bool(reapply_review_after_process),
+            fresh_reprocess=bool(fresh_reprocess),
         ))
 
     def _run_book_explicit(self, *, resume: bool):
@@ -648,6 +735,9 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
 
         # Flush the current mode/settings into the book worker snapshot too.
         self.project._sync_config()
+        if self.state.studio_transfer_route == TEXT_LAYER_REPLACE:
+            self.open_text_layer_replace(whole_book=True, select_mode=False)
+            return
         worker_cfg = worker_config_snapshot(self.state.config, resume=resume)
         mode_label = "继续处理整本" if resume else "从头处理整本"
         self.statusBar().showMessage(f"{mode_label} · 正在准备…")
@@ -691,6 +781,10 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         ))
 
     def _maybe_prepare_models_before_run(self, worker: PipelineWorker) -> bool:
+        # "重新处理当前页" reuses the saved registration and detector/OCR
+        # evidence. It must not probe, download, or initialize those models.
+        if bool(getattr(worker, "fresh_reprocess", False)):
+            return False
         plan = plan_runtime_requirements(worker.config)
         if plan.errors:
             QMessageBox.warning(self, "运行前检查未通过", "\n".join(plan.errors))
@@ -786,7 +880,7 @@ class StudioWindow(StudioProjectControllerMixin, QMainWindow):
         self.worker = worker
         self._worker_is_single_page = worker.pair is not None
         self._worker_page_id = page_id_for_pair(worker.pair) if worker.pair is not None else ""
-        self._worker_reapply_review = bool(getattr(worker, "reapply_review_after_process", False))
+        self._worker_reapply_review = bool(getattr(worker, "reapply_review_after_process", False) or getattr(worker, "fresh_reprocess", False))
         if worker.pair is None:
             # Single-page reprocessing can leave full-resolution ndarray masks
             # resident after manual work. The batch reads saved project.json;
@@ -1045,7 +1139,9 @@ def main():
     apply_application_icon(app=app)
     app.setStyleSheet(style_for_theme(_saved_theme_name()))
     if sys.platform == "darwin":
-        font=QFont("SF Pro Text"); font.setPointSize(12); app.setFont(font)
+        # SF Pro Text has no Chinese glyphs. PingFang keeps the Chinese UI sharp,
+        # and the Latin faces remain available for mixed labels.
+        font=QFont(); font.setFamilies(["PingFang SC", "Hiragino Sans GB", "SF Pro Text", "Helvetica Neue"]); font.setPointSize(12); app.setFont(font)
     win = StudioWindow()
     install_dialog_polish(app)  # 所有窗口：最小尺寸不超过屏幕、简单窗口回车即确认
     install_shortcuts(win)      # 快捷键：Ctrl+1…6 切页、PgUp/PgDn 翻页、1…0 切视图、Ctrl+Enter 处理当前页、F1 速查
