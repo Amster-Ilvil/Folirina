@@ -201,7 +201,58 @@ def ensure_runtime(progress: ProgressFn | None = None) -> NDLOCRLiteRuntimeStatu
 
 def _write_ndl_wrapper(path: Path) -> None:
     path.write_text(
-        '''import os, sys, runpy\n\nMODULE_ROOT = os.environ.get("MHD_NDL_SOURCE", "")\nif MODULE_ROOT:\n    sys.path.insert(0, MODULE_ROOT)\n\nif os.environ.get("MHD_NDL_COREML", "0") == "1":\n    try:\n        import onnxruntime as ort\n        _orig = ort.InferenceSession\n        _wrapped = getattr(ort, "_folirina_coreml_wrapped", False)\n        if not _wrapped:\n            def _session(*args, providers=None, **kwargs):\n                available = set(ort.get_available_providers())\n                if "CoreMLExecutionProvider" in available:\n                    try:\n                        return _orig(*args, providers=["CoreMLExecutionProvider", "CPUExecutionProvider"], **kwargs)\n                    except Exception:\n                        pass\n                return _orig(*args, providers=providers, **kwargs)\n            ort.InferenceSession = _session\n            ort._folirina_coreml_wrapped = True\n    except Exception:\n        pass\n\nrunpy.run_module("ocr", run_name="__main__")\n''', encoding="utf-8")
+        """import os, sys, runpy
+from pathlib import Path
+
+MODULE_ROOT = os.environ.get("MHD_NDL_SOURCE", "")
+if MODULE_ROOT:
+    sys.path.insert(0, MODULE_ROOT)
+
+if os.environ.get("MHD_NDL_COREML", "0") == "1":
+    try:
+        import onnxruntime as ort
+        _orig = ort.InferenceSession
+        _wrapped = getattr(ort, "_folirina_coreml_wrapped", False)
+        if not _wrapped:
+            units = {
+                "ane": "CPUAndNeuralEngine",
+                "gpu": "CPUAndGPU",
+                "cpu": "CPUOnly",
+            }.get(str(os.environ.get("MHD_NDL_COREML_UNITS", "ane") or "ane").lower(), "ALL")
+            cache = Path.home() / "Library" / "Caches" / "Folirina" / "ndl-coreml"
+            cache.mkdir(parents=True, exist_ok=True)
+            options = {
+                "ModelFormat": "MLProgram",
+                "MLComputeUnits": units,
+                "ModelCacheDirectory": str(cache),
+            }
+
+            def _session(*args, providers=None, **kwargs):
+                available = set(ort.get_available_providers())
+                if "CoreMLExecutionProvider" in available:
+                    try:
+                        return _orig(
+                            *args,
+                            providers=["CoreMLExecutionProvider", "CPUExecutionProvider"],
+                            provider_options=[options, {}],
+                            **kwargs,
+                        )
+                    except Exception:
+                        try:
+                            return _orig(*args, providers=["CoreMLExecutionProvider", "CPUExecutionProvider"], **kwargs)
+                        except Exception:
+                            pass
+                return _orig(*args, providers=providers, **kwargs)
+
+            ort.InferenceSession = _session
+            ort._folirina_coreml_wrapped = True
+    except Exception:
+        pass
+
+runpy.run_module("ocr", run_name="__main__")
+""",
+        encoding="utf-8",
+    )
 
 
 def _cli_args(py: Path) -> str:

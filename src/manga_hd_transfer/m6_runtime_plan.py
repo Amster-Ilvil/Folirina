@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 import os
 
-from .accelerator_policy import AppleHardwareInfo, detect_apple_hardware, recommended_cpu_threads, recommended_mps_memory_fraction, resolve_precision, memory_budget_gb, recommended_batch
+from .accelerator_policy import AppleHardwareInfo, detect_apple_hardware, modern_apple_schedule, recommended_cpu_threads, recommended_mps_memory_fraction, resolve_precision, memory_budget_gb, recommended_batch
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,14 +78,14 @@ def _accelerator_auto_enabled(config: Any | None, hw: AppleHardwareInfo) -> bool
         hw.is_apple_silicon
         and (hw.mps_available or hw.mlx_available or hw.accelerator_backend == "mps")
     )
-    # M6 packaged GUI builds intentionally keep Torch/MLX out of the main
-    # interpreter, so hardware detection reports ``apple_gpu`` even though the
-    # isolated worker provides MPS. Limit this packaging exception to M6; older
-    # Apple hardware without any accelerator runtime keeps the legacy disabled
-    # semantics.
-    packaged_m6 = bool(hw.is_m6 and hw.accelerator_backend == "apple_gpu")
-    synthetic_m6 = bool(hw.is_m6 and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
-    return bool(real_apple_accel or packaged_m6 or synthetic_m6 or hw.accelerator_backend in {"cuda", "directml", "migraphx", "openvino"})
+    # Packaged GUI builds keep Torch/MLX out of the main interpreter, so
+    # detection can report ``apple_gpu`` even though the isolated worker
+    # provides MPS. Any Apple Silicon GPU qualifies, including M6. Synthetic
+    # CPU objects without live memory stay limited to the M6+ deterministic
+    # profile used by existing callers.
+    packaged_apple = bool(hw.is_apple_silicon and hw.accelerator_backend == "apple_gpu")
+    synthetic_modern = bool(modern_apple_schedule(hw) and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
+    return bool(real_apple_accel or packaged_apple or synthetic_modern or hw.accelerator_backend in {"cuda", "directml", "migraphx", "openvino"})
 
 
 def _tier(memory_gb: float | None, *, family: str = "apple") -> str:
@@ -128,13 +128,14 @@ def effective_model_size(model: str, requested: int, *, image_shape: tuple[int, 
     # never changes an explicit custom size. This prevents a 32 GB M6 with only
     # ~2 GB free from still attempting the performance detector resolution.
     available = hw.available_memory_gb
-    if hw.is_m6 and available is not None:
+    modern = modern_apple_schedule(hw)
+    if modern and available is not None:
         live = float(available)
         if 0.0 < live < 5.0:
             tier = "conservative"
         elif 0.0 < live < 8.0 and tier == "performance":
             tier = "balanced"
-    hard_cap = int(caps[tier].get(model, base)) if hw.is_m6 else base
+    hard_cap = int(caps[tier].get(model, base)) if modern else base
     # Explicit user values are authoritative. Only M6 auto-defaults are adapted.
     # For defaults the adaptive value replaces the shipped default; using max()
     # here would prevent 1600px MangaLens/YSG defaults from ever down-clamping.
@@ -175,7 +176,8 @@ def build_m6_runtime_plan(config: Any | None = None, *, hw: AppleHardwareInfo | 
         fraction = recommended_mps_memory_fraction(hw)
     precision = resolve_precision("mps", str(getattr(config, "mps_precision", "auto") if config is not None else "auto"), hw)
     base_sizes = (1152, 1152, 1152, 640)
-    if hw.is_m6:
+    modern = modern_apple_schedule(hw)
+    if modern:
         size_map = {
             "conservative": (1152, 1152, 1152, 640),
             "balanced": (1344, 1344, 1344, 768),
@@ -195,22 +197,22 @@ def build_m6_runtime_plan(config: Any | None = None, *, hw: AppleHardwareInfo | 
     # workers can expose MPS independently of the packaged GUI environment.
     real_accelerator = bool(
         (hw.is_apple_silicon and (hw.mps_available or hw.mlx_available or hw.accelerator_backend == "mps"))
-        or (hw.is_m6 and hw.accelerator_backend == "apple_gpu")
-        or (hw.is_m6 and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
+        or (hw.is_apple_silicon and hw.accelerator_backend == "apple_gpu")
+        or (modern and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
         or hw.accelerator_backend in {"cuda", "directml", "migraphx", "openvino"}
     )
-    synthetic_m6 = bool(hw.is_m6 and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
-    prefetch = auto_prefetch and (real_accelerator or synthetic_m6)
-    if prefetch and not synthetic_m6 and memory_budget_gb(hw) < 3.0:
+    synthetic_modern = bool(modern and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
+    prefetch = auto_prefetch and (real_accelerator or synthetic_modern)
+    if prefetch and not synthetic_modern and memory_budget_gb(hw) < 3.0:
         prefetch = False
-    if hw.is_m6 and hw.available_memory_gb is None:
+    if modern and hw.available_memory_gb is None:
         # Backward-compatible deterministic profile used by existing callers
         # that provide only total RAM/chip facts. Real detection always carries
         # live available-memory information and uses the adaptive formula below.
         batch = int({"conservative": 4, "balanced": 6, "performance": 8}["conservative" if float(hw.memory_gb or 0.0) <= 17.0 else ("balanced" if float(hw.memory_gb or 0.0) <= 25.0 else "performance")])
     else:
         batch = recommended_batch(hw, memory_cost_per_item=0.95, cap=8, cpu_default=4)
-    if hw.is_m6 and hw.available_memory_gb is None:
+    if modern and hw.available_memory_gb is None:
         inflight = 2 if float(hw.memory_gb or 0.0) > 25.0 else 1
         prefetch_pages = 2 if float(hw.memory_gb or 0.0) > 25.0 else 1
     else:
@@ -326,14 +328,14 @@ def should_auto_decode_prefetch(config: Any | None = None, *, hw: AppleHardwareI
     # workers can expose MPS independently of the packaged GUI environment.
     real_accelerator = bool(
         (hw.is_apple_silicon and (hw.mps_available or hw.mlx_available or hw.accelerator_backend == "mps"))
-        or (hw.is_m6 and hw.accelerator_backend == "apple_gpu")
-        or (hw.is_m6 and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
+        or (hw.is_apple_silicon and hw.accelerator_backend == "apple_gpu")
+        or (modern_apple_schedule(hw) and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
         or hw.accelerator_backend in {"cuda", "directml", "migraphx", "openvino"}
     )
-    synthetic_m6 = bool(hw.is_m6 and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
-    if not (real_accelerator or synthetic_m6):
+    synthetic_modern = bool(modern_apple_schedule(hw) and hw.available_memory_gb is None and hw.accelerator_backend == "cpu")
+    if not (real_accelerator or synthetic_modern):
         return False
-    if not synthetic_m6 and memory_budget_gb(hw) < 3.0:
+    if not synthetic_modern and memory_budget_gb(hw) < 3.0:
         return False
     if config is None:
         return True

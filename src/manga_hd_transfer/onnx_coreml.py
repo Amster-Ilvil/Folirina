@@ -90,6 +90,18 @@ def patch_inference_session_for_coreml(ort, *, compute_units: str = "auto",
         ort.InferenceSession = original
 
 
+def apple_coreml_ready(ort=None) -> bool:
+    """True when this Mac can register the CoreML execution provider."""
+    if platform.system() != "Darwin" or platform.machine().lower() not in {"arm64", "aarch64"}:
+        return False
+    if ort is None:
+        try:
+            import onnxruntime as ort  # type: ignore
+        except Exception:
+            return False
+    return "CoreMLExecutionProvider" in available_providers(ort)
+
+
 def probe_coreml(ort) -> dict[str, Any]:
     providers = available_providers(ort)
     return {
@@ -99,4 +111,7 @@ def probe_coreml(ort) -> dict[str, Any]:
     }
 
 
-__all__ = ["available_providers", "coreml_compute_units", "coreml_provider_options", "patch_inference_session_for_coreml", "probe_coreml"]
+__all__ = [
+    "available_providers", "apple_coreml_ready", "coreml_compute_units", "coreml_provider_options",
+    "patch_inference_session_for_coreml", "probe_coreml",
+]

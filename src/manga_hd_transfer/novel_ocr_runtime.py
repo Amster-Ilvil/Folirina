@@ -40,13 +40,39 @@ def shared_ndl_ready() -> bool:
 
 
 _HAYAI_RUNNER = """
-import json, sys
+import json, platform, sys
 from pathlib import Path
 from PIL import Image
 root = Path(sys.argv[1])
 sys.path.insert(0, str(root))
 from inference_onnx import HayaiONNXPipeline
-pipe = HayaiONNXPipeline(root, precision="int8", providers=["CPUExecutionProvider"], num_threads=4)
+
+def _providers():
+    cpu = ["CPUExecutionProvider"]
+    try:
+        import onnxruntime as ort
+        apple = platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+        if apple and "CoreMLExecutionProvider" in set(ort.get_available_providers()):
+            cache = Path.home() / "Library" / "Caches" / "Folirina" / "hayai-coreml"
+            cache.mkdir(parents=True, exist_ok=True)
+            return [
+                ("CoreMLExecutionProvider", {
+                    "ModelFormat": "MLProgram",
+                    "MLComputeUnits": "ALL",
+                    "RequireStaticInputShapes": "0",
+                    "ModelCacheDirectory": str(cache),
+                }),
+                "CPUExecutionProvider",
+            ]
+    except Exception:
+        pass
+    return cpu
+
+providers = _providers()
+try:
+    pipe = HayaiONNXPipeline(root, precision="int8", providers=providers, num_threads=4)
+except Exception:
+    pipe = HayaiONNXPipeline(root, precision="int8", providers=["CPUExecutionProvider"], num_threads=4)
 images = []
 for filename in sys.argv[4:]:
     with Image.open(filename) as image:

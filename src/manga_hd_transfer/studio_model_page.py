@@ -1076,10 +1076,11 @@ class ModelPage(QWidget):
         }
         threads,mps_mem,prefetch,release_every=presets[key]
         from .accelerator_policy import detect_apple_hardware, recommended_mps_memory_fraction
-        is_m6=bool(detect_apple_hardware().is_m6)
-        if is_m6 and key == "balanced":
+        hw=detect_apple_hardware()
+        apple_gpu=bool(hw.is_apple_silicon and (hw.mps_available or hw.accelerator_backend in {"mps", "apple_gpu"}))
+        if apple_gpu and key == "balanced":
             cfg.runtime.m6_auto=True; cfg.bubbles.m6_auto=True; cfg.runtime.cpu_thread_auto=True; cfg.runtime.mps_memory_auto=True
-            mps_mem=recommended_mps_memory_fraction(detect_apple_hardware())
+            mps_mem=recommended_mps_memory_fraction(hw)
         else:
             cfg.runtime.cpu_thread_auto=False; cfg.runtime.mps_memory_auto=False
         cfg.runtime.cpu_thread_ratio=threads

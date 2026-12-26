@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -205,12 +206,27 @@ def hardware_fingerprint(hw: AppleHardwareInfo | None = None) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+_CHIP_GENERATION = re.compile(r"(?<![A-Z0-9])M(10|[1-9])(?![0-9A-Z])")
+_GENERATION_RANK = {f"M{index}": index for index in range(1, 11)}
+
+
 def _chip_generation(chip: str) -> str:
-    text = str(chip or "").upper().replace("APPLE", "").strip()
-    for generation in ("M10", "M9", "M8", "M7", "M6", "M5", "M4", "M3", "M2", "M1"):
-        if generation in text:
-            return generation
-    return ""
+    """Parse Apple M-series generation from brand strings such as ``Apple M6 Pro``.
+
+    The token must stand alone so ``M6`` is not confused with a later ``M60``
+    label, and ``M1`` is not taken from ``M10``.
+    """
+    match = _CHIP_GENERATION.search(str(chip or "").upper())
+    return f"M{match.group(1)}" if match else ""
+
+
+def chip_generation_rank(generation: str) -> int:
+    return int(_GENERATION_RANK.get(str(generation or "").upper(), 0))
+
+
+def modern_apple_schedule(hw: AppleHardwareInfo) -> bool:
+    """M6 and later Apple Silicon share the modern detector and prefetch schedule."""
+    return bool(hw.is_apple_silicon and chip_generation_rank(hw.generation) >= 6)
 
 
 def _apple_identity() -> tuple[bool, str, str, bool]:
@@ -377,7 +393,7 @@ def recommended_mps_memory_fraction(hw: AppleHardwareInfo | None = None) -> floa
     if hw.accelerator_backend != "mps":
         # Compatibility for callers/tests that construct AppleHardwareInfo
         # directly without probing Torch; real detected MPS uses live headroom.
-        if hw.is_m6 and hw.memory_gb:
+        if hw.is_apple_silicon and hw.memory_gb:
             mem = float(hw.memory_gb)
             return 0.75 if mem <= 17.0 else (0.82 if mem <= 25.0 else 0.88)
         return 0.82
@@ -592,8 +608,9 @@ def diagnostic_snapshot() -> dict[str, Any]:
 
 
 __all__ = [
-    "AppleHardwareInfo", "apply_torch_worker_policy", "autocast_context", "current_available_memory_gb",
-    "detect_apple_hardware", "detect_system_hardware", "env_precision", "hardware_fingerprint", "memory_budget_gb",
+    "AppleHardwareInfo", "apply_torch_worker_policy", "autocast_context", "chip_generation_rank",
+    "current_available_memory_gb", "detect_apple_hardware", "detect_system_hardware", "env_precision",
+    "hardware_fingerprint", "memory_budget_gb", "modern_apple_schedule",
     "recommended_batch", "recommended_cpu_threads", "recommended_encode_workers", "recommended_mps_memory_fraction",
     "recommended_prepare_workers", "resolve_precision", "runtime_env_updates",
     "accelerator_recommended_working_set_gb", "diagnostic_snapshot",

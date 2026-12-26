@@ -701,7 +701,9 @@ def _baberu_ocr(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
     st=vision.stat(); hw=detect_apple_hardware()
     requested=str(req.get("backend", "auto") or "auto").lower().strip()
     available=set(ort.get_available_providers())
-    use_coreml=requested in {"auto","coreml","ane"} and hw.is_m6 and "CoreMLExecutionProvider" in available
+    # CoreML GPU/ANE is a capability of Apple Silicon, including M5 and M6.
+    # A failed CoreML session still falls back to the CPU OCR path below.
+    use_coreml=requested in {"auto","coreml","ane"} and hw.is_apple_silicon and "CoreMLExecutionProvider" in available
     provider_label="onnx-cpu"
     key=("baberu-onnx",str(root),int(st.st_size),int(st.st_mtime_ns),use_coreml,requested)
     ocr=_MODEL_CACHE.get(key)
