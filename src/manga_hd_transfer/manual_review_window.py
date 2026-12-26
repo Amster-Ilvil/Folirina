@@ -97,7 +97,7 @@ class ReviewDialog(QDialog):
         stack.addWidget(self)
         stack.setCurrentWidget(self)
         # Use actual editor geometry, not the desktop's physical screen height.
-        self.review_collapse.setChecked(stack.height()<640)
+        self.review_collapse.setChecked(stack.height()<480)
         self.show()
 
     def done(self, result):
@@ -330,7 +330,7 @@ def configure_review_window(dialog, root, groups, panes, *, single_preview=False
     if screen is not None:
         a = screen.availableGeometry()
         dialog.resize(min(1320, a.width()-30), min(900, a.height()-60))
-        if a.height() < 750: toggle.setChecked(True)
+        if a.height() < 560: toggle.setChecked(True)
     # Keep native dialog defaults from accidentally confirming on Enter in a spinbox.
     for button in dialog.findChildren(QPushButton):
         button.setAutoDefault(False); button.setDefault(False)

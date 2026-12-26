@@ -9,7 +9,7 @@ importing the monolithic StudioWindow module.
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QRectF, QPoint
+from PySide6.QtCore import Qt, QSize, QTimer, Signal, QRectF, QPoint, QPointF
 from PySide6.QtGui import QPixmap, QPainter, QColor, QImageReader, QIcon
 from PySide6.QtWidgets import (
     QApplication, QDialog, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
@@ -101,26 +101,69 @@ class StableComboBox(QComboBox):
         # Ignore the wheel so the enclosing scroll area can consume it.
         event.ignore()
 
-    def _popup_anchor_and_width(self) -> tuple[QPoint, int]:
+    @staticmethod
+    def _embedded_proxy(widget: QWidget):
+        # Child widgets inside the scaled Studio canvas do not own the proxy.
+        # Walk up to the proxied root so popup coordinates follow the view scale.
+        current = widget
+        while current is not None:
+            try:
+                proxy = current.graphicsProxyWidget()
+            except RuntimeError:
+                return None, None
+            if proxy is not None:
+                return current, proxy
+            current = current.parentWidget()
+        return None, None
+
+    def _map_embedded_point(self, owner: QWidget, proxy, local: QPoint) -> QPoint | None:
+        try:
+            if proxy.scene() is None or not proxy.scene().views():
+                return None
+            view = proxy.scene().views()[0]
+            point = self.mapTo(owner, local)
+            scene = proxy.mapToScene(QPointF(point))
+            viewport = view.mapFromScene(scene)
+            return view.viewport().mapToGlobal(viewport)
+        except (AttributeError, RuntimeError, TypeError):
+            return None
+
+    def _popup_anchor_and_width(self) -> tuple[QPoint, QPoint, int]:
         # QWidget.mapToGlobal() is not consistently useful for children embedded
         # in QGraphicsProxyWidget. Map through the owning scene/view when present.
-        try:
-            proxy = self.graphicsProxyWidget()
-            if proxy is not None and proxy.scene() is not None and proxy.scene().views():
-                view = proxy.scene().views()[0]
-                rect = proxy.subWidgetRect(self)
-                scene_left = proxy.mapToScene(rect.bottomLeft())
-                scene_right = proxy.mapToScene(rect.bottomRight())
-                vp_left = view.mapFromScene(scene_left)
-                vp_right = view.mapFromScene(scene_right)
-                global_left = view.viewport().mapToGlobal(vp_left)
-                global_right = view.viewport().mapToGlobal(vp_right)
-                return global_left, max(1, abs(global_right.x() - global_left.x()))
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+        owner, proxy = self._embedded_proxy(self)
+        if owner is not None and proxy is not None:
+            top = self._map_embedded_point(owner, proxy, QPoint(0, 0))
+            left = self._map_embedded_point(owner, proxy, QPoint(0, self.height()))
+            right = self._map_embedded_point(owner, proxy, QPoint(self.width(), self.height()))
+            if top is not None and left is not None and right is not None:
+                return left, top, max(1, abs(right.x() - left.x()))
+        top = self.mapToGlobal(QPoint(0, 0))
         left = self.mapToGlobal(QPoint(0, self.height()))
         right = self.mapToGlobal(QPoint(self.width(), self.height()))
-        return left, max(1, abs(right.x() - left.x()))
+        return left, top, max(1, abs(right.x() - left.x()))
+
+    def _popup_position(self, menu: QMenu, anchor: QPoint, top: QPoint) -> QPoint:
+        menu.adjustSize()
+        hint = menu.sizeHint()
+        width = max(menu.minimumWidth(), hint.width(), 1)
+        height = max(hint.height(), 1)
+        screen = QApplication.screenAt(anchor) or self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return anchor
+        avail = screen.availableGeometry()
+        x = anchor.x()
+        if x + width > avail.right() + 1:
+            x = avail.right() - width + 1
+        x = max(avail.left(), x)
+        y = anchor.y()
+        if y + height > avail.bottom() + 1:
+            y = top.y() - height
+        if y < avail.top():
+            y = avail.top()
+        if y + height > avail.bottom() + 1:
+            y = max(avail.top(), avail.bottom() - height + 1)
+        return QPoint(int(x), int(y))
 
     def _highlight_menu_row(self, row: int) -> None:
         row = int(row)
@@ -176,7 +219,7 @@ class StableComboBox(QComboBox):
             action.hovered.connect(lambda r=row: self._highlight_menu_row(r))
             action.triggered.connect(lambda _checked=False, r=row: self._activate_menu_row(r))
 
-        anchor, visual_width = self._popup_anchor_and_width()
+        anchor, top, visual_width = self._popup_anchor_and_width()
         menu.setMinimumWidth(max(visual_width, 180))
         self._stable_popup = menu
 
@@ -186,7 +229,7 @@ class StableComboBox(QComboBox):
 
         menu.aboutToHide.connect(_clear_popup)
         menu.destroyed.connect(lambda _obj=None: _clear_popup())
-        menu.popup(anchor)
+        menu.popup(self._popup_position(menu, anchor, top))
 
     def hidePopup(self) -> None:  # noqa: N802 - Qt API
         menu = self._stable_popup

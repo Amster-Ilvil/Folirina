@@ -225,7 +225,9 @@ class RoundtripTask(QThread):
                     reg=roundtrip_project.align_project(pair,self.out,cfg,record)
                     value={'registered':reg,'meta':service.manual_meta(Path(pair.target_path))}
                 elif self.mode=='pair_detect':
-                    value={'detection':service.detect_paired(session,*args)}
+                    jp_path, cn_path, *rest = args
+                    include_sfx = bool(rest[0]) if rest else True
+                    value={'detection':service.detect_paired(session, jp_path, cn_path, include_sfx)}
                 elif self.mode=='pair_single':
                     from .roundtrip_single import repair_one
                     path=repair_one(*args,self.out,stopped=self.isInterruptionRequested)
@@ -249,7 +251,8 @@ class RoundtripTask(QThread):
                     if not edits and not mr_compat:
                         if self.isInterruptionRequested():break
                         lease=service.model_session(*self.model)
-                        meta=service.detect_paired(lease,jp,registered['path'])
+                        include_sfx = bool(options[9]) if len(options)>9 else True
+                        meta=service.detect_paired(lease,jp,registered['path'], include_sfx)
                         del lease
                         edits=RoundtripPage.edit_rows(meta,project=True)
                     if self.isInterruptionRequested():break
@@ -1258,12 +1261,12 @@ class RoundtripPage(QWidget):
         self.setup_label.clicked.connect(self.open_workspace_directory)
         setup_files.addWidget(self.setup_label,1)
         setup.addStretch(1)
-        model_row=QHBoxLayout();more_opts.addLayout(model_row)
+        model_row=QHBoxLayout();more_opts.addLayout(model_row);self.model_row=model_row
         self.model_label=QLabel('');self.model_label.setWordWrap(True);model_row.addWidget(self.model_label,1);self.model_status()
         self.sfx_checkbox=QCheckBox('检测并导出拟声词')
         self.sfx_checkbox.setObjectName('roundtripIncludeSfx')
         self.sfx_checkbox.setChecked(self.settings.value('includeSfx',True,type=bool))
-        self.sfx_checkbox.setAccessibleDescription('仅影响提取与回贴的后续检测和导出；不会改动已导出的文件。')
+        self.sfx_checkbox.setAccessibleDescription('Koharu 拟声词检查。关闭后后续检测跳过拟声词；提取与回贴也不会导出拟声词。')
         self.sfx_checkbox.toggled.connect(self._sfx_toggled)
         self.model_home_btn=self._button('没有模型？',self.open_model_download,model_row)
         model_row.addWidget(self.sfx_checkbox)
@@ -1292,6 +1295,9 @@ class RoundtripPage(QWidget):
         self.export_btn=self._button('导出透明图',self.export_current,single_row,'roundtripStepAction')
         self.single_return_btn=self._button('导入译图',self.pick_one_return,single_row,'roundtripStepAction')
         self.compose_btn=self._button('合成当前页',self.start_compose_current,single_row,'roundtripStepAction')
+        self.sfx_host=QWidget();self.sfx_row=QHBoxLayout(self.sfx_host)
+        self.sfx_row.setContentsMargins(0,0,0,0);self.sfx_row.addStretch(1)
+        pipeline.addWidget(self.sfx_host);self.sfx_host.hide()
         quick_primary=QVBoxLayout();pipeline.addLayout(quick_primary)
         self.auto_compose_btn=self._button('一键回贴',self.start_auto_compose,quick_primary,'primary')
         self.auto_compose_btn.setMinimumHeight(40)
@@ -2117,12 +2123,37 @@ class RoundtripPage(QWidget):
         self.configure_buttons()
         self.say('本窗口已开启检测后清底。' if on else '检测只出文字框，不生成清底。')
 
+    def _model_option_layout(self):
+        if self.model_row.count()==1 and self.model_row.itemAt(0).layout() is not None:
+            return self.model_row.itemAt(0).layout()
+        return self.model_row
+
+    def _place_sfx_checkbox(self):
+        project=self._project_context is not None
+        home=self._model_option_layout()
+        if project:
+            if home.indexOf(self.sfx_checkbox)>=0:home.removeWidget(self.sfx_checkbox)
+            if self.sfx_row.indexOf(self.sfx_checkbox)<0:self.sfx_row.insertWidget(0,self.sfx_checkbox)
+            self.sfx_checkbox.setSizePolicy(QSizePolicy.Policy.Preferred,QSizePolicy.Policy.Fixed)
+            self.sfx_host.show()
+        else:
+            if self.sfx_row.indexOf(self.sfx_checkbox)>=0:self.sfx_row.removeWidget(self.sfx_checkbox)
+            if home.indexOf(self.sfx_checkbox)<0:
+                home.addWidget(self.sfx_checkbox)
+                self.sfx_checkbox.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Fixed)
+            self.sfx_host.hide()
+        self.sfx_checkbox.show()
+
     def _sfx_toggled(self,on):
         self.settings.setValue('includeSfx',on)
         self.settings.sync()
         self.configure_buttons()
-        self.say('拟声词已开启；需要补回先前跳过的拟声，请重新检测。' if on
-                 else '拟声词已关闭；后续检测和导出会跳过拟声，已导出文件不变。')
+        if self._project_context is not None:
+            self.say('Koharu 拟声词检查已开启；需要补回先前跳过的拟声，请重新检测。' if on
+                     else 'Koharu 拟声词检查已关闭；后续中日检测会跳过拟声词。')
+        else:
+            self.say('拟声词已开启；需要补回先前跳过的拟声，请重新检测。' if on
+                     else '拟声词已关闭；后续检测和导出会跳过拟声，已导出文件不变。')
 
     def _eligible_for_transparent_export(self,row):
         return any(self.sfx_checkbox.isChecked() or e.get('label')!='sfx'
@@ -2277,7 +2308,9 @@ class RoundtripPage(QWidget):
         self.stop_btn.setEnabled(busy)
         self.lama_style.setEnabled(not busy and bool(self.active_edit()))
         self.undo_btn.setEnabled(not busy and bool(row and (row.get('undo') or row.get('separation_undo'))))
-        self.sfx_checkbox.setVisible(not project);self.sfx_checkbox.setEnabled(not busy and not project)
+        self.sfx_checkbox.setVisible(True)
+        self.sfx_checkbox.setEnabled(not busy)
+        self.sfx_checkbox.setText('Koharu 拟声词检查' if project else '检测并导出拟声词')
         self.setup_label.setEnabled(bool(self.dest))
         self.reopen_btn.setEnabled(not busy and bool(self.dest and self.pages))
         self.reopen_btn.setText('重读复核' if project else '重读清单')
@@ -2619,6 +2652,7 @@ class RoundtripPage(QWidget):
             self.read_project_reviews()
         row=self.current()
         self.view.setCurrentIndex(2 if row and row.get('registered') else 0)
+        self._place_sfx_checkbox()
         self.page_changed();self.say(f'工作区已加入 {len(jobs)} 对中日页；原图不会覆盖。')
         return True
 
@@ -2629,7 +2663,7 @@ class RoundtripPage(QWidget):
         self._standalone=None;self._project_context=None
         self._rebuild_queue()
         if 0<=index<self.book.count():self.book.setCurrentRow(index)
-        self._set_project_ui();self.view.setCurrentIndex(0);self.page_changed()
+        self._set_project_ui();self._place_sfx_checkbox();self.view.setCurrentIndex(0);self.page_changed()
         return True
 
     def pick_paired_project(self):
@@ -3146,7 +3180,7 @@ class RoundtripPage(QWidget):
             if not row.get('registered'):
                 self.say('先核验并载入中文页。');return
             if (row.get('edits') or row.get('export')) and not self.confirm_redetect():return
-            self.begin('pair_detect',[(key,(row['source'],row['registered']['path']))])
+            self.begin('pair_detect',[(key,(row['source'],row['registered']['path'],self.sfx_checkbox.isChecked()))])
         else:
             if (row.get('edits') or row.get('export')) and not self.confirm_redetect():return
             if not self._ensure_output_dir(row['source']):return
@@ -3162,7 +3196,7 @@ class RoundtripPage(QWidget):
 
     def start_detect_batch(self):
         if self._project_context is not None:
-            jobs=[(k,(r['source'],r['registered']['path'])) for k,r in self.pages.items()
+            jobs=[(k,(r['source'],r['registered']['path'],self.sfx_checkbox.isChecked())) for k,r in self.pages.items()
                   if r.get('registered') and not r.get('edits')]
             if jobs and self._ensure_detector():self.begin('pair_detect',jobs)
             elif not jobs:self.say('先准备中日页；已存在复核框的页面不会批量覆盖。')
@@ -3609,7 +3643,7 @@ class RoundtripPage(QWidget):
         cfg=self.studio.state.config.model_copy(deep=True)
         key=self.book.currentItem().data(ITEM_ROLE)
         self.begin('pair_quick',[(key,(row['project_pair'],cfg,copy.deepcopy(row.get('project_registration')),
-           copy.deepcopy(row.get('registered')),copy.deepcopy(row.get('meta')),copy.deepcopy(row.get('edits',[])),direct,bool(self.pair_mask_selected.isChecked()),bool(self.pair_mask_high_contrast.isChecked()),lama_layer,smart_direct,bool(self.pair_mask_strong_face.isChecked()),bool(self.pair_mask_legacy_gray.isChecked()),bool(pixel_faithful),bool(mr_compat)))])
+           copy.deepcopy(row.get('registered')),copy.deepcopy(row.get('meta')),copy.deepcopy(row.get('edits',[])),direct,bool(self.pair_mask_selected.isChecked()),bool(self.pair_mask_high_contrast.isChecked()),lama_layer,smart_direct,bool(self.pair_mask_strong_face.isChecked()),bool(self.pair_mask_legacy_gray.isChecked()),bool(pixel_faithful),bool(mr_compat),bool(self.sfx_checkbox.isChecked())))])
 
     def _early_path(self,row):
         p=(row or {}).get('early_path')

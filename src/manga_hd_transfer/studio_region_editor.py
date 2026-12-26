@@ -256,13 +256,6 @@ class RegionCompositeDialog(QDialog):
         tool_panel=QFrame(); tool_panel.setObjectName("selectionPanel")
         tp=QVBoxLayout(tool_panel); tp.setContentsMargins(8,7,8,7); tp.setSpacing(5)
         tools_head=QLabel("② 区域处理工具"); tools_head.setObjectName("sectionTitle"); tp.addWidget(tools_head)
-        self.verified_assets_btn=QPushButton("载入透明导出和回传图")
-        self.verified_preview_btn=QPushButton("一键预览回贴")
-        self.verified_preview_btn.setObjectName("softPrimary")
-        self.verified_assets_btn.clicked.connect(self._choose_verified_reveal)
-        self.verified_preview_btn.clicked.connect(self._preview_verified_reveal)
-        tp.addWidget(self.verified_assets_btn)
-        tp.addWidget(self.verified_preview_btn)
         tools_widget=QWidget(); tg=QGridLayout(tools_widget); tg.setContentsMargins(0,0,0,0); tg.setHorizontalSpacing(5); tg.setVerticalSpacing(5)
         self.tool_group=QButtonGroup(self); self.tool_group.setExclusive(True); self.tool_buttons=[]
         for i,(label,key,_hint) in enumerate(self._TOOLS):
@@ -356,7 +349,7 @@ class RegionCompositeDialog(QDialog):
         self.selection_status.setObjectName("hint"); self.selection_status.setWordWrap(True); self.selection_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         self.undo_hint=QLabel("涂抹可在本窗口逐笔撤销/重做；提交后仍可在工作台撤销最近区域动作"); self.undo_hint.setObjectName("quiet"); self.undo_hint.setWordWrap(True); self.undo_hint.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         sv.addWidget(self.selection_status); sv.addWidget(self.undo_hint); footer.addWidget(status_box,1)
-        self.apply_btn=QPushButton("应用当前工具到选区"); self.apply_btn.setObjectName("primary"); self.apply_btn.setMinimumHeight(36); self.apply_btn.setMinimumWidth(178); self.apply_btn.setMaximumWidth(240)
+        self.apply_btn=QPushButton("应用当前工具到选区"); self.apply_btn.setObjectName("primary"); self.apply_btn.setMinimumHeight(36); self.apply_btn.setMinimumWidth(178); self.apply_btn.setMaximumWidth(260)
         close=QPushButton("完成"); close.setMinimumHeight(36); close.setMinimumWidth(82); close.setMaximumWidth(120)
         footer.addWidget(self.apply_btn,0); footer.addWidget(close,0); root.addWidget(footer_panel,0)
         # Embedded editors must never start another dialog event loop to leave.
@@ -498,10 +491,6 @@ class RegionCompositeDialog(QDialog):
 
     def _update_region_action_state(self):
         if not hasattr(self,"apply_btn"): return
-        if hasattr(self,'verified_preview_btn'):
-            self.verified_assets_btn.setEnabled(not self._link_state.applying)
-            self.verified_preview_btn.setEnabled(bool(self._verified_paths) and bool(self.target_view.box())
-                                                and not self._link_state.applying)
         if self._pending_repair_preview is not None:
             self.apply_btn.setText("确认回贴" if self._pending_repair_preview[0].get("_verified_guard") is not None else "应用修复预览")
             self.apply_btn.setEnabled(not self._link_state.applying)
@@ -519,7 +508,14 @@ class RegionCompositeDialog(QDialog):
         if self._link_state.active_family=="brush":
             self.apply_btn.setText("提交当前涂抹揭示" if pending else "先在画布涂抹")
         else:
-            self.apply_btn.setText(("打开跨底保字" if self._tool_key()=="region_review_cross_tone" else "应用当前工具到选区") if valid_selection else "先建立选区")
+            open_labels={
+                "region_review_cross_tone":"打开跨底保字",
+                "region_review_hole_lama":"打开窄孔 + LaMa",
+                "region_review_glyph_polar":"打开极性清底",
+                "region_review_spot":"打开残笔点修",
+                "region_review_ink":"打开中文字形迁移",
+            }
+            self.apply_btn.setText((open_labels.get(self._tool_key(),"应用当前工具到选区")) if valid_selection else "先建立选区")
 
     def _shape_changed(self,*_):
         self._activate_selection_interaction(restore_region_tool=True)
@@ -552,6 +548,10 @@ class RegionCompositeDialog(QDialog):
         if key=="region_hole_reveal" and self.feather.value()==0: self.feather.setValue(1)
         self._trace_region("region_tool_activated",{"tool":key,"selection_bbox":self.target_view.box()})
         self._update_region_action_state()
+        checked=self.tool_group.checkedButton()
+        target=self.ocr_box if is_ocr else checked
+        if target is not None:
+            QTimer.singleShot(0, lambda widget=target: self._region_inspector.ensureWidgetVisible(widget, 8, 12))
 
     def _uncheck_brush_buttons(self):
         if not hasattr(self,"brush_group"): return
@@ -599,6 +599,7 @@ class RegionCompositeDialog(QDialog):
         self.selection_status.setText(f"涂抹模式 · {names.get(key,key)} · {safety.get(key,'')} · 右键恢复，中键平移")
         self._trace_region("region_brush_activated",{"brush_mode":key,"selection_bbox":self.target_view.box()})
         self._update_brush_controls(); self._update_region_action_state()
+        QTimer.singleShot(0, lambda: self._region_inspector.ensureWidgetVisible(self.brush_size, 8, 12))
 
     def _brush_size_changed(self,value:int):
         self.target_view.set_brush_size(int(value)); self.brush_size_label.setText(f"{int(value)} px")

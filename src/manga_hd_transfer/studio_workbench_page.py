@@ -12,7 +12,7 @@ import numpy as np
 from shiboken6 import isValid
 
 from PySide6.QtCore import Qt, QTimer, QSettings
-from PySide6.QtGui import QBrush, QColor, QFont, QPen, QKeySequence, QShortcut
+from PySide6.QtGui import QBrush, QColor, QFont, QPen
 from PySide6.QtWidgets import (
     QApplication, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QGridLayout, QFormLayout, QStackedWidget, QScrollArea, QFileDialog, QMessageBox,
@@ -170,16 +170,6 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
         self.inspector_settings_tab.setObjectName("inspectorTab"); self.inspector_review_tab.setObjectName("inspectorTab")
         for tab in (self.inspector_settings_tab,self.inspector_review_tab): tab.setCheckable(True); inspector_head_layout.addWidget(tab,1)
         self.inspector_settings_tab.setChecked(True)
-        self.find_review_tool = QPushButton("找工具…")
-        self.find_review_tool.setAccessibleName("查找复核工具")
-        self.find_review_tool.setToolTip("按名称或用途定位复核工具，不执行操作。")
-        inspector_head_layout.addWidget(self.find_review_tool)
-        self.find_review_tool.clicked.connect(self._open_review_locator)
-        self._review_locator_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
-        self._review_locator_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        self._review_locator_shortcut.activated.connect(self._open_review_locator)
-        self.find_review_tool.setToolTip(self.find_review_tool.toolTip() + " " +
-            self._review_locator_shortcut.key().toString(QKeySequence.SequenceFormat.NativeText))
         side_outer.addWidget(inspector_head)
         self.inspector_stack=QStackedWidget(); side_outer.addWidget(self.inspector_stack,1)
 
@@ -447,17 +437,6 @@ class WorkbenchPage(WorkbenchActionsMixin, QWidget):
             # released, so a stale False state can never survive page/mode/OCR
             # transitions. The single-shot runs after MainWindow clears its worker.
             QTimer.singleShot(0, self.refresh)
-
-    def keyPressEvent(self, event):
-        # Qt's global shortcut map does not always resolve a QWidget embedded
-        # in the Studio responsive QGraphicsProxyWidget. Handle the forwarded
-        # key event locally as well, without intercepting a region editor.
-        if (self._editor_stack.currentIndex() == 0 and event.key() == Qt.Key.Key_K
-                and event.modifiers() == Qt.KeyboardModifier.ControlModifier):
-            self._open_review_locator()
-            event.accept()
-            return
-        super().keyPressEvent(event)
 
     def _open_review_locator(self):
         from .studio_review_locator import ReviewToolLocator
