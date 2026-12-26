@@ -1139,7 +1139,9 @@ def main():
     apply_application_icon(app=app)
     app.setStyleSheet(style_for_theme(_saved_theme_name()))
     if sys.platform == "darwin":
-        font=QFont("SF Pro Text"); font.setPointSize(12); app.setFont(font)
+        # SF Pro Text has no Chinese glyphs. PingFang keeps the Chinese UI sharp,
+        # and the Latin faces remain available for mixed labels.
+        font=QFont(); font.setFamilies(["PingFang SC", "Hiragino Sans GB", "SF Pro Text", "Helvetica Neue"]); font.setPointSize(12); app.setFont(font)
     win = StudioWindow()
     install_dialog_polish(app)  # 所有窗口：最小尺寸不超过屏幕、简单窗口回车即确认
     install_shortcuts(win)      # 快捷键：Ctrl+1…6 切页、PgUp/PgDn 翻页、1…0 切视图、Ctrl+Enter 处理当前页、F1 速查
