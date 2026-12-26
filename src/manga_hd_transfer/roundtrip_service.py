@@ -162,6 +162,14 @@ def model_session(path,cfg=None):
     except ImportError as exc:raise ValueError('这个 ONNX 模型还缺 ONNX Runtime 依赖；可改选原有 Folirina Koharu 模型目录。') from exc
     if not Path(path).is_file() or sha(Path(path))!=MODEL_SHA256:
         raise ValueError('请选择说明指定的 Koharu 1152 ONNX 文件；文件版本或校验值不匹配。')
+    # Apple Silicon uses the same CoreML GPU session as MR detection. CPU keeps
+    # the older allocator limits, because the 1152 masks are large.
+    from .mr_compat_direct import inference_providers, _open_onnx_session
+    if inference_providers()[0] == "CoreMLExecutionProvider":
+        try:
+            return _open_onnx_session(path)
+        except Exception:
+            pass
     options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
     # The large 1152 segmentation outputs exhausted the CPU allocator on
     # constrained machines when both pages were inferred in one session.

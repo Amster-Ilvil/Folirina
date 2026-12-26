@@ -51,9 +51,8 @@ def widen_sparse_context(reg,w,h):
 def export(model, originals, out):
     import os
     os.environ.setdefault('ORT_DISABLE_TELEMETRY','1')
-    import onnxruntime as ort
-    so=ort.SessionOptions();so.intra_op_num_threads=4;so.inter_op_num_threads=1
-    session=ort.InferenceSession(str(model),sess_options=so,providers=['CPUExecutionProvider'])
+    from .roundtrip_service import model_session
+    session=model_session(model)
     out.mkdir(parents=True,exist_ok=True)
     for p in originals:
         start=time.perf_counter();im=read(p);h,w=im.shape[:2]
