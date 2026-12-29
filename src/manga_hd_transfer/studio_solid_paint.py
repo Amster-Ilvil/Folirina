@@ -129,8 +129,20 @@ class SolidPaintDialog(ReviewDialog):
         self.exact_protected=self.protected.copy() if exact_protected is None else np.asarray(exact_protected,bool)
         self.visible_target=visible_target_mask(target,before,self.scope,self.protected)
         # Explicit user selection is a separate source of evidence. Automatic
-        # recognition must never gate the manual brush. Known overlays remain locked.
-        self.manual_limit=self.scope & ~self.protected
+        # recognition must never gate the manual brush.  Only exact glyph
+        # support (recorded Chinese text layers / ink support) locks the
+        # brush; the coarse composite footprint (whole MR patch area,
+        # bubble interiors included) must not silently eat strokes --
+        # cleaning residual Japanese inside that footprint is the point
+        # of this tool.  Coarse protection still gates automatic tools.
+        self.manual_limit=self.scope & ~self.exact_protected
+        _x,_y,_w,_h=cv2.boundingRect(self.scope.astype(np.uint8))
+        self.scope_box=[_x,_y,_x+_w,_y+_h] if _w and _h else [0,0,before.shape[1],before.shape[0]]
+        # Whole-page entry (no prior selection): refresh must stay dirty-rect
+        # sized, never full-page, or the brush lags again on large pages.
+        self.whole_page=bool(self.scope.mean()>0.9)
+        self._locked_total=int((self.scope & ~self.manual_limit).sum())
+        self._dirty=None; self._exact_hit=False; self._exact_shown=False
         self.manual_evidence=np.zeros_like(self.scope)
         self.evidence=np.zeros_like(self.scope)
         if target_text_mask is not None:
@@ -138,7 +150,7 @@ class SolidPaintDialog(ReviewDialog):
             self.evidence |= (target_text_mask>0)&self.scope
         self.color=QColor(color) if QColor(color).isValid() else QColor('#ffffff')
         root=QVBoxLayout(self);root.setContentsMargins(8,8,8,8)
-        hint=QLabel('默认白色手动清理：左键涂抹旧日文，右键减笔，无需自动识别字芯。已记录的中文及描边锁定。可切换日文母版核对；手动仅按你圈画的范围写入，请勿涂到背景。');hint.setWordWrap(True);root.addWidget(hint)
+        hint=QLabel('默认白色手动清理：左键涂抹旧日文，右键减笔，无需自动识别字芯，涂抹范围即写入范围。仅已记录的精确中文字形锁定。可切换日文母版核对；请勿涂到背景。');hint.setWordWrap(True);root.addWidget(hint)
         colors=QHBoxLayout();self.white=QPushButton('白色');self.black=QPushButton('黑色');self.hex=QLineEdit(self.color.name());self.hex.setMaxLength(7);self.hex.setMaximumWidth(110);self.swatch=QLabel('色样');self.swatch.setFixedWidth(58);self.choose_color=QPushButton('选择颜色…');self.choose_color.setCheckable(True)
         for b in (self.white,self.black,self.choose_color,self.hex,self.swatch):colors.addWidget(b)
         colors.addWidget(QLabel('画笔 px'));self.brush=StableSpinBox();self.brush.setRange(2,240);self.brush.setValue(32);colors.addWidget(self.brush);colors.addStretch();root.addLayout(colors)
@@ -153,24 +165,27 @@ class SolidPaintDialog(ReviewDialog):
         self.view=SolidPaintView(path,np.zeros(before.shape[:2],np.uint8),self);self.view.brush_size=32;root.addWidget(self.view,1)
         self.view.mask_limit=self.manual_limit;self.view.point_handler=self.point_ink;self.view.point_mode=False
         self.view._refresh_overlay()
-        self._overlay=False
+        # Stroke mask overlay on by default: a white stroke on white paper
+        # must still be visible while painting (BallonsTranslator style).
+        self._overlay=True
         toolbar=QHBoxLayout();self.clean=QPushButton('自动白底清理');self.point=QCheckBox('自动点选旧字');self.fill=QPushButton('填充已确认日文');self.clear=QPushButton('清空本次');self.fit=QPushButton('聚焦选区');self.show_mask=QCheckBox('显示写入蒙版');self.show_target=QCheckBox('显示日文母版');self.show_locked=QCheckBox('显示保护区')
         self.fill.setEnabled(True)
         self.fill.setToolTip('只填充已确认日文蒙版；无证据时不写入。')
         for b in (self.clean,self.point,self.fill,self.clear,self.fit,self.show_mask):toolbar.addWidget(b)
         root.addLayout(toolbar)
-        reference=QHBoxLayout();reference.addWidget(self.show_target);reference.addWidget(self.show_locked);self.unlock=QCheckBox('手动解除粗范围保护（仅按笔刷，谨慎）');self.unlock.setVisible(bool(np.any(self.scope & self.protected & ~self.exact_protected)));reference.addWidget(self.unlock);reference.addStretch();root.addLayout(reference)
+        reference=QHBoxLayout();reference.addWidget(self.show_target);reference.addWidget(self.show_locked);self.unlock=QCheckBox('手动解除中文字形保护（仅按笔刷，谨慎）');self.unlock.setVisible(bool(np.any(self.scope & self.exact_protected)));reference.addWidget(self.unlock);reference.addStretch();root.addLayout(reference)
         self.status=QLabel();self.status.setWordWrap(True);root.addWidget(self.status)
         footer=QHBoxLayout();self.save=QPushButton('保存纯色涂抹');self.save.setObjectName('primary');self.cancel=QPushButton('取消并返回');footer.addStretch();footer.addWidget(self.save);footer.addWidget(self.cancel);root.addLayout(footer)
-        self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(60);self.timer.timeout.connect(self.refresh)
+        self.timer=QTimer(self);self.timer.setSingleShot(True);self.timer.setInterval(30);self.timer.timeout.connect(self.refresh)
         self.view.mask_changed.connect(self.manual_stroke_changed);self.view.stroke_finished.connect(self.refresh)
         self.white.clicked.connect(lambda:self.set_color('#ffffff'));self.black.clicked.connect(lambda:self.set_color('#000000'));self.hex.editingFinished.connect(self.read_color)
         self.brush.valueChanged.connect(lambda v:setattr(self.view,'brush_size',v));self.clean.clicked.connect(self.auto_clean);self.point.toggled.connect(self.set_point_mode);self.fill.clicked.connect(self.fill_scope);self.clear.clicked.connect(self.clear_mask);self.fit.clicked.connect(self.focus);self.show_mask.toggled.connect(self.toggle_mask);self.save.clicked.connect(self.accept);self.cancel.clicked.connect(self.reject);self.show_target.toggled.connect(self.refresh);self.show_locked.toggled.connect(self.refresh)
-        self.unlock.toggled.connect(self.set_manual_unlock);self.point.setChecked(False);self.refresh();QTimer.singleShot(0,self,self.focus)
+        self.unlock.toggled.connect(self.set_manual_unlock);self.point.setChecked(False);self.show_mask.setChecked(True);self.refresh();QTimer.singleShot(0,self,self.focus);QTimer.singleShot(0,self.view.setFocus)
     def embed_in(self,stack):
-        self._review_embedded=True;self.setParent(stack,Qt.WindowType.Widget);self.setMinimumSize(0,0);self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);stack.addWidget(self);stack.setCurrentWidget(self);self.show();QTimer.singleShot(0,self,self.focus)
+        self._review_embedded=True;self.setParent(stack,Qt.WindowType.Widget);self.setMinimumSize(0,0);self.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Ignored);stack.addWidget(self);stack.setCurrentWidget(self);self.show();QTimer.singleShot(0,self,self.focus);QTimer.singleShot(0,self.view.setFocus)
     def focus(self):
         if not isValid(self) or self._review_finished:return
+        if self.whole_page:self.view.fit_to_window();return
         x,y,w,h=cv2.boundingRect(self.scope.astype(np.uint8));self.view.fit_to_rect([x,y,x+w,y+h],margin_ratio=.18)
     def set_color(self,c):
         self.color=QColor(c);self.hex.setText(self.color.name());
@@ -182,21 +197,43 @@ class SolidPaintDialog(ReviewDialog):
             self.hex.setText(self.color.name());self.status.setText('颜色格式为 #RRGGBB，已保留之前颜色');return
         self.set_color(c.name())
     def set_manual_unlock(self,on):
-        # Explicit opt-in for ambiguous flattened Direct/legacy write footprints.
-        # Never unlock exact glyph support or change automatic evidence.
-        self.manual_limit=self.scope & ~(self.exact_protected if on else self.protected)
+        # Explicit opt-in to paint over recorded exact glyph support.
+        # Automatic evidence is never unlocked by this.
+        self.manual_limit=self.scope.copy() if on else self.scope & ~self.exact_protected
+        self._locked_total=int((self.scope & ~self.manual_limit).sum())
+        self.view.mask_limit=self.manual_limit
         self.point.setChecked(False)
         self.clear_mask()
-        if on:self.status.setText('手工模式：粗合成范围已解锁，精确中文字形仍锁定。旧合成无法分层，请只涂旧日文并核对预览。')
+        if on:self.status.setText('手工模式：中文字形保护已解除，请只涂需要清理的像素并核对预览。')
     def manual_stroke_changed(self):
-        if not self.point.isChecked():
-            self.manual_evidence |= (self.view.mask>0)&self.manual_limit
-            self.manual_evidence &= self.view.mask>0
+        # Incremental: only the stroke's dirty rect is touched per mouse
+        # event.  Full-page boolean ops here were the brush lag.
+        dirty=getattr(self.view,'last_dirty_bbox',None)
+        if dirty:
+            h,w=self.scope.shape
+            x0,y0,x1,y1=[int(v) for v in dirty]
+            x0,y0=max(0,x0),max(0,y0); x1,y1=min(w,x1),min(h,y1)
+            if x1>x0 and y1>y0:
+                if not self.point.isChecked():
+                    m=self.view.mask[y0:y1,x0:x1]>0
+                    self.manual_evidence[y0:y1,x0:x1] |= m & self.manual_limit[y0:y1,x0:x1]
+                    self.manual_evidence[y0:y1,x0:x1] &= m
+                if not self.unlock.isChecked() and np.any(self.exact_protected[y0:y1,x0:x1] & self.scope[y0:y1,x0:x1]):
+                    if not self._exact_hit:self._exact_shown=False
+                    self._exact_hit=True
+                if self._dirty is None:self._dirty=[x0,y0,x1,y1]
+                else:
+                    d=self._dirty
+                    self._dirty=[min(d[0],x0),min(d[1],y0),max(d[2],x1),max(d[3],y1)]
         self.timer.start()
     def toggle_mask(self,on):
         self._overlay=on;self.refresh()
     def set_point_mode(self,on):
         self.view.point_mode=on
+        # Point-pick is a click tool, not a brush: hide the brush ring so
+        # the cursor never promises a stroke that will not happen.
+        self.view.brush_cursor_enabled=not on
+        self.view._update_brush_cursor()
         self.refresh()
         if on:self.status.setText('自动点选：点击原日文黑芯；识别失败可取消勾选，直接手动涂抹。')
     def point_ink(self,x,y,erase):
@@ -213,8 +250,10 @@ class SolidPaintDialog(ReviewDialog):
         if not self.fill.isEnabled():return
         self.view.mask[self.visible_target & self.evidence]=255;self.view._refresh_overlay();self.refresh()
     def clear_mask(self):
-        self.view.mask.fill(0);self.manual_evidence.fill(False);self.view._refresh_overlay();self.refresh()
+        self.view.mask.fill(0);self.manual_evidence.fill(False);self._dirty=None;self._exact_hit=False;self._exact_shown=False;self.view._refresh_overlay();self.refresh()
     def auto_clean(self):
+        if self.whole_page:
+            self.status.setText('自动白底清理需要先框选单个气泡；整页模式请直接手动涂抹或自动点选旧字。');return
         try:
             m=white_cleanup_mask(self.target,self.before,self.scope,protected=self.protected)
             if not m.any():raise ValueError('当前授权区已经是白底，没有需要清理的像素')
@@ -222,29 +261,61 @@ class SolidPaintDialog(ReviewDialog):
         except ValueError as exc:self.status.setText(str(exc)+'；取消自动点选，直接手动画笔。')
     def refresh(self):
         if not isValid(self) or self._review_finished:return
-        self.timer.stop()
+        self.timer.stop(); dirty=self._dirty; self._dirty=None
         self.view.mask_limit=self.manual_limit
-        self.view.mask[~self.manual_limit]=0
+        # All compositing/counting happens on the selection crop, never
+        # the full page: a 1439x2048 page refresh used to cost ~90ms and
+        # fired during strokes, freezing the brush.  Whole-page scope
+        # crops to the painted mask bbox (union dirty rect) instead.
+        if self.whole_page and not self.show_target.isChecked() and not self.show_locked.isChecked():
+            bx,by,bw,bh=cv2.boundingRect(self.view.mask)
+            boxes=[[bx,by,bx+bw,by+bh]] if bw and bh else []
+            if dirty:boxes.append(list(dirty))
+            if boxes:
+                x0=min(b[0] for b in boxes);y0=min(b[1] for b in boxes)
+                x1=max(b[2] for b in boxes);y1=max(b[3] for b in boxes)
+                x0=max(0,x0-2);y0=max(0,y0-2)
+                x1=min(self.scope.shape[1],x1+2);y1=min(self.scope.shape[0],y1+2)
+            else:
+                x0,y0,x1,y1=0,0,1,1
+        else:
+            x0,y0,x1,y1=self.scope_box
+        mask_crop=self.view.mask[y0:y1,x0:x1]
+        limit_crop=self.manual_limit[y0:y1,x0:x1]
+        mask_crop[~limit_crop]=0
         # A brush stroke is itself user evidence; no automatic threshold is needed.
-        self.manual_evidence &= self.view.mask>0
-        self.view.mask[~(self.manual_evidence | (self.visible_target & self.evidence))]=0
+        self.manual_evidence[y0:y1,x0:x1] &= mask_crop>0
+        allowed=self.manual_evidence[y0:y1,x0:x1] | (self.visible_target[y0:y1,x0:x1] & self.evidence[y0:y1,x0:x1])
+        mask_crop[~allowed]=0
         self.swatch.setStyleSheet('background:'+self.color.name()+';color:'+('#000000' if self.color.lightness()>127 else '#ffffff')+';border:1px solid #888;')
-        mask=self.view.mask>0;bgr=(self.color.blue(),self.color.green(),self.color.red());out=self.before.copy();out[mask]=bgr
-        display=self.target.copy() if self.show_target.isChecked() else out.copy()
+        mask=mask_crop>0;bgr=(self.color.blue(),self.color.green(),self.color.red())
+        before_crop=self.before[y0:y1,x0:x1]
+        out=before_crop.copy();out[mask]=bgr
+        display=self.target[y0:y1,x0:x1].copy() if self.show_target.isChecked() else out
         if self.show_locked.isChecked():
-            locked=self.scope & ~self.manual_limit
+            locked=self.scope[y0:y1,x0:x1] & ~limit_crop
             display[locked]=((display[locked].astype(np.uint16)+np.array([60,80,255],np.uint16))//2).astype(np.uint8)
-        self.view.set_preview_image(display)
+        self.view.set_preview_crop(display,[x0,y0,x1,y1])
         for item in self.view._overlay_tiles.values():item.setVisible(self._overlay or self.show_target.isChecked())
-        changed=mask&np.any(out!=self.before,axis=2);n=int(changed.sum());self.save.setEnabled(n>0 and not self.show_target.isChecked())
-        locked=int((self.scope&~self.manual_limit).sum());mode='自动点选' if self.point.isChecked() else '手动清理'
-        self.status.setText(f'{mode}：实际修改 {n:,} 像素 · 保护区 {locked:,} 像素（不可覆盖） · 当前颜色 {self.color.name()}' if n else f'{mode}：左键圈画旧日文，右键减笔；保护区 {locked:,} 像素。可先显示日文母版核对。')
+        changed=mask&np.any(out!=before_crop,axis=2);n=int(changed.sum());self.save.setEnabled(n>0 and not self.show_target.isChecked())
+        locked=self._locked_total if self.whole_page else int((self.scope[y0:y1,x0:x1]&~limit_crop).sum());mode='自动点选' if self.point.isChecked() else '手动清理'
+        self.status.setText(f'{mode}：实际修改 {n:,} 像素 · 中文字形保护 {locked:,} 像素（不可覆盖） · 当前颜色 {self.color.name()}' if n else f'{mode}：左键圈画旧日文，右键减笔；中文字形保护 {locked:,} 像素。可先显示日文母版核对。')
+        if self._exact_hit and not self.unlock.isChecked():
+            self.status.setText(self.status.text()+' · 笔触碰到中文字形保护区，该部分未写入；确需覆盖请勾选解除保护。')
+            if not self._exact_shown:
+                self._exact_shown=True
+                if not self.show_locked.isChecked():self.show_locked.setChecked(True)
         if self.show_target.isChecked():self.status.setText(self.status.text()+' · 母版参照模式，取消勾选查看合成预览后保存。')
-        if not self.manual_limit.any():self.status.setText('本区粗合成范围锁定；可勾选手动解除粗范围保护，再按旧日文精确涂抹。' if np.any(self.scope & self.protected & ~self.exact_protected) else '本区全部为精确中文字形保护区；请调整授权范围。')
-        elif self.unlock.isChecked():self.status.setText(self.status.text()+' · 粗范围已解锁：仅人工圈画，不能保证旧合成可分层。')
+        if not self.whole_page and not self.manual_limit[y0:y1,x0:x1].any():self.status.setText('本区全部为精确中文字形保护区；请调整授权范围或勾选解除保护。')
+        elif self.unlock.isChecked():self.status.setText(self.status.text()+' · 字形保护已解除：仅人工圈画。')
     def accept(self):
         if self._review_finished or self.show_target.isChecked():return
-        self.refresh();mask=(self.view.mask>0)&self.manual_limit&(self.manual_evidence|(self.visible_target&self.evidence));bgr=(self.color.blue(),self.color.green(),self.color.red());changed=mask&np.any(self.before!=np.array(bgr,np.uint8),axis=2)
+        self.refresh()
+        bx,by,bw,bh=cv2.boundingRect(self.view.mask)
+        x0,y0,x1,y1=(bx,by,bx+bw,by+bh) if bw and bh else self.scope_box
+        mask=np.zeros_like(self.scope)
+        mask[y0:y1,x0:x1]=(self.view.mask[y0:y1,x0:x1]>0)&self.manual_limit[y0:y1,x0:x1]&(self.manual_evidence[y0:y1,x0:x1]|(self.visible_target[y0:y1,x0:x1]&self.evidence[y0:y1,x0:x1]))
+        bgr=(self.color.blue(),self.color.green(),self.color.red());changed=mask&np.any(self.before!=np.array(bgr,np.uint8),axis=2)
         if not changed.any():return
         self.action={'mask':changed,'color':bgr,'color_hex':self.color.name(),'target_evidence':self.evidence.copy(),'manual_evidence':self.manual_evidence.copy(),'manual_unlock_coarse':self.unlock.isChecked()};self.done(QDialog.DialogCode.Accepted)
     def done(self,result):
@@ -260,9 +331,17 @@ def prepare_solid_patch(before,action,spec,*,target,protected=None,exact_protect
     allowed=visible_target_mask(target,before,scope,protected)
     manual=np.asarray(action.get('manual_evidence',np.zeros_like(scope)),bool)
     unlock=bool(action.get('manual_unlock_coarse',False))
-    if unlock and exact_protected is None:raise ValueError('缺少精确保护蒙版，不能解除粗保护')
-    manual_protection=exact_protected if unlock else protected
-    manual_limit=scope if manual_protection is None else scope & ~np.asarray(manual_protection,bool)
+    # Manual strokes are explicit user evidence: only exact glyph support
+    # gates them (coarse composite footprint gates automatic evidence via
+    # ``allowed`` above).  Unlock removes even the exact gate.
+    if unlock:
+        manual_limit=scope.copy()
+    elif exact_protected is not None:
+        manual_limit=scope & ~np.asarray(exact_protected,bool)
+    elif protected is not None:
+        manual_limit=scope & ~np.asarray(protected,bool)
+    else:
+        manual_limit=scope.copy()
     if m.shape!=scope.shape or evidence.shape!=scope.shape or manual.shape!=scope.shape or np.any(m&~((allowed&evidence)|(manual&manual_limit))) or not m.any():
         raise ValueError('纯色蒙版触及非日文层或已编辑区域，拒绝提交')
     x,y,w,h=cv2.boundingRect(m.astype(np.uint8));box=[x,y,x+w,y+h];local=m[y:y+h,x:x+w].astype(np.uint8)*255

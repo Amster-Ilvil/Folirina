@@ -480,6 +480,56 @@ def coalesce_redundant_sfx(owners, allocation, alpha, regions, edits, *, locked=
     return aliases
 
 
+def coalesce_duplicate_text_sfx(owners, allocation, alpha, regions, edits, *, locked=()):
+    """Merge a same-box tight_text + tight_sfx duplicate pair, SFX wins.
+
+    The detector sometimes reports one outlined SFX glyph group as both
+    text and SFX with (nearly) the same box.  Whichever row happened to
+    own the ink then decided the style path, so one route left old
+    strokes showing through and another filled the glyph solid.  Merge
+    the ink ownership into the SFX row and alias the text row to it;
+    explicit style fields from either row survive, SFX winning ties.
+    Returns ``(aliases, merged_edits)``.
+    """
+    locked=set(locked)
+    rows=[]
+    for r in regions:
+        key=r['id']; i=allocation.get(key); e=edits.get(key,{})
+        if (i is None or i in locked or r.get('focus_review')
+                or r.get('export_kind') not in ('tight_text','tight_sfx')
+                or r.get('export_outline') or _manual(e)
+                or e.get('split_ink_mask') is not None or e.get('whole_area')
+                or e.get('direct_excluded') or e.get('no_paste')):
+            continue
+        shape=_scope(r,e)
+        if shape is None:continue
+        rows.append((key,i,_box(shape),r,e))
+    def area(b):
+        return int(np.prod(np.maximum(0,b[2:]-b[:2])))
+    aliases={}; merged={}
+    style_fields=('ink_fill','ink_hollow_lock','ink_face','ink_palette','white_outline_px','sfx_backing','connected_backing','connected_backing_px')
+    for sfx_key,sfx_i,sfx_box,sfx_r,sfx_e in rows:
+        if sfx_r.get('export_kind')!='tight_sfx' or sfx_key in aliases:
+            continue
+        for key,i,box,r,e in rows:
+            if (key==sfx_key or key in aliases or r.get('export_kind')!='tight_text'):
+                continue
+            overlap=area(np.r_[np.maximum(sfx_box[:2],box[:2]),np.minimum(sfx_box[2:],box[2:])])
+            if not overlap or overlap<.85*min(area(sfx_box),area(box)):
+                continue
+            if min(area(sfx_box),area(box))<.60*max(area(sfx_box),area(box)):
+                continue
+            owners[owners==i]=sfx_i
+            aliases[key]=sfx_key
+            combined=dict(sfx_e)
+            for field in style_fields:
+                if field not in combined and field in e:
+                    combined[field]=e[field]
+            if combined!=sfx_e:
+                merged[sfx_key]=combined
+    return aliases,merged
+
+
 def redundant_empty_outline_aliases(owners,allocation,alpha,faces,groups,regions,edits,aliases):
     """Resolve only a truly empty broad SFX shell to one outlined child.
 

@@ -4,9 +4,9 @@ from __future__ import annotations
 
 This route intentionally does *not* reuse Direct Patch, Mask Transfer, inpaint,
 or lettering. SOURCE is warped once into TARGET coordinates and used only as the
-opaque lower layer. Bubble/container detection runs only on TARGET. The TARGET
-RGBA layer then receives transparent holes so the aligned Chinese pixels show
-through when composited underneath.
+opaque lower layer. The default cn_glyph_only policy detects SOURCE glyph masks
+and opens only those shapes in the TARGET RGBA layer. Explicit legacy policies
+retain their TARGET bubble/container detection and original reveal behaviour.
 """
 
 from dataclasses import dataclass, field
@@ -2968,6 +2968,167 @@ def _refine_suspicious_white_candidates(
     return out, audit
 
 
+def _build_cn_glyph_only_plan(
+    source: np.ndarray,
+    target: np.ndarray,
+    registration: RegistrationResult,
+    cfg: TransparentBubbleRevealConfig,
+    *,
+    bubble_config: BubbleConfig | None,
+    stage_cache=None,
+    cache_stats: dict[str, Any] | None = None,
+    source_path: str | None = None,
+    cache_enabled: bool = True,
+) -> TransparentBubblePlan:
+    """SOURCE Chinese glyph segmentation -> holes in Japanese *top* layer.
+
+    No TARGET text detector, TARGET clear mask, background reconstruction,
+    inpainting, or rendering is allowed here.  This remains useful if the user
+    removed all Japanese lettering with LaMa before invoking Transparent.
+    """
+    aligned = warp_source_to_target(source, registration)
+    valid = _valid_warp_mask(source, registration)
+    clear = np.zeros(target.shape[:2], np.uint8)
+    gate_ok, gate_reason = _registration_gate(registration, cfg)
+    diag: dict[str, Any] = {
+        "glyph_reveal_only": True,
+        "source_detector_used": True,
+        "target_only_detection": False,
+        "preclean_jp_with_lama_allowed": True,
+        "registration_gate": gate_reason,
+        "registration_confidence": float(registration.confidence),
+        "reprojection_error": float(registration.reprojection_error),
+        "inlier_ratio": float(registration.inlier_ratio),
+        "clear_mode": "cn_glyph_only",
+    }
+    if not gate_ok:
+        return TransparentBubblePlan(False, f"rejected_registration:{gate_reason}", aligned, valid, clear, [], diag, "REJECT")
+    try:
+        evidence = collect_koharu_layout_evidence_cached(
+            source, bubble_config, role="source", image_path=source_path,
+            cache=stage_cache, cache_enabled=cache_enabled,
+            stats=cache_stats, allow_missing=True,
+        )
+    except Exception as exc:
+        diag["source_layout_error"] = str(exc)
+        return TransparentBubblePlan(False, "source_layout_error", aligned, valid, clear, [], diag, "REJECT")
+    if not bool(getattr(evidence, "available", False)):
+        diag["source_layout"] = dict(getattr(evidence, "diagnostics", {}) or {})
+        return TransparentBubblePlan(False, "source_layout_unavailable", aligned, valid, clear, [], diag, "REJECT")
+
+    rows: list[TransparentBubbleRegion] = []
+    h, w = target.shape[:2]
+    min_conf = max(0.30, float(cfg.min_bubble_confidence))
+    page_area = max(1, h*w)
+    invalid_components = 0
+    skipped_sparse_sfx = 0
+    seen = 0
+    for i, item in enumerate(evidence.items):
+        label = str(item.label or "").lower()
+        if label not in {"text", "sfx", "onomatopoeia"} or float(item.confidence) < min_conf:
+            continue
+        seen += 1
+        # The foreground mask is the Koharu segmentation of Chinese ink and
+        # outline.  A bounding rectangle is NEVER promoted to a clear region.
+        # No foreground segmentation means no trustworthy ink contour.  In
+        # particular, layout_evidence may substitute a rectangle/polygon when
+        # an upstream detector supplied geometry only: NEVER reveal that area.
+        if not bool((getattr(item, "meta", None) or {}).get("foreground_mask")):
+            invalid_components += 1
+            continue
+        raw = getattr(item, "mask", None)
+        if not isinstance(raw, np.ndarray) or raw.shape != source.shape[:2]:
+            invalid_components += 1
+            continue
+        segment = (raw > 0).astype(np.uint8) * 255
+        ink_px = cv2.countNonZero(segment)
+        if ink_px < 3:
+            invalid_components += 1
+            continue
+        if label in {"sfx", "onomatopoeia"}:
+            # On the 2026-11-09 test pair Koharu mislabeled a black diagonal
+            # panel/bubble border as SFX (7% filled bbox). The actual Chinese
+            # exclamation SFX occupies 42.7%. Fail closed on sparse SFX geometry.
+            x0, y0, x1, y1 = map(int, item.box)
+            bbox_pixels = max(1, (x1-x0)*(y1-y0))
+            if ink_px / bbox_pixels < 0.12:
+                skipped_sparse_sfx += 1
+                continue
+        warped = cv2.warpPerspective(
+            segment, registration.matrix, (w, h), flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT, borderValue=0,
+        )
+        warped[valid == 0] = 0
+        if cv2.countNonZero(warped) < 3:
+            continue
+        clear = cv2.max(clear, warped)
+        x, y, bw, bh = cv2.boundingRect((warped > 0).astype(np.uint8))
+        src_poly = np.asarray(item.polygon, dtype=np.float32).reshape(1, -1, 2)
+        target_poly = cv2.perspectiveTransform(src_poly, registration.matrix).reshape(-1, 2)
+        rows.append(TransparentBubbleRegion(
+            id=f"cn-glyph-{i:03d}", target_bbox=(x,y,x+bw,y+bh),
+            polygon=[(float(a),float(b)) for a,b in target_poly],
+            clear_mask=warped, confidence=float(item.confidence),
+            backend="koharu_source_"+label, triage="SAFE", reason="source_glyph_segmentation",
+            applied=True, clear_mode="cn_glyph_only", text_bbox=(x,y,x+bw,y+bh),
+        ))
+    pixels = cv2.countNonZero(clear)
+    area_ratio = pixels / page_area
+    diag.update({
+        "source_glyph_candidates": seen,
+        "source_glyph_regions": len(rows),
+        "invalid_source_masks": invalid_components,
+        "skipped_sparse_sfx_ambiguous_artwork": skipped_sparse_sfx,
+        "clear_pixels": int(pixels),
+        "clear_area_ratio": float(area_ratio),
+        "source_layout_variant": (getattr(evidence, "diagnostics", {}) or {}).get("model_variant"),
+        "source_network_shape": (getattr(evidence, "diagnostics", {}) or {}).get("network_shape"),
+        "source_masks_only": True,
+    })
+    if area_ratio > float(cfg.max_clear_area_ratio):
+        return TransparentBubblePlan(False, "source_glyph_area_cap", aligned, valid,
+                                    np.zeros_like(clear), [], diag, "REVIEW")
+    if not rows:
+        return TransparentBubblePlan(False, "no_source_glyph_masks", aligned, valid,
+                                    np.zeros_like(clear), [], diag, "REVIEW")
+    # A skipped ambiguous mask is surfaced for review rather than silently
+    # accepted as a fully covered translation.
+    triage = "REVIEW" if skipped_sparse_sfx or invalid_components else "SAFE"
+    return TransparentBubblePlan(True, "ok", aligned, valid, clear, rows, diag, triage)
+
+
+def _execute_cn_glyph_only(plan: TransparentBubblePlan, target: np.ndarray) -> TransparentBubbleResult:
+    """Actual alpha hole, not a painted-in Chinese patch or a black rectangle."""
+    top = cv2.cvtColor(target, cv2.COLOR_BGR2RGBA)
+    if not plan.accepted:
+        return TransparentBubbleResult(
+            target.copy(), top.copy(), top, plan.aligned_source.copy(),
+            np.zeros(target.shape[:2], np.uint8), plan,
+            {**plan.diagnostics, "effective_clear_pixels": 0, "pixel_contract": "cn_glyph_only"},
+        )
+    opacity = plan.clear_mask.copy()
+    opacity[plan.valid_mask == 0] = 0
+    top[..., 3] = 255-opacity
+    lower = cv2.cvtColor(plan.aligned_source, cv2.COLOR_BGR2RGBA)
+    final = cv2.cvtColor(alpha_over(top, lower), cv2.COLOR_RGBA2BGR)
+    hard = ((opacity > 0).astype(np.uint8) * 255)
+    # Exact invariant: all pixels outside the SOURCE glyph alpha are JP originals.
+    assert np.array_equal(final[opacity == 0], target[opacity == 0])
+    return TransparentBubbleResult(
+        image_rgb=final, image_rgba=top.copy(), jp_layer_rgba=top,
+        cn_layer_rgb=plan.aligned_source.copy(), clear_mask=hard, plan=plan,
+        diagnostics={
+            **plan.diagnostics, "applied_region_count": len(plan.applied_regions),
+            "effective_clear_pixels": int(cv2.countNonZero(hard)),
+            "full_bubble_region_count": 0,
+            "source_glyph_alpha_only": True,
+            "source_paper_or_background_revealed": False,
+            "japanese_cleanup_performed": False,
+            "pixel_contract": "aligned_cn_glyph_alpha_holes_on_jp_top",
+        },
+    )
+
+
 def build_transparent_bubble_plan(
     source: np.ndarray,
     target: np.ndarray,
@@ -2983,6 +3144,16 @@ def build_transparent_bubble_plan(
     target_text_ocr: Any | None = None,
     semantic_config: Any | None = None,
 ) -> TransparentBubblePlan:
+    # Historical configuration/API arguments are accepted, but no non-MTU
+    # automatic renderer may instantiate or invoke a recognition backend.
+    cfg = cfg.model_copy(update={"target_text_presence_ocr_enabled": False})
+    target_text_ocr = None
+    if str(cfg.clear_mode or "").strip().lower() == "cn_glyph_only":
+        return _build_cn_glyph_only_plan(
+            source, target, registration, cfg, bubble_config=bubble_config,
+            stage_cache=stage_cache, cache_stats=cache_stats,
+            source_path=source_path, cache_enabled=cache_enabled,
+        )
     aligned = warp_source_to_target(source, registration)
     valid = _valid_warp_mask(source, registration)
     clear = np.zeros(target.shape[:2], dtype=np.uint8)
@@ -4457,6 +4628,18 @@ def execute_transparent_bubble(
     - ``full_bubble`` truly clears/reveals the full bubble interior again.
     - ``text_only`` keeps the safer text-mask behaviour for coloured/open art.
     """
+    if plan.accepted:
+        # Both transparent variants consume the same persisted registration
+        # contract.  Validate *before* the cn_glyph_only early return so a
+        # damaged/stale cache cannot bypass the canvas-size check.
+        if plan.aligned_source.shape != target.shape:
+            raise ValueError("transparent aligned_source shape does not match TARGET; rebuild registration")
+        if plan.valid_mask.shape != target.shape[:2]:
+            raise ValueError("transparent valid_mask shape does not match TARGET; rebuild registration")
+        if plan.clear_mask.shape != target.shape[:2]:
+            raise ValueError("transparent clear_mask shape does not match TARGET")
+    if str(cfg.clear_mode or "").strip().lower() == "cn_glyph_only":
+        return _execute_cn_glyph_only(plan, target)
     if not plan.accepted:
         jp_rgba = cv2.cvtColor(target, cv2.COLOR_BGR2RGBA)
         return TransparentBubbleResult(
@@ -4466,8 +4649,8 @@ def execute_transparent_bubble(
         )
 
     aligned = plan.aligned_source
-    if aligned.shape[:2] != target.shape[:2]:
-        aligned = cv2.resize(aligned, (target.shape[1], target.shape[0]), interpolation=cv2.INTER_LINEAR)
+    # Never resize an already-registered image: the canvas was validated above.
+    valid_support = plan.valid_mask > 0
 
     cross_rendition_guard, cross_rendition_diag = _cross_rendition_text_only_guard(aligned, target, cfg)
     final = target.copy()
@@ -4487,7 +4670,9 @@ def execute_transparent_bubble(
     requested_clear = np.zeros(target.shape[:2], np.uint8)
 
     for region in plan.applied_regions:
-        region_mask = region.clear_mask > 0
+        if region.clear_mask.shape != target.shape[:2]:
+            raise ValueError("transparent region clear_mask shape does not match TARGET")
+        region_mask = (region.clear_mask > 0) & valid_support
         if not np.any(region_mask):
             continue
         requested_clear[region_mask] = 255
@@ -4662,11 +4847,42 @@ def execute_transparent_bubble(
     )
     final = white.image
     cn_layer = aligned.copy()
-    white_use = white.clear_mask > 0
-    cn_layer[white_use] = final[white_use]
+    white_use = (white.clear_mask > 0) & valid_support
     alpha[white_use] = 0
     page_clear[white_use] = 255
-    jp_rgba = cv2.cvtColor(target, cv2.COLOR_BGR2RGBA)
+    strict_clipped = 0
+    if bool(getattr(cfg, "strict_reveal_region_clip", False)):
+        # Explicit user-selected regions can demand a pixel-tight write fence.
+        # Detectors may legitimately complete text outside their provisional
+        # masks, so this gate is opt-in and disabled for established projects.
+        pad = max(0, min(32, int(getattr(cfg, "strict_reveal_region_pad_px", 2))))
+        allowed = requested_clear.copy()
+        if pad > 0:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1, 2 * pad + 1))
+            allowed = cv2.dilate(allowed, kernel)
+        allowed_bool = (allowed > 0) & valid_support
+        outside = ~allowed_bool
+        strict_clipped = int(np.count_nonzero(np.any(final != target, axis=2) & outside))
+        final[outside] = target[outside]
+        alpha[outside] = 255
+        page_clear[outside] = 0
+        cn_layer[outside] = target[outside]
+    # Text-only and white-container helpers can enlarge an envelope.  The
+    # registered SOURCE support remains the absolute page-level boundary.
+    invalid_changed = int(np.count_nonzero(np.any(final != target, axis=2) & ~valid_support))
+    final[~valid_support] = target[~valid_support]
+    alpha[~valid_support] = 255
+    page_clear[~valid_support] = 0
+    cn_layer[~valid_support] = target[~valid_support]
+    # Legacy text/full-bubble renderers use binary holes.  Their committed
+    # colour may be reconstructed paper or an antialiased glyph, not raw SOURCE.
+    # Store that exact colour on the visible layer.  This also retains a
+    # target-only paper repair on the opaque JP layer without punching a hole.
+    holes = cv2.bitwise_not(alpha)
+    cv2.copyTo(final, holes, cn_layer)
+    jp_colour = final.copy()
+    cv2.copyTo(target, holes, jp_colour)  # Preserve original JP RGB under holes.
+    jp_rgba = cv2.cvtColor(jp_colour, cv2.COLOR_BGR2RGBA)
     jp_rgba[..., 3] = alpha
 
     diagnostics = {
@@ -4675,6 +4891,11 @@ def execute_transparent_bubble(
         "clear_pixels": int(np.count_nonzero(page_clear)),
         "requested_clear_pixels": int(np.count_nonzero(requested_clear)),
         "effective_clear_pixels": int(np.count_nonzero(page_clear)),
+        "warp_invalid_changes_rolled_back": invalid_changed,
+        "warp_support_enforced": True,
+        "strict_region_clip_enabled": bool(getattr(cfg, "strict_reveal_region_clip", False)),
+        "strict_region_clipped_pixels": strict_clipped,
+        "strict_region_clip_requires_review": strict_clipped > 0,
         "full_reveal_pixels": int(total_reveal_pixels),
         "jp_clear_pixels": int(total_jp_clear_pixels),
         "cn_ink_pixels": int(total_cn_ink_pixels),

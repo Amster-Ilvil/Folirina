@@ -38,6 +38,7 @@ REGION_MODES = {
     "region_ocr",
     "region_brush_reveal",
     "region_lama_repair",
+    "region_move_scale",
 }
 
 
@@ -595,7 +596,7 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
     # Brush reveal commits are sparse exact-preview patches.  They deliberately
     # do not require a rectangle selection: the painted alpha itself is the
     # authority mask and may span arbitrary disconnected parts of the page.
-    if mode in {"region_brush_reveal", "region_lama_repair"}:
+    if mode in {"region_brush_reveal", "region_lama_repair", "region_move_scale"}:
         root = Path(page_dir) if page_dir is not None else None
         name = str(row.get("reveal_patch_file") or "").strip()
         box = [int(v) for v in list(row.get("reveal_patch_bbox") or row.get("target_bbox") or [])]
@@ -637,7 +638,10 @@ def apply_region_action(current: np.ndarray, target: np.ndarray, source: np.ndar
             "success": True,
             "mode": mode,
             "region_composite": True,
-            "brush_reveal": True,
+            "brush_reveal": mode == "region_brush_reveal",
+            "move_scale": mode == "region_move_scale",
+            "move_offset": list(row.get("move_offset") or []),
+            "move_scale_pct": int(row.get("move_scale_pct", 100) or 100),
             "target_bbox": [x0,y0,x1,y1],
             "write_pixels": int(cv2.countNonZero(alpha)),
             "authority_pixels": int(cv2.countNonZero(alpha)),

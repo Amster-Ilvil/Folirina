@@ -83,11 +83,11 @@ class PipelineWorker(QThread):
         text = str(message or stage or "正在处理")
         if self.fresh_reprocess:
             if stage == "registration":
-                text = "正在复用本页已保存的配准结果"
+                text = "正在读取或重新计算本页配准"
             elif stage in {"layout", "bubbles", "detection"}:
-                text = "正在复用本页已保存的文字与布局检测结果"
+                text = "正在读取或补算本页文字与布局检测"
             elif stage in {"ocr", "recognition"}:
-                text = "正在复用本页已保存的文字识别结果"
+                text = "正在读取或补算本页文字识别"
         self.progress.emit(int(percent), 100, label, text, False)
 
     def run(self):
@@ -169,7 +169,7 @@ class PipelineWorker(QThread):
                     project.meta["delivery_export"] = as_dict(saved.get("meta")).get("delivery_export", delivery)
             if self.fresh_reprocess:
                 project.meta["fresh_reprocess"] = True
-                project.meta["reused_registration_and_detection"] = True
+                project.meta["reuse_or_recompute_registration_and_detection"] = True
                 project.meta["reprocess_backup"] = self._fresh_backup
                 save_json(page_root / "project.json", project.to_dict())
             self.done.emit(project, emitted_path)

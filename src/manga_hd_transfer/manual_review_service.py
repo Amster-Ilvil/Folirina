@@ -56,7 +56,7 @@ def _same_region_action_semantics(a: dict[str, Any], b: dict[str, Any]) -> bool:
     """
     ma = str(a.get("mode", "") or "").strip().lower()
     mb = str(b.get("mode", "") or "").strip().lower()
-    if ma != mb or not ma.startswith("region_") or ma == "region_brush_reveal":
+    if ma != mb or not ma.startswith("region_") or ma in {"region_brush_reveal", "region_move_scale"}:
         return False
     def stable(row: dict[str, Any]) -> tuple[Any, ...]:
         return tuple(repr(row.get(key, None)) for key in _REGION_SEMANTIC_KEYS)

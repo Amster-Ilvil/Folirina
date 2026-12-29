@@ -49,10 +49,6 @@ def assemble_page_project(
     direct_container_plan,
     use_paired_diff: bool,
     paired_diff,
-    target_driven_reletter_regions,
-    target_driven_reletter_diagnostics,
-    constrained_layout_units: int,
-    target_layout_hint_units: int,
     inpaint_result,
     mask_result,
     match_result,
@@ -96,26 +92,6 @@ def assemble_page_project(
             "review_mode_archive": dict(review_mode_archive),
             "auto_applied_match_ids": [f"{m.source_unit_id}->{m.target_unit_id}" for m in fallback_matches],
             "auto_applied_count": len(fallback_matches) + (mask_transfer.applied_count if mask_transfer is not None else 0),
-            "reletter_applied_count": len(fallback_matches),
-            "reletter": {
-                "requested": bool(mode == "reletter"),
-                "used": bool(mode == "reletter" and lettering),
-                "paired_geometry_used": bool(mode == "reletter" and use_paired_diff),
-                "paired_identity_binding_used": bool(mode == "reletter" and (getattr(match_result, "diagnostics", {}) or {}).get("route") == "paired_id_binding"),
-                "target_driven_regions_used": bool(mode == "reletter" and target_driven_reletter_regions),
-                "target_driven_region_diagnostics": dict(target_driven_reletter_diagnostics or {}) if mode == "reletter" else {},
-                "textbox_safe_region_used": int(constrained_layout_units) if mode == "reletter" else 0,
-                "target_layout_hint_units": int(target_layout_hint_units) if mode == "reletter" else 0,
-                "ocr_source_route": str(cache_stats.get("ocr_source", "")) if mode == "reletter" else "",
-                "ocr_target_route": str(cache_stats.get("ocr_target", "")) if mode == "reletter" else "",
-                "configured_font_path": str(config.lettering.font_path or "") if mode == "reletter" else "",
-                "layout_mode": str(getattr(config.lettering, "layout_mode", "smart_scaling")) if mode == "reletter" else "",
-                "resolved_font_path": str(next((x.font_path for x in lettering if getattr(x, "font_path", "")), "")) if mode == "reletter" else "",
-                "successful_regions": int(sum(1 for x in lettering if bool(getattr(x, "success", False)))) if mode == "reletter" else 0,
-                "failed_regions": int(sum(1 for x in lettering if not bool(getattr(x, "success", False)))) if mode == "reletter" else 0,
-                "failed_reasons": [str(getattr(x, "reason", "") or "unknown") for x in lettering if not bool(getattr(x, "success", False))] if mode == "reletter" else [],
-                "editable_regions": list(composition.reletter_editable_regions) if mode == "reletter" else [],
-            },
             "inpainting": {"method": inpaint_result.method, **inpaint_result.diagnostics},
             "mask_clipped_ratio": mask_result.clipped_ratio,
             "qa_summary": qa_summary(qa),
@@ -212,43 +188,6 @@ def assemble_page_project(
                 "manual_reletter_required": mask_manual_reletter if mode in {"auto", "mask_replace"} else [],
                 "review_regions": active_review_regions if (not direct_container_fast and mode in {"auto", "mask_replace"}) else [],
             },
-            "hybrid": {
-                "requested": bool(mode == "hybrid"),
-                "used": bool(mode == "hybrid" and mask_transfer is not None),
-                "contract": "hybrid_mask_first_then_ocr_reletter_fallback",
-                "mask_first": bool(mode == "hybrid" and getattr(config.hybrid, "mask_first", True)),
-                "mask_stage_applied_count": int(mask_transfer.applied_count if (mode == "hybrid" and mask_transfer is not None) else 0),
-                "mask_records": transfer_records_to_dict(active_records) if mode == "hybrid" else [],
-                "bubble_matches": [m.to_dict() for m in active_matches] if mode == "hybrid" else [],
-                "manual_reletter_required": mask_manual_reletter if mode == "hybrid" else [],
-                "reletter_fallback_requested_count": int(len(fallback_matches) if mode == "hybrid" else 0),
-                "reletter_fallback_success_count": int(sum(1 for x in lettering if bool(getattr(x, "success", False))) if mode == "hybrid" else 0),
-                "mask_incomplete_regions_eligible_for_ocr": int(sum(
-                    1 for r in active_records
-                    if mode == "hybrid"
-                    and bool(getattr(r, "applied", False))
-                    and str(getattr(r, "content_check", "") or "").startswith("checked")
-                    and not bool(getattr(r, "content_complete", False))
-                    and str(getattr(r, "reason", "") or "") not in {"source_text_region_clipped_at_page_edge", "source_open_text_clipped_at_page_edge"}
-                    and str(getattr(r, "review_reason", "") or "") not in {"source_text_region_clipped_at_page_edge", "source_open_text_clipped_at_page_edge"}
-                )),
-                "ocr_source_route": str(cache_stats.get("ocr_source", "")) if mode == "hybrid" else "",
-                "ocr_target_route": str(cache_stats.get("ocr_target", "")) if mode == "hybrid" else "",
-                "ocr_fallback_available": bool(mode == "hybrid" and source_blocks and target_blocks),
-                "ocr_fallback_status": (
-                    "used" if mode == "hybrid" and any(bool(getattr(x, "success", False)) for x in lettering)
-                    else "ready_no_fallback_needed" if mode == "hybrid" and source_blocks and target_blocks
-                    else "backend_unavailable_or_no_usable_text" if mode == "hybrid"
-                    else ""
-                ),
-                "admission": str(cache_stats.get("hybrid_admission", "")) if mode == "hybrid" else "",
-                "admission_method": str(cache_stats.get("hybrid_admission_method", "")) if mode == "hybrid" else "",
-                "integrity_blocked_regions": [
-                    row for row in mask_manual_reletter
-                    if str(row.get("reason") or "") in {"source_text_region_clipped_at_page_edge", "source_open_text_clipped_at_page_edge"}
-                ] if mode == "hybrid" else [],
-                "review_regions": active_review_regions if mode == "hybrid" else [],
-            },
         },
     )
 
@@ -270,7 +209,7 @@ def finalize_page_project(
     execution_violations = mode_execution_violations(
         mode,
         direct_used=bool(mode == "direct_patch" and mask_transfer is not None),
-        mask_used=bool(mask_transfer is not None and not direct_container_fast and mode in {"auto", "mask_replace", "hybrid"}),
+        mask_used=bool(mask_transfer is not None and not direct_container_fast and mode in {"auto", "mask_replace"}),
         reletter_used=bool(lettering),
     )
     cache_meta = (project.meta.get("cache") or {}) if isinstance(project.meta, dict) else {}
@@ -279,7 +218,7 @@ def finalize_page_project(
     isolation_violations = mode_artifact_violations(mode, page_root, selected_strategy=decision.strategy)
     ocr_execution = ocr_execution_summary(cache_meta)
     direct_used = bool(mode == "direct_patch" and mask_transfer is not None)
-    mask_used = bool(mask_transfer is not None and not direct_container_fast and mode in {"auto", "mask_replace", "hybrid"})
+    mask_used = bool(mask_transfer is not None and not direct_container_fast and mode in {"auto", "mask_replace"})
     project.meta["mode_execution"] = {
         "pass": not bool(all_execution_violations),
         "violations": all_execution_violations,
@@ -297,15 +236,7 @@ def finalize_page_project(
         "ocr_target_route": str(cache_meta.get("ocr_target", "")),
         "ocr": ocr_execution,
     }
-    if mode == "hybrid" and mask_used and bool(ocr_execution["route_entered"]) and not bool(ocr_execution["evidence_available"]):
-        project.meta["degraded"] = {
-            "enabled": True,
-            "reason": "hybrid_ocr_unavailable_mask_fallback",
-            "fallback": "mask_replace",
-            "ocr": ocr_execution,
-        }
-    else:
-        project.meta.pop("degraded", None)
+    project.meta.pop("degraded", None)
     project.meta["mode_isolation"] = {
         "pass": not bool(isolation_violations),
         "violations": list(isolation_violations),

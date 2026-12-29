@@ -1,7 +1,7 @@
 """Translate old outline-only presets into the current independent style policy."""
 from .roundtrip_ink_fill import validated_ink_fill
 
-LETTERING_STYLE_REVISION = 21
+LETTERING_STYLE_REVISION = 22
 
 
 def resolved_fill_mode(edit):

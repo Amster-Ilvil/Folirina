@@ -1,7 +1,7 @@
 from ..base import ModeContract, ModeSpec
 SPEC = ModeSpec(
     key="aligned_overlay_reveal", label="整页对齐挖孔显中文", config_root="aligned_overlay_reveal",
-    contract=ModeContract("aligned_overlay_reveal", aligned_reveal=True, may_use_presence_ocr=True, may_use_mask_pixels=True),
+    contract=ModeContract("aligned_overlay_reveal", aligned_reveal=True, may_use_mask_pixels=True),
     owned_artifacts=(
         "aligned_overlay_reveal.json", "aligned_overlay_reveal_layer.png",
         "aligned_overlay_reveal_mask.png", "aligned_overlay_reveal_hole_mask.png",

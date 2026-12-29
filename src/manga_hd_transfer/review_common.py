@@ -59,7 +59,11 @@ def _rect_mask(shape: tuple[int, int], bbox: list[int] | tuple[int, int, int, in
     x1 = max(0, min(shape[1], x1 - inset)); y1 = max(0, min(shape[0], y1 - inset))
     mask = np.zeros(shape, np.uint8)
     if x1 > x0 and y1 > y0:
-        cv2.rectangle(mask, (x0, y0), (x1, y1), 255, -1)
+        # Bboxes are half-open [x0, x1) x [y0, y1) everywhere else in the
+        # review code (mask[y0:y1, x0:x1]).  cv2.rectangle's second corner is
+        # inclusive, which made the inset asymmetric (2px left/top, 1px
+        # right/bottom) and added a stray 1px fringe; slice instead.
+        mask[y0:y1, x0:x1] = 255
     return mask
 
 def _clear_region_to_paper(rendered: np.ndarray, target: np.ndarray, mask: np.ndarray) -> np.ndarray:
@@ -93,7 +97,9 @@ def _polygon_mask(shape: tuple[int, int], polygon) -> np.ndarray:
         pts = np.asarray(polygon, dtype=np.float32).reshape(-1, 2)
     except Exception:
         return out
-    if pts.shape[0] < 3:
+    if pts.shape[0] < 3 or not np.isfinite(pts).all():
+        # NaN/Inf coordinates survive np.clip and rasterize as garbage
+        # pixels; a non-finite polygon is no evidence at all.
         return out
     pts[:, 0] = np.clip(pts[:, 0], 0, max(0, shape[1] - 1))
     pts[:, 1] = np.clip(pts[:, 1], 0, max(0, shape[0] - 1))

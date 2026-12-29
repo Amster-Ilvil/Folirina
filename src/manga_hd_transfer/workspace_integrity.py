@@ -27,12 +27,14 @@ _PAGE_IMAGE_NAMES = (
     "reletter_text_layer.png",
     "direct_patch_layer.png", "direct_patch_regions.png",
     "aligned_overlay_reveal_layer.png", "aligned_overlay_reveal_mask.png",
+    "mtu_inpainted.png", "mtu_erase_mask.png",
 )
 
 _JSON_NAMES = (
     "project.json", "qa.json", "run_receipt.json", "direct_patch.json", "mask_transfer.json",
     "hybrid_transfer.json", "reletter.json",
     "transparent_bubble_reveal.json", "aligned_overlay_reveal.json",
+    "mtu_replace.json",
 )
 
 # A passthrough/direct-reject page owns no transfer pixels.  These generic files
@@ -127,31 +129,28 @@ def validate_page_workspace(page_root: str | Path, project: Any, mode: str, *, s
     # actually used; blank/no-text pages remain valid passthrough results.
     direct_used = bool((meta.get("direct_patch") or {}).get("used"))
     mask_used = bool((meta.get("mask_replace") or {}).get("used"))
-    hybrid_meta = meta.get("hybrid") or {}
-    hybrid_used = bool(hybrid_meta.get("used"))
-    reletter_meta = meta.get("reletter") or {}
-    reletter_count = int(reletter_meta.get("successful_regions") or reletter_meta.get("applied_count") or 0)
-    if requested_mode == "reletter" and bool(reletter_meta.get("target_driven_regions_used")):
-        region_diag = reletter_meta.get("target_driven_region_diagnostics") or {}
-        recognized = int(region_diag.get("recognized_regions") or region_diag.get("region_count") or 0)
-        if recognized > 0 and reletter_count <= 0:
-            issues.append({
-                "code": "reletter_no_published_regions",
-                "recognized_regions": recognized,
-                "successful_regions": reletter_count,
-            })
-    hybrid_reletter_count = int(hybrid_meta.get("reletter_fallback_success_count") or 0)
     required: list[str] = []
+    if int((meta.get("mtu_replace") or {}).get("applied_count") or 0) > 0:
+        required.extend(["mtu_replace.json", "mtu_inpainted.png", "mtu_erase_mask.png"])
     if direct_used:
         required.append("direct_patch_layer.png")
+    if requested_mode == "direct_patch" and isinstance(meta.get("direct_layer_contract"), dict):
+        from .direct_layer_contract import validate_saved_direct_layers
+        check = validate_saved_direct_layers(root)
+        for detail in check["issues"]:
+            issues.append({"code": "direct_layer_integrity", "detail": detail})
     if mask_used:
         required.extend(["mask_transfer_layer.png", "mask_transfer_mask.png"])
-    if hybrid_used:
-        required.extend(["hybrid_transfer_layer.png", "hybrid_transfer_mask.png"])
-    if hybrid_reletter_count > 0:
-        required.append("hybrid_text_layer.png")
-    if reletter_count > 0:
-        required.append("reletter_text_layer.png")
+    # The aligned-overlay route exports a re-playable replacement layer.
+    # Check its actual bytes after persistence, not only the image dimensions.
+    # A no-effect/rejected page can still have a valid review workspace.
+    if requested_mode == "aligned_overlay_reveal" and (root / "aligned_overlay_reveal.json").exists():
+        from .modes.aligned_overlay_reveal.validator import validate_aligned_overlay_reveal
+        layer_validation = validate_aligned_overlay_reveal(root)
+        semantic_rejection = {"no_effect", "mode_not_used", "mode_not_accepted"}
+        for detail in layer_validation.get("issues", []):
+            if detail not in semantic_rejection or bool(layer_validation.get("meta_accepted")):
+                issues.append({"code": "aligned_layer_integrity", "detail": detail})
     for name in required:
         if not (root / name).exists():
             issues.append({"code": "missing_route_artifact", "path": name})

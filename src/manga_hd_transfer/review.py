@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import mimetypes
 import secrets
@@ -116,8 +117,24 @@ init().catch(e=>setStatus(e.message,false));
 
 
 def _is_loopback_host(host: str) -> bool:
+    """Strict loopback check: only ``localhost`` or a literal loopback IP.
+
+    Hostnames are never loopback, even ones starting with ``127.`` such as
+    ``127.evil.example.com`` (which DNS could resolve anywhere).  Parsing via
+    :mod:`ipaddress` accepts 127.0.0.0/8 and ::1 and rejects malformed
+    literals like ``127.999.999.999`` or the shorthand ``127.1``.
+    """
     value = str(host or "").strip().lower()
-    return value in {"127.0.0.1", "localhost", "::1"} or value.startswith("127.")
+    if value == "localhost":
+        return True
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    # Strip an IPv6 zone id (e.g. ::1%lo) before parsing.
+    value = value.split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
 
 
 def validate_review_bind(host: str, allow_remote: bool = False) -> None:

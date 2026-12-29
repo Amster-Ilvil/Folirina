@@ -48,7 +48,12 @@ def coalesce_styles(donor, footprint, active, edits, enabled):
             if x>=u or y>=v or (u-x)*(v-y)<.78*min(_rect(a),_rect(b)):
                 continue
             shared=(m[y-a[1]:v-a[1],x-a[0]:u-a[0]]&n[y-b[1]:v-b[1],x-b[0]:u-b[0]]).sum()
-            if shared<.965*min(m.sum(),n.sum()):
+            # A near-identical text/SFX duplicate pair may split the ink
+            # scope between the two rows; the box agreement itself is
+            # the evidence, so a lower shared-ink bar applies there.
+            kinds={eligible[k][4].get('export_kind'),eligible[z][4].get('export_kind')}
+            bar=.80 if kinds=={'tight_text','tight_sfx'} else .965
+            if shared<bar*min(m.sum(),n.sum()):
                 continue
             union=group[k]|group[z]
             # An explicit independent style on any pair is an instruction
@@ -60,7 +65,10 @@ def coalesce_styles(donor, footprint, active, edits, enabled):
     aliases={}; owners={}
     for k,g in group.items():
         if len(g)<2 or k!=min(g):continue
-        o=max(g,key=lambda j:(np.count_nonzero(eligible[j][1]),_rect(eligible[j][0]),j))
+        # SFX classification wins a duplicate pair so every route applies
+        # the same SFX backing/fill policy to the merged glyphs.
+        o=max(g,key=lambda j:(eligible[j][4].get('export_kind')=='tight_sfx',
+                              np.count_nonzero(eligible[j][1]),_rect(eligible[j][0]),j))
         merged=dict(edits.get(o,{}))
         for j in g:
             for field in appearance:

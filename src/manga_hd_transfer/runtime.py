@@ -367,14 +367,6 @@ def runtime_summary(preferred: str = "auto", *, probe_torch: bool = False) -> di
         "m6_runtime_plan": build_m6_runtime_plan(None, hw=hw).to_dict(),
     }
     try:
-        from .m6_runtime_plan import m6_ocr_backend_order
-        summary["m6_japanese_ocr"] = {
-            "order": list(m6_ocr_backend_order(config=None, japanese_vertical=True, hw=hw)),
-            "policy": "whole-page NDL → crop Hayai → crop 48px",
-        }
-    except Exception as exc:
-        summary["m6_japanese_ocr"] = {"order": [], "error": f"{type(exc).__name__}: {exc}"}
-    try:
         from .mlx_runtime import status as mlx_status
         summary["mlx"] = mlx_status()
     except Exception as exc:

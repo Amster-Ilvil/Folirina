@@ -38,7 +38,10 @@ def _normalise_bbox(raw: Any, w: int, h: int) -> list[int]:
         return []
     x0, x1 = sorted((max(0, min(w, x0)), max(0, min(w, x1))))
     y0, y1 = sorted((max(0, min(h, y0)), max(0, min(h, y1))))
-    return [x0, y0, x1, y1] if x1 - x0 >= 2 and y1 - y0 >= 2 else []
+    # A 1px-wide/high selection is a legitimate (if narrow) authority, the
+    # same semantics manual_raster.selection_mask already gives it; only a
+    # zero-area box is empty.
+    return [x0, y0, x1, y1] if x1 - x0 >= 1 and y1 - y0 >= 1 else []
 
 
 def bbox_from_mask(mask: np.ndarray) -> list[int]:
@@ -58,31 +61,58 @@ def bbox_from_mask(mask: np.ndarray) -> list[int]:
     return [int(x), int(y), int(x + w), int(y + h)]
 
 
+def _spec_polygons(data: dict[str, Any], w: int, h: int) -> list[list[tuple[int, int]]]:
+    """All component polygons of a multi-component spec, clamped to canvas."""
+    polygons: list[list[tuple[int, int]]] = []
+    for raw in as_list(data.get("polygons")):
+        points = [p for p in (_clamp_point(v, w, h) for v in as_list(raw)) if p is not None]
+        if points:
+            polygons.append(points)
+    return polygons
+
+
 def selection_bbox_from_spec(spec: dict[str, Any] | None, shape: tuple[int, int]) -> list[int]:
     """Compute a selection bbox from serialized geometry without raster scanning."""
     h, w = map(int, shape)
     data = as_dict(spec)
     kind = str(data.get("kind") or "rect").strip().lower()
-    raw_points = as_list(data.get("points"))
-    points = [p for p in (_clamp_point(v, w, h) for v in raw_points) if p is not None]
-    if kind in {"freehand", "smart"} and len(points) >= 3:
-        xs = [p[0] for p in points]; ys = [p[1] for p in points]
-        x0, y0, x1, y1 = min(xs), min(ys), max(xs) + 1, max(ys) + 1
-        return _normalise_bbox([x0, y0, x1, y1], w, h)
+    if kind in {"freehand", "smart"}:
+        polygons = _spec_polygons(data, w, h)
+        points = [p for polygon in polygons for p in polygon]
+        if not points:
+            raw_points = as_list(data.get("points"))
+            points = [p for p in (_clamp_point(v, w, h) for v in raw_points) if p is not None]
+        if points:
+            xs = [p[0] for p in points]; ys = [p[1] for p in points]
+            x0, y0, x1, y1 = min(xs), min(ys), max(xs) + 1, max(ys) + 1
+            return _normalise_bbox([x0, y0, x1, y1], w, h)
     return _normalise_bbox(data.get("bbox"), w, h)
 
 
-def _largest_contour_points(mask: np.ndarray, max_points: int = 180) -> list[list[int]]:
-    contours, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return []
-    contour = max(contours, key=cv2.contourArea)
+def _contour_points(contour: np.ndarray, max_points: int = 180) -> list[list[int]]:
     peri = max(1.0, cv2.arcLength(contour, True))
     approx = cv2.approxPolyDP(contour, max(0.7, peri * 0.0035), True).reshape(-1, 2)
     if len(approx) > max_points:
         step = max(1, int(np.ceil(len(approx) / max_points)))
         approx = approx[::step]
     return [[int(x), int(y)] for x, y in approx]
+
+
+def _largest_contour_points(mask: np.ndarray, max_points: int = 180) -> list[list[int]]:
+    contours, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return []
+    return _contour_points(max(contours, key=cv2.contourArea), max_points)
+
+
+def _all_contour_points(mask: np.ndarray) -> list[list[list[int]]]:
+    """One polygon per external contour, largest first; nothing is dropped."""
+    contours, _ = cv2.findContours((mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contours = sorted(contours, key=cv2.contourArea, reverse=True)
+    # Bound serialized size for pathological many-component masks while still
+    # keeping every component present.
+    per_contour = 180 if len(contours) <= 64 else max(12, 4096 // len(contours))
+    return [_contour_points(contour, per_contour) for contour in contours]
 
 
 def selection_mask_from_spec(
@@ -116,11 +146,26 @@ def selection_mask_from_spec(
     raw_points = as_list(data.get("points"))
     points = [p for p in (_clamp_point(v, w, h) for v in raw_points) if p is not None]
 
-    if kind in {"freehand", "smart"} and len(points) >= 3:
+    polygons = _spec_polygons(data, w, h) if kind in {"freehand", "smart"} else []
+    if polygons:
+        # Multi-component selection: paint every component polygon.  A 1- or
+        # 2-point polygon is a 1px-wide component (pixel / line), not noise.
+        for polygon in polygons:
+            if len(polygon) == 1:
+                mask[polygon[0][1], polygon[0][0]] = 255
+            elif len(polygon) == 2:
+                cv2.line(mask, polygon[0], polygon[1], 255, 1)
+            else:
+                cv2.fillPoly(mask, [np.asarray(polygon, np.int32)], 255)
+    elif kind in {"freehand", "smart"} and len(points) >= 3:
         cv2.fillPoly(mask, [np.asarray(points, np.int32)], 255)
     elif bbox:
         x0, y0, x1, y1 = bbox
-        if kind == "ellipse":
+        if kind == "ellipse" and min(x1 - x0, y1 - y0) <= 1:
+            # Degenerate 1px ellipse is its strip; cv2.ellipse would spill
+            # one pixel outside the bbox.
+            mask[y0:y1, x0:x1] = 255
+        elif kind == "ellipse":
             # Use half-pixel fixed-point coordinates so an ellipse with bbox
             # [x0,y0,x1,y1] never paints the x1/y1 pixel.  The previous rounded
             # centre/radius could spill one pixel beyond even-sized bboxes,
@@ -180,14 +225,30 @@ def spec_from_mask(mask: np.ndarray, *, kind: str = "smart", snapped: bool = Fal
                    diagnostics: dict[str, Any] | None = None) -> dict[str, Any]:
     binary = np.where(np.asarray(mask) > 0, 255, 0).astype(np.uint8)
     bbox = bbox_from_mask(binary)
-    return {
+    polygons = _all_contour_points(binary)
+    diag = dict(diagnostics or {})
+    diag.setdefault("component_count", len(polygons))
+    diag.setdefault("mask_pixels", int(cv2.countNonZero(binary)))
+    resolved_kind = kind if kind in SELECTION_KINDS else "smart"
+    spec: dict[str, Any] = {
         "schema": SELECTION_SCHEMA,
-        "kind": kind if kind in SELECTION_KINDS else "smart",
+        "kind": resolved_kind,
         "bbox": bbox,
-        "points": _largest_contour_points(binary),
+        # Largest component, kept for consumers that only read ``points``.
+        "points": polygons[0] if polygons else [],
         "snapped": bool(snapped),
-        "diagnostics": dict(diagnostics or {}),
+        "diagnostics": diag,
     }
+    if len(polygons) > 1:
+        # Never silently drop the smaller components (the old spec kept only
+        # the largest contour, losing e.g. 25% of a two-component mask).
+        # ``polygons`` carries every component; a rect/ellipse kind cannot
+        # represent disjoint components, so it is coerced to smart.
+        spec["polygons"] = polygons
+        if resolved_kind not in {"freehand", "smart"}:
+            spec["kind"] = "smart"
+            diag.setdefault("kind_coerced_for_multicomponent", resolved_kind)
+    return spec
 
 
 
@@ -213,13 +274,26 @@ def project_selection_spec(
     bbox = _normalise_bbox(data.get("bbox"), 1_000_000_000, 1_000_000_000)
     raw_points = as_list(data.get("points"))
     points: list[tuple[float, float]] = []
-    if kind in {"freehand", "smart"} and len(raw_points) >= 3:
+    raw_groups: list[list[tuple[float, float]]] = []
+    if kind in {"freehand", "smart"} and as_list(data.get("polygons")):
+        for raw_polygon in as_list(data.get("polygons")):
+            group: list[tuple[float, float]] = []
+            for raw in as_list(raw_polygon):
+                try:
+                    x, y = raw; group.append((float(x), float(y)))
+                except (TypeError, ValueError):
+                    continue
+            if group:
+                raw_groups.append(group)
+        if raw_groups:
+            points = max(raw_groups, key=len)
+    if not points and kind in {"freehand", "smart"} and len(raw_points) >= 3:
         for raw in raw_points:
             try:
                 x, y = raw; points.append((float(x), float(y)))
             except (TypeError, ValueError):
                 continue
-    elif bbox:
+    elif not points and bbox:
         x0, y0, x1, y1 = [float(v) for v in bbox]
         if kind == "ellipse":
             cx = (x0 + x1 - 1.0) * 0.5; cy = (y0 + y1 - 1.0) * 0.5
@@ -228,7 +302,7 @@ def project_selection_spec(
                 points.append((cx + rx * float(np.cos(theta)), cy + ry * float(np.sin(theta))))
         else:
             points = [(x0, y0), (x1 - 1.0, y0), (x1 - 1.0, y1 - 1.0), (x0, y1 - 1.0)]
-    if len(points) < 3:
+    if len(points) < 3 and not raw_groups:
         return {}
     H = np.asarray(source_to_target, dtype=np.float64)
     if H.shape == (2, 3):
@@ -240,20 +314,23 @@ def project_selection_spec(
             H = np.linalg.inv(H)
         except np.linalg.LinAlgError:
             H = np.eye(3, dtype=np.float64)
-    pts = np.asarray([points], np.float32)
-    mapped = cv2.perspectiveTransform(pts, H.astype(np.float64))[0]
-    out_points: list[list[int]] = []
-    for x, y in mapped:
-        if not np.isfinite(x) or not np.isfinite(y):
-            continue
-        out_points.append([max(0, min(out_w - 1, int(round(float(x))))), max(0, min(out_h - 1, int(round(float(y)))) )])
-    if len(out_points) < 3:
+    def _map_group(group: list[tuple[float, float]]) -> list[list[int]]:
+        mapped = cv2.perspectiveTransform(
+            np.asarray([group], np.float32), H.astype(np.float64))[0]
+        return [[max(0, min(out_w - 1, int(round(float(x))))),
+                 max(0, min(out_h - 1, int(round(float(y)))))]
+                for x, y in mapped if np.isfinite(x) and np.isfinite(y)]
+
+    out_groups = [g for g in (_map_group(group) for group in raw_groups) if g]
+    out_points = max(out_groups, key=len) if out_groups else _map_group(points)
+    if len(out_points) < 3 and not out_groups:
         return {}
-    xs = [p[0] for p in out_points]; ys = [p[1] for p in out_points]
+    all_points = [p for group in out_groups for p in group] or out_points
+    xs = [p[0] for p in all_points]; ys = [p[1] for p in all_points]
     bbox_out = _normalise_bbox([min(xs), min(ys), max(xs) + 1, max(ys) + 1], out_w, out_h)
     if not bbox_out:
         return {}
-    return {
+    projected: dict[str, Any] = {
         "schema": SELECTION_SCHEMA,
         "kind": "smart" if kind == "smart" else "freehand",
         "bbox": bbox_out,
@@ -261,6 +338,9 @@ def project_selection_spec(
         "snapped": bool(data.get("snapped", False)),
         "reference_projection": True,
     }
+    if len(out_groups) > 1:
+        projected["polygons"] = out_groups
+    return projected
 
 def _snap_selection_mask_to_lineart_full(image_bgr: np.ndarray, raw_mask: np.ndarray, *,
                                    max_distance: int = 10,

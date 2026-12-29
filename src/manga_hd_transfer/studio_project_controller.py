@@ -21,12 +21,15 @@ from .page_management import (
 )
 from .pairing import pair_directories, pairing_method
 from .project_workspace import ProjectWorkspaceManager
-from .studio_state import studio_default_config
+from .studio_state import studio_default_config, TEXT_LAYER_REPLACE
 from .session_restore import scan_existing_results
 
 
 _WORKSPACE_ROOT_KEY = "workspace/root"
 _WORKSPACE_ACTIVE_KEY = "workspace/active_project"
+_WORKSPACE_REMEMBER_LAST_KEY = "workspace/remember_last_project"
+_WORKSPACE_LAST_KIND_KEY = "workspace/last_kind"
+_WORKSPACE_LAST_EXTRACT_KEY = "workspace/last_extract_project"
 
 
 class StudioProjectControllerMixin:
@@ -37,7 +40,49 @@ class StudioProjectControllerMixin:
     def _workspace_settings() -> QSettings:
         return QSettings("Folirina", "Folirina")
 
-    def _save_workspace_session(self, *, active_stage: str | None = None) -> None:
+    def workspace_remember_last(self) -> bool:
+        return bool(self._workspace_settings().value(_WORKSPACE_REMEMBER_LAST_KEY, True, type=bool))
+
+    def workspace_set_remember_last(self, enabled: bool) -> None:
+        settings = self._workspace_settings()
+        settings.setValue(_WORKSPACE_REMEMBER_LAST_KEY, bool(enabled))
+        if not enabled:
+            settings.remove(_WORKSPACE_ACTIVE_KEY)
+            settings.remove(_WORKSPACE_LAST_EXTRACT_KEY)
+            settings.remove(_WORKSPACE_LAST_KIND_KEY)
+
+    def workspace_remember_extract(self, path: str | Path | None) -> None:
+        if not self.workspace_remember_last() or not path:
+            return
+        settings = self._workspace_settings()
+        settings.setValue(_WORKSPACE_LAST_KIND_KEY, "extract")
+        settings.setValue(_WORKSPACE_LAST_EXTRACT_KEY, str(path))
+
+    def _restore_last_workspace_project(self) -> None:
+        self._last_restored_extract_project = None
+        if not self.workspace_remember_last():
+            return
+        settings = self._workspace_settings()
+        last_kind = str(settings.value(_WORKSPACE_LAST_KIND_KEY, "replace") or "replace").strip()
+        if last_kind == "extract":
+            stored_extract = str(settings.value(_WORKSPACE_LAST_EXTRACT_KEY, "") or "").strip()
+            if stored_extract and Path(stored_extract).exists():
+                self._last_restored_extract_project = Path(stored_extract)
+            return
+        stored = str(settings.value(_WORKSPACE_ACTIVE_KEY, "") or "").strip()
+        if not stored:
+            return
+        target = Path(stored)
+        if not target.exists():
+            return
+        try:
+            self.project_workspace_manager.open_project(target)
+            self._apply_workspace_session(self.project_workspace_manager.load_session())
+        except Exception:
+            # Never block startup if a moved/corrupted project cannot be reopened.
+            self.project_workspace_manager.active_project = None
+
+    def _save_workspace_session(self, *, active_stage: str | None = None, strict: bool = False) -> None:
         manager: ProjectWorkspaceManager = self.project_workspace_manager
         if manager.active_project is None:
             return
@@ -52,13 +97,22 @@ class StudioProjectControllerMixin:
                 book_pairing_ready=self.state.book_pairing_ready,
                 restored_processed_only=self.state.restored_processed_only,
                 config=self.state.config.model_dump(mode="json") if hasattr(self.state.config, "model_dump") else {},
+                studio_transfer_route=self.state.studio_transfer_route,
                 active_stage=active_stage,
             )
-            self._workspace_settings().setValue(_WORKSPACE_ACTIVE_KEY, str(manager.active_project))
+            settings = self._workspace_settings()
+            settings.setValue(_WORKSPACE_ACTIVE_KEY, str(manager.active_project))
+            settings.setValue(_WORKSPACE_LAST_KIND_KEY, "replace")
         except Exception as exc:
             self.statusBar().showMessage(f"工作区状态保存失败：{exc}", 5000)
+            if strict:raise
 
     def _clear_project_runtime_state(self) -> None:
+        roundtrip = self.loaded_page("roundtrip") if hasattr(self, "_lazy_pages") else None
+        detach = getattr(roundtrip, "detach_project_pairs", None)
+        if callable(detach):
+            detach()
+        self.state.studio_transfer_route = ""
         self.state.pairs = []
         self.state.selected_index = 0
         self.state.last_project = None
@@ -86,6 +140,18 @@ class StudioProjectControllerMixin:
             else str(session.get("output_dir") or "")
         )
         self.state.pairs = list(session.get("pairs") or [])
+        if any("pairing=unordered" in pair.reasons for pair in self.state.pairs):
+            from .io_utils import list_images
+            for direction in ("source","target"):
+                directory=getattr(self.state,f"{direction}_dir")
+                present={getattr(pair,f"{direction}_path") for pair in self.state.pairs}
+                if directory:
+                    try:
+                        missing=[str(p) for p in list_images(directory) if str(p) not in present]
+                        setattr(self.state,f"unmatched_{direction}",missing)
+                    except OSError:
+                        pass
+
         self.state.selected_index = min(
             max(0, int(session.get("selected_index") or 0)),
             max(0, len(self.state.pairs) - 1),
@@ -103,6 +169,8 @@ class StudioProjectControllerMixin:
             except Exception:
                 # Malformed old config: prefer safe defaults over foreign state.
                 pass
+        if session.get("studio_transfer_route") == TEXT_LAYER_REPLACE:
+            self.state.studio_transfer_route = TEXT_LAYER_REPLACE
         self.state.book_pairing_ready = bool(session.get("book_pairing_ready"))
         self.state.restored_processed_only = bool(session.get("restored_processed_only"))
         # page_management.json remains the page-manager authority when present;
@@ -135,9 +203,11 @@ class StudioProjectControllerMixin:
             QMessageBox.warning(self, "不能嵌套项目", "请选择项目外的工作区父目录，不要选择某个已有项目。")
             return
         manager.set_workspace_root(path, create=True)
+        manager.ensure_category_folders()
         manager.active_project = None
         pane = self.loaded_page("roundtrip")
         if pane is not None:
+            pane.detach_project_pairs()
             pane.reset_standalone()
         settings = self._workspace_settings()
         settings.setValue(_WORKSPACE_ROOT_KEY, str(manager.workspace_root))
@@ -151,7 +221,7 @@ class StudioProjectControllerMixin:
         if self._busy_running():
             notify(self, "请先停止或等待当前任务完成，再创建项目。", "warning")
             return
-        name, ok = QInputDialog.getText(self, "新建工作区 · 中日替换", "项目名称")
+        name, ok = QInputDialog.getText(self, "新建项目 · 中日替换", "项目名称")
         if not ok or not str(name).strip():
             return
         self._save_workspace_session()
@@ -308,6 +378,84 @@ class StudioProjectControllerMixin:
             self.statusBar().showMessage(f"已恢复未处理。原数据可从 {backup} 找回。", 8000)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self, "恢复失败", str(exc))
+
+    def workspace_organize_legacy(self) -> None:
+        """Explicitly move confirmed legacy root/projects replace projects into 中日替换."""
+        manager: ProjectWorkspaceManager = self.project_workspace_manager
+        if self._busy_running():
+            notify(self, "请先停止或等待当前任务完成，再整理旧项目。", "warning")
+            return
+        legacy = manager.legacy_replace_projects()
+        if not legacy:
+            QMessageBox.information(self, "整理旧项目", "没有位于旧位置（工作区根目录或 projects）的中日替换项目。")
+            return
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QListWidget, QListWidgetItem, QVBoxLayout, QLabel
+        dialog = QDialog(self)
+        dialog.setWindowTitle("整理旧项目到「中日替换」")
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("勾选要移入「中日替换」文件夹的旧项目。只移动下列带项目清单的中日替换项目，"
+                      "其他文件和文件夹不会改动；项目内容保持不变。")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        listing = QListWidget()
+        for folder in legacy:
+            item = QListWidgetItem(f"{folder.name}\n{folder.parent}")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked)
+            item.setData(Qt.ItemDataRole.UserRole, str(folder))
+            listing.addItem(item)
+        layout.addWidget(listing)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("移动到「中日替换」")
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen = [listing.item(i).data(Qt.ItemDataRole.UserRole) for i in range(listing.count())
+                  if listing.item(i).checkState() == Qt.CheckState.Checked]
+        if not chosen or self._busy_running():
+            return
+        self._save_workspace_session()
+        try:
+            moved = manager.organize_legacy_replace_projects(chosen)
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "整理旧项目失败", str(exc))
+            self._refresh_after_project_switch()
+            return
+        remap = {old.resolve(): new for old, new in moved}
+        settings = self._workspace_settings()
+        stored = str(settings.value(_WORKSPACE_ACTIVE_KEY, "") or "")
+        if stored:
+            try:
+                replacement = remap.get(Path(stored).expanduser().resolve())
+            except OSError:
+                replacement = None
+            if replacement is not None:
+                settings.setValue(_WORKSPACE_ACTIVE_KEY, str(replacement))
+        roundtrip = QSettings("Folirina", "TextRoundtrip")
+        def mapped(value):
+            if not isinstance(value, str) or not value:
+                return value
+            try:
+                replacement = remap.get(Path(value).expanduser().resolve())
+            except OSError:
+                replacement = None
+            return str(replacement) if replacement is not None else value
+        destination = str(roundtrip.value("destination", "") or "")
+        if destination and mapped(destination) != destination:
+            roundtrip.setValue("destination", mapped(destination))
+        recent = roundtrip.value("recent_workspaces", [], type=list)
+        if recent:
+            roundtrip.setValue("recent_workspaces", [mapped(v) for v in recent])
+        if manager.active_project is not None and manager.active_project in remap.values():
+            self._apply_workspace_session(manager.load_session())
+            self._refresh_after_project_switch()
+        workspace = getattr(self, "workspace", None)
+        if workspace is not None:
+            workspace.refresh()
+        self.statusBar().showMessage(f"已整理 {len(moved)} 个旧项目到「中日替换」。", 6000)
 
     def workspace_delete_active(self, path: str | Path | None = None) -> None:
         manager: ProjectWorkspaceManager = self.project_workspace_manager
@@ -478,7 +626,7 @@ class StudioProjectControllerMixin:
         if project is None or self._busy_running() or getattr(self, '_workspace_pack_task', None) is not None:
             notify(self, "请先选择项目，并等待其他任务结束。", "warning")
             return
-        default = str(project.with_name(project.name + '_无损瘦身副本'))
+        default = str(manager.lossless_copy_default(project))
         path, ok = QInputDialog.getText(self, '创建完整工作区无损瘦身副本',
                                        '输入新项目的完整文件夹路径（必须不存在）：', text=default)
         if not ok or not str(path).strip():
@@ -552,7 +700,7 @@ class StudioProjectControllerMixin:
             self, '仅清理项目级可再生缓存',
             f"确认删除 project/cache 下的 {preview['files']} 个文件，"
             f"预计释放 {preview['bytes'] / 1024**2:.1f} MiB 吗？\n"
-            '不会删除逐页 .cache、清字底图、手工补漏、蒙版、原图或最终成品。'
+            '不会删除逐页 .cache、MTU 清字底图、手工补漏、蒙版、原图或最终成品。'
             '该缓存清理不可撤销，必要时可以先备份项目。',
             confirm_text='清理项目缓存', cancel_text='取消', destructive=True):
             return
@@ -767,11 +915,81 @@ class StudioProjectControllerMixin:
         if hasattr(self, "workspace"):
             self.workspace.refresh()
 
+    def auto_pair_unordered(self):
+        """Match outside filename-order intervals, with an apply/cancel preview."""
+        s = self.state
+        if not s.source_dir or not s.target_dir:
+            QMessageBox.warning(self, "缺少输入", "请先选择旧中文版和高清日文版目录。")
+            return
+        if self._busy_running():
+            notify(self, "请先停止或等待当前任务完成。", "warning")
+            return
+        from .unordered_pairing_gui import search, preview
+        from .unordered_pairing import folder_snapshot
+        from .workspace import resolve_page_workspace
+        inputs=(s.source_dir,s.target_dir)
+        active=self.project_workspace_manager.active_project
+        try:
+            witness=folder_snapshot(*inputs)
+            result=search(self,*inputs)
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "乱序配对失败", str(exc))
+            return
+        if result is None:
+            self.statusBar().showMessage("已取消乱序配对，原配对不变。",4500)
+            return
+        pairs,us,ut=result
+        previous={q.target_path:q.source_path for q in s.pairs}
+        current={q.target_path:q.source_path for q in pairs}
+        changed={p for p in previous.keys()|current.keys() if previous.get(p)!=current.get(p)}
+        affected=[q for q in [*pairs,*s.pairs] if q.target_path in changed]
+        protected=bool(affected and any(
+            q.target_path in s.restored_page_roots or
+            resolve_page_workspace(s.output_dir or None,q).processed
+            for q in affected))
+        if not preview(self,pairs,us,ut,prior=len(previous),changes=len(changed),protected=protected):
+            return
+        try:
+            unchanged=folder_snapshot(*inputs)==witness
+        except OSError:
+            unchanged=False
+        if (not unchanged or inputs!=(s.source_dir,s.target_dir)
+                or active!=self.project_workspace_manager.active_project):
+            QMessageBox.warning(self, "输入已变化", "没有应用配对；请用当前目录重新运行。")
+            return
+        old=self.current_pair()
+        wanted=old.target_path if old else None
+        s.pairs=pairs; s.unmatched_source=list(us); s.unmatched_target=list(ut)
+        s.selected_index=next((i for i,p in enumerate(pairs) if p.target_path==wanted),0)
+        s.book_pairing_ready=True; s.restored_processed_only=False
+        for p in changed:s.batch_status.pop(Path(p).name,None)
+        self.load_page_marks()
+        self.project._table_signature=None; self.project._thumb_signature=None
+        self._save_workspace_session(active_stage="pages")
+        self.project.refresh()
+        self.statusBar().showMessage(f"图像核验通过 {len(pairs)} 对；未配中文 {len(us)} / 日文 {len(ut)}。",7500)
+        if hasattr(self,"workspace"):self.workspace.refresh()
+
+    def remember_selected_page(self,index: int) -> None:
+        """Update the project cursor without refreshing hidden editor widgets."""
+        if not self.state.pairs:
+            return
+        idx=max(0,min(int(index),len(self.state.pairs)-1))
+        if idx==self.state.selected_index:
+            return
+        self.state.selected_index=idx
+        manager=self.project_workspace_manager
+        if manager.active_project is not None:
+            try:
+                manager.remember_selected_page(idx,self.state.pairs[idx])
+            except (OSError,ValueError,TypeError) as exc:
+                self.statusBar().showMessage(f"上次所在页保存失败：{exc}",5000)
+
     def set_selected_page(self, index: int, *, sync_table: bool = True):
         if not self.state.pairs:
             self.state.selected_index = 0; return
         idx = max(0, min(int(index), len(self.state.pairs)-1))
-        self.state.selected_index = idx
+        self.remember_selected_page(idx)
         if hasattr(self, "project"):
             self.project.set_current_page(idx, sync_table=sync_table)
         self.refresh_preview()

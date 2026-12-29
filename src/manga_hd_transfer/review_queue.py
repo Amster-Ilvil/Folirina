@@ -11,6 +11,57 @@ from .io_utils import load_json, natural_key, read_image, write_image
 from .manual_effect import align_source_to_target
 
 
+VERDICTS = ("unreviewed", "accepted", "fixed", "rejected")
+
+# Fault -> tool mapping (koharu-style): name the existing review tool that
+# fixes each issue class so the queue is actionable without tribal knowledge.
+_RECOMMENDED_TOOL_RULES = (
+    # residual Japanese / spill / deferred cleanup -> spot repair
+    (("spill", "residual", "cleanup_deferred", "text_cleanup"),
+     "残笔点修/窄孔+LaMa（仅擦 TARGET 日文层）"),
+    # seam / border / layer-order / shift -> polarity base clean / region composite
+    (("seam", "border", "layer_order", "rotation", "text_shift", "colour_review"),
+     "极性清底（区域复合工具）"),
+    # missing transfer / uncovered / no candidate -> manual fill-in
+    (("uncovered", "no_candidates", "no_transfer", "content_incomplete",
+      "low_coverage", "lettering_missing", "lettering_failed", "unmatched",
+      "low_confidence", "content_unverified", "rejected"),
+     "人工补漏（手动框选遗漏区域/人工强制迁移蒙版）"),
+    # over-erased / restorable candidate -> bring TARGET back
+    (("over_erase", "overerase", "mis_erase", "restorable"),
+     "TARGET恢复（恢复 TARGET 日文层 / 擦蒙版）"),
+    (("workspace_integrity", "output_missing"),
+     "重新处理当前页"),
+)
+
+
+def recommended_tool(issue: dict) -> str:
+    """Existing review tool recommended for one QA issue (by code/meta)."""
+    code = str(issue.get("code") or "").lower()
+    meta = issue.get("meta") if isinstance(issue.get("meta"), dict) else {}
+    if code == "target_first_colour_review" and meta.get("possible_residual"):
+        return "残笔点修/窄孔+LaMa（仅擦 TARGET 日文层）"
+    if meta.get("restorable") and "low_confidence" not in code:
+        return "TARGET恢复（恢复 TARGET 日文层 / 擦蒙版）"
+    for needles, tool in _RECOMMENDED_TOOL_RULES:
+        if any(needle in code for needle in needles):
+            return tool
+    return "区域复合工具（人工复核）"
+
+
+def _page_verdict(page: Path) -> str:
+    """Three-state adjudication stored in review_overrides.json, if any."""
+    review = page / "review_overrides.json"
+    if not review.is_file():
+        return "unreviewed"
+    try:
+        overrides = load_json(review)
+    except (OSError, ValueError, TypeError):
+        return "unreviewed"
+    verdict = overrides.get("verdict") if isinstance(overrides, dict) else None
+    return verdict if verdict in VERDICTS else "unreviewed"
+
+
 _PIXEL_PRIORITY = {
     "koharu_semantic_uncovered_text": 0,
     "koharu_semantic_uncovered_bubble": 0,
@@ -26,7 +77,8 @@ _PIXEL_PRIORITY = {
 
 def _priority(issue: dict) -> int:
     code = issue.get("code")
-    if code == "target_first_colour_review" and (issue.get("meta") or {}).get("possible_residual"):
+    meta = issue.get("meta") if isinstance(issue.get("meta"), dict) else {}
+    if code == "target_first_colour_review" and meta.get("possible_residual"):
         return 0
     if code == "workspace_integrity_failed":
         return 3
@@ -43,7 +95,8 @@ def collect_review_queue(output: Path) -> dict:
         scanned += 1
         qa = page / "qa.json"
         if not (page / "project.json").is_file() or not (page / "final.png").is_file():
-            entries.append({"page_id": page.name, "state": "output_missing", "priority": -1, "issues": []})
+            entries.append({"page_id": page.name, "state": "output_missing", "priority": -1,
+                            "issues": [], "verdict": _page_verdict(page)})
             continue
         complete += 1
         try:
@@ -51,16 +104,22 @@ def collect_review_queue(output: Path) -> dict:
             if not isinstance(issues, list) or not all(isinstance(item, dict) for item in issues):
                 raise ValueError("issues must be a list of objects")
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            entries.append({"page_id": page.name, "state": "qa_unavailable", "priority": 4, "issues": [], "error": str(exc)})
+            entries.append({"page_id": page.name, "state": "qa_unavailable", "priority": 4,
+                            "issues": [], "error": str(exc), "verdict": _page_verdict(page)})
             continue
         issues = [item for item in issues if item.get("severity") in ("error", "warning")]
         if issues:
             issues.sort(key=_priority)
-            row = {"page_id": page.name, "state": "needs_inspection", "priority": _priority(issues[0]), "issues": issues}
+            for issue in issues:
+                issue["recommended_tool"] = recommended_tool(issue)
+            row = {"page_id": page.name, "state": "needs_inspection", "priority": _priority(issues[0]),
+                   "issues": issues, "verdict": _page_verdict(page)}
             review = page / "review_overrides.json"
             if review.is_file():
                 try:
                     overrides = load_json(review)
+                    if not isinstance(overrides, dict):
+                        raise ValueError("review_overrides.json must be an object")
                     regions = overrides.get("manual_effect_regions") or []
                     row["existing_review_regions"] = [
                         region.get("target_bbox") for region in regions
@@ -79,6 +138,9 @@ def _valid_box(raw, width: int, height: int):
     try:
         x0, y0, x1, y1 = map(int, raw)
     except (TypeError, ValueError, OverflowError):
+        return None
+    if x1 <= x0 or y1 <= y0:
+        # A reversed/degenerate box must not be padded into a valid crop.
         return None
     box = max(0, x0 - 18), max(0, y0 - 18), min(width, x1 + 18), min(height, y1 + 18)
     return box if box[0] < box[2] and box[1] < box[3] else None
@@ -105,7 +167,7 @@ def _preview(page: Path, row: dict, destination: Path) -> str | None:
         }
         boxes = {}
         for issue in row["issues"]:
-            meta = issue.get("meta") or {}
+            meta = issue.get("meta") if isinstance(issue.get("meta"), dict) else {}
             raw = meta.get("bbox") or by_id.get(meta.get("target"))
             box = _valid_box(raw, width, height)
             if box:

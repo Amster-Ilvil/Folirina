@@ -259,8 +259,32 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             if imported is not None and not legacy_white_outline else {})
     independent=[r for r in regions if r['id'] not in owners]
     applied_owners={}
+    # Same-box tight_text + tight_sfx duplicate: keep the SFX row so the
+    # layered route applies the same backing/fill policy as direct.
+    dup_aliases={}
+    _rows={r['id']:r for r in reviews}
+    def _area(b):return max(0,b[2]-b[0])*max(0,b[3]-b[1])
+    for row in reviews:
+        reg=registry.get(row['id'])
+        if not reg or reg.get('export_kind')!='tight_sfx' or reg.get('export_outline'):
+            continue
+        for other in reviews:
+            oreg=registry.get(other['id'])
+            if (other['id']==row['id'] or other['id'] in dup_aliases or not oreg
+                    or oreg.get('export_kind')!='tight_text' or oreg.get('export_outline')
+                    or other.get('whole_area') or oreg.get('focus_review')):
+                continue
+            a,b=reg['bbox_xyxy'],oreg['bbox_xyxy']
+            overlap=_area([max(a[0],b[0]),max(a[1],b[1]),min(a[2],b[2]),min(a[3],b[3])])
+            if overlap and overlap>=.85*min(_area(a),_area(b)) and min(_area(a),_area(b))>=.60*max(_area(a),_area(b)):
+                dup_aliases[other['id']]=row['id']
+                for field in ('ink_fill','ink_face','ink_palette','white_outline_px','sfx_backing','connected_backing','connected_backing_px'):
+                    if field not in row and field in other:row[field]=other[field]
     for row in sorted(reviews, key=lambda r:(r['id'] in owners,priority(r))):
         key = row['id']
+        if key in dup_aliases:
+            applied_owners[key]=dup_aliases[key]
+            continue
         owner=owners.get(key)
         if owner in placements:
             applied_owners[key]=owner
@@ -402,12 +426,29 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
             elif mode=='solid_white':
                 finder=compact_counters if palette else solid_white_counters
                 fill=finder(donor[crop],new,_grow(glyphs,2)&new)
+            elif (mode=='auto' and region.get('export_kind') in ('tight_sfx','tight_text')
+                    and not region.get('export_outline') and not legacy_white_fill):
+                # Hollow/outlined lettering gets an opaque silhouette
+                # backing (see roundtrip_sfx_backing); solid lettering
+                # has no substantial white face and stays unfilled.
+                from .roundtrip_sfx_backing import backing_enabled,hollow_evidence,silhouette_backing,estimate_em
+                evidence=bounded_white_fill(donor,crop,new,glyphs=_grow(glyphs,2),legacy=legacy_white_fill)
+                if backing_enabled(row) and hollow_evidence(glyphs&new,evidence):
+                    permit=new|_grow(glyphs,10)
+                    fill=silhouette_backing(glyphs&new,evidence,permit,em=estimate_em(glyphs&new))&~glyphs
+                else:
+                    fill=np.zeros_like(new)
             else:
                 fill=np.zeros_like(new)
+            if mode=='white' and fill.any() and not legacy_white_fill:
+                from .roundtrip_sfx_backing import backing_enabled,hollow_evidence,silhouette_backing,estimate_em
+                if backing_enabled(row) and hollow_evidence(glyphs&new,fill):
+                    permit=new|_grow(glyphs,10)
+                    fill=fill|(silhouette_backing(glyphs&new,fill,permit,em=estimate_em(glyphs&new))&~glyphs)
             face_style=validated_ink_face(row.get('ink_face','original'))
             face=white_glyph_face(donor[crop],_grow(glyphs,2)&new) if face_style!='original' or 'face' in palette else None
             own=np.s_[ay:by,ax:bx]
-            width=effective_white_outline_px(row,region.get('export_kind'),source[own],coverage[own],legacy=legacy_white_outline)
+            width=effective_white_outline_px(row,region.get('export_kind'),source[own],coverage[own],legacy=legacy_white_outline,ink=glyphs,base=(imported[crop] if imported is not None else source[crop]))
             authority=new|placement
             if whole is not None and width:
                 # The stroke may grow outside the former erase mask. Other
@@ -432,10 +473,17 @@ def prepare_white_layer(source, donor, coverage, regions, reviews, anchors, *, a
                 else:
                     outline=ring_mask(outline_seed,authority,width,inner=sides in ('inner','both'),
                                       outer=sides!='inner',adaptive=True)
-            if width and sides=='auto' and not legacy_white_outline and face_style=='original' and region.get('export_kind')=='tight_sfx' and open_region(region):
-                # Use donor paper as counter support, not as a source of ink.
+            if width and sides=='auto' and not legacy_white_outline and face_style=='original' and region.get('export_kind') in ('tight_sfx','tight_text') and open_region(region):
+                # Complete rim on every stroke side (counters and
+                # semi-enclosed inter-stroke channels included), same
+                # shared ring_mask as the automatic pipeline and repair
+                # tools.  Donor paper bounds the counter support so art
+                # ink is never painted; the exterior band above already
+                # covers the outside.
+                from .roundtrip_ink_palette import ring_mask
                 counter_scope=authority & (donor[crop].min(axis=2)>=219)
-                outline=np.maximum(outline,glyph_inner_white_outline(outline_seed,counter_scope,width))
+                outline=np.maximum(outline,ring_mask(outline_seed,counter_scope,width,
+                                                     inner=True,outer=True,adaptive=True))
             scope = old | (_grow(glyphs, 3+halo) & new) | fill | (outline>0)
             if face is not None:scope |= face>0
             if np.any(used[crop] & scope):

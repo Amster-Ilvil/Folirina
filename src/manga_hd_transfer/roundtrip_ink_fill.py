@@ -5,9 +5,35 @@ import numpy as np
 
 
 def validated_ink_fill(mode):
-    if not isinstance(mode,str) or mode not in ('auto','white','hollow','solid_white'):
+    if not isinstance(mode,str) or mode not in ('auto','white','hollow','solid_white','underlay_cutout'):
         raise ValueError('无效的译字填充方式。')
     return mode
+
+
+def underlay_cutout_matte(donor, window, scope, *, radius=2):
+    """Build a soft underlay-cutout matte that reveals original donor pixels.
+
+    Used when placing the white-background translation underneath the cleaned
+    plate and punching a tight dilated hole around the lettering silhouette.
+    """
+    radius=max(0,min(16,int(radius)))
+    crop=donor[window]
+    gray=cv.cvtColor(crop,cv.COLOR_RGB2GRAY)
+    cross=cv.getStructuringElement(cv.MORPH_CROSS,(3,3))
+    sealed=cv.dilate((gray<175).astype(np.uint8),cross)
+    ext=np.pad((sealed==0).astype(np.uint8),1,constant_values=1)
+    cv.floodFill(ext,None,(0,0),2,flags=4)
+    enclosed=(ext[1:-1,1:-1]==1)
+    solid=((gray<185)|enclosed).astype(np.uint8)
+    solid&=np.asarray(scope,dtype=np.uint8)
+    if radius>0:
+        k=cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*radius+1,2*radius+1))
+        halo=cv.dilate(solid,k)
+    else:
+        halo=solid
+    alpha=cv.GaussianBlur(halo.astype(np.float32),(3,3),0.7)
+    alpha=np.where(scope,alpha,0.0)
+    return np.clip(alpha,0.0,1.0)
 
 
 def validated_white_outline_px(value):
@@ -31,8 +57,40 @@ def glyph_white_outline(glyphs, scope, radius, *, topology=None):
     outside=np.pad((~barrier).astype(np.uint8),1,constant_values=1)
     cv.floodFill(outside,None,(0,0),2,flags=4)
     distance=cv.distanceTransform(np.pad((~glyphs).astype(np.uint8),1,constant_values=1),cv.DIST_L2,5)[1:-1,1:-1]
+    # Full strength out to the nominal radius, one AA pixel beyond it.
+    # The old radius+.5 ramp was only 50% white AT the nominal width, so
+    # the visible rim was ~1px thinner than requested and broke up into
+    # grey segments over dark art.
     return np.where((outside[1:-1,1:-1]==2)&scope,
-                    np.clip(radius+.5-distance,0,1),0).astype(np.float32)
+                    np.clip(radius+1.-distance,0,1),0).astype(np.float32)
+
+
+def complete_glyph_outline(glyphs, scope, radius, *, topology=None):
+    """Complete round-join rim around every stroke, inside and out.
+
+    This is the Euclidean dilation band (the SDF form of an elliptical
+    kernel dilation) minus the glyph itself: every non-glyph pixel within
+    ``radius`` of a stroke is rim, whether it lies on the exterior, in a
+    counter, or in the semi-enclosed negative space between strokes.
+    The exterior-flood + inner-counter split left exactly those
+    semi-enclosed channels (e.g. the right side of 沿) and narrow
+    counters without a rim, so the white edge looked broken along the
+    strokes.  Deep counters keep their open centre automatically
+    (centre depth > radius).  Foreign ink named by ``topology`` is never
+    painted over, and the band is composited behind the ink, so strokes
+    are never eaten.
+    """
+    radius=validated_white_outline_px(radius)
+    glyphs=np.asarray(glyphs,dtype=bool)
+    if not radius or not glyphs.any():
+        return np.zeros(glyphs.shape,np.float32)
+    distance=cv.distanceTransform(np.pad((~glyphs).astype(np.uint8),1,constant_values=1),
+                                  cv.DIST_L2,cv.DIST_MASK_PRECISE)[1:-1,1:-1]
+    band=np.clip(radius+1.-distance,0,1)
+    allowed=np.asarray(scope,dtype=bool)&~glyphs
+    if topology is not None:
+        allowed&=~(np.asarray(topology,dtype=bool)&~glyphs)
+    return np.where(allowed,band,0).astype(np.float32)
 
 
 def glyph_inner_white_outline(glyphs, scope, radius, *, topology=None):
@@ -70,7 +128,7 @@ def glyph_inner_white_outline(glyphs, scope, radius, *, topology=None):
             width=float(radius)
         else:
             width=min(float(radius),max(1.,depth-.85))
-        out[win][accepted]=np.clip(width+.5-dist[win][accepted],0,1)
+        out[win][accepted]=np.clip(width+1.-dist[win][accepted],0,1)
     return out
 
 
@@ -449,6 +507,35 @@ def outlined_white_fill(donor, scope, *, gray_base=None, evidence=None, legacy=F
             bright=closed & (donor[roi].min(axis=2)>=188)
             if bright.sum()>=.64*area and np.count_nonzero(bright & scope[roi])>=.85*bright.sum():
                 fill[roi]|=bright & scope[roi]
+    if gray_base is None and not legacy and evidence is not None and fill.any():
+        # Seal 1-2px anti-aliasing/font gaps in dark glyph outlines without
+        # altering the strict first pass or filling exterior paper.
+        cross=cv.getStructuringElement(cv.MORPH_CROSS,(3,3))
+        sealed=cv.dilate(edges,cross)
+        free=np.pad(np.uint8(sealed==0),1,constant_values=1)
+        cv.floodFill(free,None,(0,0),2,flags=4)
+        enclosed=(free[1:-1,1:-1]==1)
+        if enclosed.any():
+            filled_ext=np.pad(np.uint8(fill==0),1,constant_values=1)
+            cv.floodFill(filled_ext,None,(0,0),2,flags=4)
+            inside_fill=(filled_ext[1:-1,1:-1]==1)
+            restored=(cv.dilate(np.uint8(enclosed),cross)>0)&(edges==0)&(donor.min(axis=2)>=188)&(fill==0)&~inside_fill
+            n,labels,stats,_=cv.connectedComponentsWithStats(np.uint8(restored),connectivity=4)
+            ring_k=np.ones((3,3),np.uint8)
+            for idx in range(1,n):
+                x,y,w,h,area=stats[idx]
+                if area<6 or area>max_area:
+                    continue
+                a,b,c,d=max(0,x-2),max(0,y-2),min(scope.shape[1],x+w+2),min(scope.shape[0],y+h+2)
+                roi=np.s_[b:d,a:c]
+                part=labels[roi]==idx
+                rim=(cv.dilate(np.uint8(part),ring_k)>0)&~part
+                if not rim.any() or np.count_nonzero(rim & evidence[roi]) < max(8,.50*rim.sum()):
+                    continue
+                allowed=part & scope[roi]
+                if allowed.sum()<max(6,.30*part.sum()):
+                    continue
+                fill[roi]|=allowed
     return fill!=0
 
 
@@ -586,9 +673,22 @@ def estimate_source_white_outline(source, scope):
     return width
 
 
-def effective_white_outline_px(edit, kind, source, scope, *, legacy=False):
+def effective_white_outline_px(edit, kind, source, scope, *, legacy=False, ink=None, base=None):
+    """Explicit width wins; otherwise a uniform rim on dark/busy plates.
+
+    ``ink``/``base`` are the accepted glyph mask and the plate crop in
+    the same coordinates when the caller has them (direct/layered
+    paths); without them only the legacy coloured-SFX estimate runs.
+    Light uniform paper and bubble lettering get no automatic rim.
+    """
     if edit.get('white_outline_px') is not None:
         return validated_white_outline_px(edit['white_outline_px'])
-    if legacy is True or kind!='tight_sfx':
+    if legacy is True or kind not in ('tight_sfx','tight_text'):
         return 0
-    return estimate_source_white_outline(source,scope)
+    width=0
+    if ink is not None and base is not None and np.asarray(ink).shape==np.asarray(base).shape[:2]:
+        from .roundtrip_sfx_backing import auto_outline_width
+        width=auto_outline_width(np.asarray(ink,bool),base,kind)
+    if kind=='tight_sfx':
+        width=max(width,estimate_source_white_outline(source,scope))
+    return width

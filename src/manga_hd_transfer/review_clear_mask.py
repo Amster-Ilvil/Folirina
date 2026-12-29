@@ -111,8 +111,11 @@ def _layout_text_mask(page_dir: Path, shape: tuple[int, int]) -> tuple[np.ndarra
     for row in items:
         if str(row.get("label") or row.get("kind") or "").strip().lower() != "text":
             continue
-        pts = np.asarray(row.get("polygon") or [], dtype=np.float32)
-        if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] != 2:
+        try:
+            pts = np.asarray(row.get("polygon") or [], dtype=np.float32)
+        except (TypeError, ValueError):
+            continue  # junk polygon (e.g. a string) is no evidence
+        if pts.ndim != 2 or pts.shape[0] < 3 or pts.shape[1] != 2 or not np.isfinite(pts).all():
             continue
         pts[:, 0] = np.clip(pts[:, 0], 0, max(0, shape[1] - 1))
         pts[:, 1] = np.clip(pts[:, 1], 0, max(0, shape[0] - 1))

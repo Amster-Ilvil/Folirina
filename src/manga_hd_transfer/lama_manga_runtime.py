@@ -38,7 +38,25 @@ def runner_path() -> Path:
         for bundled in candidates:
             if bundled.is_file():
                 return bundled.resolve()
-    return Path(__file__).resolve().parents[2] / "scripts" / "lama_manga_runner.py"
+    legacy = Path(__file__).resolve().parents[2] / "scripts" / "lama_manga_runner.py"
+    if legacy.is_file():
+        return legacy
+    return Path(__file__).resolve().with_name("lama_manga_runner.py")
+
+
+def _ancestor_candidates(*relative):
+    # Installed/dev layouts keep models and venvs beside the source tree
+    # (e.g. <project>/models/inpainting, <project>/.venv) rather than in
+    # the per-user model home.  Walk a few ancestors of this file and of
+    # the working directory so those installs work without env vars.
+    seen=set()
+    for root in (Path(__file__).resolve(), Path.cwd()):
+        for parent in list(root.parents)[:6]:
+            for rel in relative:
+                candidate=parent/rel
+                if candidate not in seen:
+                    seen.add(candidate)
+                    yield candidate
 
 
 def runtime_python_path() -> Path:
@@ -46,13 +64,31 @@ def runtime_python_path() -> Path:
     # interpreter (which may be Python 3.14 or a deliberately light venv).
     from .deep_registration_runtime import venv_python
     override = os.environ.get("FOLIRINA_LAMA_PYTHON", "").strip()
-    return Path(override).expanduser() if override else venv_python()
+    if override:
+        return Path(override).expanduser()
+    shared=venv_python()
+    if shared.is_file():
+        return shared
+    for candidate in _ancestor_candidates(Path(".venv/bin/python"),Path(".venv/Scripts/python.exe")):
+        if candidate.is_file():
+            return candidate
+    import importlib.util
+    if importlib.util.find_spec("torch") is not None:
+        return Path(sys.executable)
+    return shared
 
 
 def status(model_path: str | Path | None = None) -> LamaMangaRunnerStatus:
     home = model_home() / "inpainting"
     explicit = model_path or os.environ.get("FOLIRINA_LAMA_WEIGHTS", "").strip()
-    weights = Path(explicit).expanduser() if explicit else (home / "anime-manga-big-lama.pt" if (home / "anime-manga-big-lama.pt").is_file() else home / "lama-manga.safetensors")
+    if explicit:
+        weights = Path(explicit).expanduser()
+    else:
+        candidates=[home / "anime-manga-big-lama.pt", home / "lama-manga.safetensors"]
+        candidates+=list(_ancestor_candidates(
+            Path("models/inpainting/anime-manga-big-lama.pt"),
+            Path("models/inpainting/lama-manga.safetensors")))
+        weights=next((c for c in candidates if c.is_file()), home / "lama-manga.safetensors")
     python = runtime_python_path()
     runner = runner_path()
     missing = []
@@ -103,7 +139,8 @@ def inpaint_koharu_text(
         return image, {**flat, 'backend':'verified-local-flat', 'outside_mask_changed_pixels':0}
     current = status(model_path)
     if not current.ready:
-        raise RuntimeError(current.detail)
+        hint = "请先在模型管理中下载 LaMa Manga。" if not current.model_path.is_file() else "请先安装本机隔离的 Torch 运行环境。"
+        raise RuntimeError(f"LaMa Manga 尚未就绪，{hint}（{current.detail}）")
     command = command_template() if model_path is None else " ".join((
         shlex.quote(str(current.python_path)),
         shlex.quote(str(current.runner_path)),

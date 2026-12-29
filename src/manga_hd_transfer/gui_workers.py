@@ -19,9 +19,13 @@ from .dependency_install import (
     install_model_dependencies,
     missing_dependency_modules,
 )
-from .model_downloads import download_builtin_model, diagnose_download_network
+from .model_downloads import apply_config_updates, download_builtin_model, diagnose_download_network
 from .runtime_catalog import probe_components
-from .runtime_preflight import plan_runtime_requirements, model_artifact_ready
+from .runtime_preflight import (
+    plan_runtime_requirements,
+    model_artifact_diagnostic,
+    model_artifact_ready,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -166,8 +170,6 @@ class AutoPrepareModelsWorker(QThread):
                 if self._stop_if_cancelled():
                     return
                 local_cfg = self.config.model_copy(deep=True)
-                if req.key == "paddle" and req.profile:
-                    local_cfg.ocr.paddle_model_profile = req.profile
                 runtime_key = str(req.runtime_key or req.key)
                 missing = tuple(missing_dependency_modules(runtime_key))
                 runtime_repaired = bool(missing)
@@ -184,9 +186,7 @@ class AutoPrepareModelsWorker(QThread):
                     if self._stop_if_cancelled():
                         return
 
-                if model_artifact_ready(local_cfg, req) and not (
-                    req.key == "paddle" and runtime_repaired
-                ):
+                if model_artifact_ready(local_cfg, req):
                     self.progress.emit(f"[{index}/{count}] {req.label} 已就绪，跳过下载。")
                     prepared.append(req.label)
                     continue
@@ -211,12 +211,18 @@ class AutoPrepareModelsWorker(QThread):
                     else:
                         self.progress.emit(f"{prefix} · {message}")
 
-                download_builtin_model(req.key, local_cfg, report)
+                result = download_builtin_model(req.key, local_cfg, report)
+                # Apply the downloaded location before re-checking: the old
+                # configured path may be stale, and re-checking it would fail
+                # forever even though the download landed in the default dir.
+                apply_config_updates(local_cfg, getattr(result, "config_updates", {}) or {})
+                apply_config_updates(self.config, getattr(result, "config_updates", {}) or {})
                 if self._stop_if_cancelled():
                     return
                 if not model_artifact_ready(local_cfg, req):
                     raise RuntimeError(
-                        f"{req.label} 下载流程结束，但本地就绪检查仍未通过。"
+                        f"{req.label} 下载流程结束，但本地就绪检查仍未通过。\n"
+                        + model_artifact_diagnostic(local_cfg, req)
                     )
                 prepared.append(req.label)
 

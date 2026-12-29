@@ -1,0 +1,26 @@
+{
+  "schema": "folirina.mode_baseline.v2",
+  "version": "3.0.0",
+  "mode": "transparent_bubble_reveal",
+  "active": true,
+  "manifest_sha256": "8df753773bcc83cf3e0234c588bbb114b3a92cbb3bd2cce11eb5e3b52eea76df",
+  "scoped_config_sha256": "32b2a900d948a1358d6f0bddd74031c2499c220ffc29d5f5e07dc61ee0929878",
+  "workflow": [
+    "page_pair",
+    "registration",
+    "transparent_candidates",
+    "transparent_render",
+    "transparent_qa",
+    "transparent_persist"
+  ],
+  "fallback_policy": "none",
+  "config_root": "transparent_bubble_reveal",
+  "ui_defaults": {},
+  "owned_code_sha256": {
+    "src/manga_hd_transfer/transparent_bubble_reveal.py": "56460a1a0854ad96a2159d8132132bcda3c690380bdbb0b1b07826cefbdf9431",
+    "src/manga_hd_transfer/modes/transparent_bubble_reveal/__init__.py": "491ea82fda975c0db60287ff604a0f3f18f24332835452ebfb7da240b44a82e0",
+    "src/manga_hd_transfer/modes/transparent_bubble_reveal/definition.py": "f3c37c51ec3298569e017e9b1f242147bef1449ac736ad334c46a4d6891d03fd",
+    "src/manga_hd_transfer/modes/transparent_bubble_reveal/persist.py": "0b0fea5732107c0879ea36ee1d5f18935cc24a85bab5dff1521e35da942e23f3",
+    "src/manga_hd_transfer/modes/transparent_bubble_reveal/route.py": "a6fd86872ad3e8181a935cf1f0961a7dac1c7832673216318725bf45d920c89a"
+  }
+}

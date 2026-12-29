@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-import sys
 from dataclasses import dataclass, field
 from typing import Any
 
 from .config import PipelineConfig
 from .models import PagePair
+
+# Interactive route only: this key is never written to PipelineConfig.transfer.mode.
+TEXT_LAYER_REPLACE = "text_layer_replace"
+TEXT_LAYER_REPLACE_LABEL = "中日文字图层替换（复核）"
 
 
 def studio_default_config() -> PipelineConfig:
@@ -15,10 +18,9 @@ def studio_default_config() -> PipelineConfig:
     configuration without loading the large GUI module or PySide6.
     """
     cfg = PipelineConfig()
-    if sys.platform == "darwin":
-        cfg.ocr.backend = "apple"
-        cfg.ocr.source_backend = "apple"
-        cfg.ocr.target_backend = "apple"
+    cfg.ocr.backend = "none"
+    cfg.ocr.source_backend = "none"
+    cfg.ocr.target_backend = "none"
     return cfg
 
 
@@ -45,6 +47,7 @@ class StudioState:
     # that a full-book pairing has been performed.
     book_pairing_ready: bool = False
     restored_processed_only: bool = False
+    studio_transfer_route: str = ""
 
     def remember_completed_project(self, project, *, limit: int = 2) -> None:
         """Bound GUI-only array retention; persisted page workspaces stay intact."""
@@ -56,4 +59,4 @@ class StudioState:
             self.projects_by_page.pop(next(iter(self.projects_by_page)))
 
 
-__all__ = ["StudioState", "studio_default_config"]
+__all__ = ["StudioState", "studio_default_config", "TEXT_LAYER_REPLACE", "TEXT_LAYER_REPLACE_LABEL"]

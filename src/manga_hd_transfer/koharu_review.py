@@ -162,13 +162,73 @@ def _transfer_evidence(root, target, result, project):
     return mask
 
 
+_MR_GROUP_LABELS = ("text", "sfx", "bubble", "panel")
+
+
+def mr_audit_layout_payload(audit: dict, shape: tuple[int, int]) -> dict:
+    """Layout payload from an MR run's own Koharu detections.
+
+    The MR route runs before the shared layout prefetch, so its pages have
+    no ``.cache/layout_target.json``; the detections it actually used are
+    encoded in the audit's native groups (text/sfx/bubble/panel masks).
+    """
+    native = as_dict(audit.get("native"))
+    base = as_dict(native.get("base"))
+    groups = base.get("groups") if isinstance(base.get("groups"), list) else []
+    items = []
+    for label, group in zip(_MR_GROUP_LABELS, groups):
+        for encoded in group or []:
+            if not isinstance(encoded, dict):
+                continue
+            try:
+                mask = decode_mask(encoded, shape)
+            except (KeyError, TypeError, ValueError, OverflowError, cv2.error):
+                continue
+            ys, xs = np.nonzero(mask)
+            if not len(xs):
+                continue
+            box = [int(xs.min()), int(ys.min()), int(xs.max() + 1), int(ys.max() + 1)]
+            contours, _ = cv2.findContours(
+                (mask > 0).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            polygon = []
+            if contours:
+                contour = max(contours, key=cv2.contourArea)
+                approx = cv2.approxPolyDP(
+                    contour, max(1.0, 0.01 * cv2.arcLength(contour, True)), True)
+                if len(approx) >= 3:
+                    polygon = [[float(x), float(y)] for x, y in approx[:, 0]]
+            items.append({
+                "label": label,
+                "confidence": None,
+                "polygon": polygon,
+                "box": box,
+                "meta": {"foreground_mask": encoded, "source": "mr_compat_direct"},
+            })
+    return {
+        "available": bool(items),
+        "backend": "koharu_layout",
+        "items": items,
+        "diagnostics": {"shape": [int(shape[0]), int(shape[1])],
+                        "original_shape": [int(shape[0]), int(shape[1])],
+                        "source": "mr_compat_direct"},
+    }
+
+
 def load_koharu_review(root: Path | None, target_path: str, result_path: str):
     """Return display rows in TARGET pixel coordinates and a summary string."""
     if root is None:
         return [], "本页没有 Koharu 检测记录"
     payload = as_dict(_json(root / ".cache" / "layout_target.json").get("payload"))
     if payload.get("backend") != "koharu_layout" or not payload.get("available"):
-        return [], "本页没有可用的 Koharu 日文检测记录"
+        # MR pages bypass the shared layout prefetch; fall back to the
+        # detections recorded in the MR audit so already-processed pages
+        # show their Koharu regions without a rerun.
+        target = _read(Path(target_path), cv2.IMREAD_COLOR) if target_path else None
+        audit = _json(root / "mr_compat_direct.json")
+        if target is not None and audit:
+            payload = mr_audit_layout_payload(audit, target.shape[:2])
+        if payload.get("backend") != "koharu_layout" or not payload.get("available"):
+            return [], "本页没有可用的 Koharu 日文检测记录"
 
     target = _read(Path(target_path), cv2.IMREAD_COLOR) if target_path else None
     if target is None:

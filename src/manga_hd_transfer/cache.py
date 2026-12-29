@@ -200,6 +200,30 @@ def config_signature(value: Any) -> str:
     return _json_hash(value)
 
 
+
+_MR_CODE_HASH: str | None = None
+
+
+def _mr_code_hash() -> str:
+    """Hash of the MR pipeline source files, memoised per process."""
+    global _MR_CODE_HASH
+    if _MR_CODE_HASH is None:
+        root = Path(__file__).parent
+        names = [
+            'mr_compat_align.py', 'mr_compat_blend.py', 'mr_compat_compose.py',
+            'mr_compat_direct.py', 'mr_compat_glyph.py', 'mr_compat_lettering.py',
+            'mr_compat_register.py', 'registration.py', 'structure_registration.py',
+            'modes/direct_patch/mr_route.py', 'modes/direct_patch/smart_direct.py',
+        ]
+        h = hashlib.sha256()
+        for name in names:
+            try:
+                h.update((root / name).read_bytes())
+            except OSError:
+                h.update(name.encode())
+        _MR_CODE_HASH = h.hexdigest()[:24]
+    return _MR_CODE_HASH
+
 def page_job_fingerprint(pair: PagePair, config: Any, *, scoped_config_payload: dict[str, Any] | None = None) -> str:
     # Completion/resume identity is mode-scoped. A Reletter font change must not
     # invalidate Direct pages, and a Transparent-Reveal tuning change must not
@@ -226,34 +250,16 @@ def page_job_fingerprint(pair: PagePair, config: Any, *, scoped_config_payload: 
             cfg = dict(cfg); cfg['direct_patch'] = dict(cfg['direct_patch'])
             cfg['direct_patch'].pop('approved_source_exclusion_dir', None)
             payload['config'] = cfg
-    # External OCR is an input artifact, not merely a configuration string.
-    # If the user replaces/corrects the JSON/MD in place, completed Reletter /
-    # Mask/Hybrid pages must become stale instead of silently reusing old text.
-    ocr_cfg = cfg.get("ocr") if isinstance(cfg, dict) else None
-    if isinstance(ocr_cfg, dict):
-        external_inputs = {}
-        for key in ("external_source_ocr_path", "external_target_ocr_path"):
-            raw = str(ocr_cfg.get(key) or "").strip()
-            if raw:
-                try:
-                    external_inputs[key] = file_signature(raw)
-                    # A selected Markdown can transparently use a structured JSON
-                    # companion. Include that real geometry input too, otherwise
-                    # replacing the JSON in place would incorrectly keep old
-                    # completed-page results.
-                    path_obj = Path(raw).expanduser()
-                    if path_obj.suffix.lower() in {".md", ".markdown"}:
-                        try:
-                            from .external_ocr import find_json_companion
-                            companion = find_json_companion(path_obj)
-                        except Exception:
-                            companion = None
-                        if companion is not None:
-                            external_inputs[key + "_companion_json"] = file_signature(companion)
-                except Exception:
-                    external_inputs[key] = {"path": raw, "missing": True}
-        if external_inputs:
-            payload["external_ocr_inputs"] = external_inputs
+        if (cfg.get('direct_patch') or {}).get('mr_compat_direct'):
+            from .mr_compat_compose import UPSTREAM_COMMIT
+            payload['mr_compat_upstream'] = UPSTREAM_COMMIT
+            payload['mr_lettering_revision'] = 5
+            # Code changes must invalidate resume reuse: a constant revision
+            # let pages completed by older MR code (or a partially overlaid
+            # mix of file versions) be silently reused after an update, so
+            # fixes appeared not to take effect and stale dirty results
+            # persisted. Hash the MR pipeline modules themselves.
+            payload['mr_code_hash'] = _mr_code_hash()
     return _json_hash(payload)
 
 
@@ -327,14 +333,14 @@ def _saved_evidence(filename):
             name = filename.format(role if '{}' in filename else '')
             saved = _load_json(self._path(name))
             if not saved or not saved.get('signature'):
-                raise RuntimeError(f"仅重新替换：缺少已保存的配准/检测数据 {name}，请先完成检测。")
+                return None
             if 'signature' in kwargs:
                 kwargs['signature'] = saved['signature']
             else:
                 args = (*args[:-1], saved['signature'])
             result = load(self, *args, **kwargs)
             if result is None:
-                raise RuntimeError(f"仅重新替换：已保存的配准/检测数据 {name} 不完整。")
+                return None
             return result
         return wrapped
     return decorate

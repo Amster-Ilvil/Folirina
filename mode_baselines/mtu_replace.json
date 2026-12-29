@@ -1,0 +1,25 @@
+{
+  "schema": "folirina.mode_baseline.v2",
+  "version": "3.0.0",
+  "mode": "mtu_replace",
+  "active": true,
+  "manifest_sha256": "7ef8b4a2252a60d1080f24b0b04bf039c218fdee6ab581b35007d3df44c3dd44",
+  "scoped_config_sha256": "7dd6e38d25b5db600c42c9fa063ef147707118804bdd4cb950355c46b0d768c7",
+  "workflow": [
+    "page_pair",
+    "registration",
+    "mtu_match",
+    "mtu_inpaint",
+    "mtu_render",
+    "mtu_persist"
+  ],
+  "fallback_policy": "none",
+  "config_root": "mtu_replace",
+  "ui_defaults": {},
+  "owned_code_sha256": {
+    "src/manga_hd_transfer/modes/mtu_replace/__init__.py": "054e58adf715745258734e9df430c970c2183740d2777e4ad3e2403f9b008395",
+    "src/manga_hd_transfer/modes/mtu_replace/installation.py": "bb139e12c418303e63fcd5fc66879a6f0660886dcb0a383190bc2864c7e571a2",
+    "src/manga_hd_transfer/modes/mtu_replace/route.py": "1ea50a122328752ebf6f861a493a37bd3bab16f659cca24e393a06d5166a1899",
+    "src/manga_hd_transfer/modes/mtu_replace/worker.py": "aceb1b2ec1ce3f086fd28c9ac3a7e404947a458217e727bc37a5c2b39bc15d51"
+  }
+}

@@ -8,7 +8,10 @@ application dispatcher and remains protected by page-level write guards.
 """
 
 from pathlib import Path
+import logging
 import shutil
+
+logger = logging.getLogger(__name__)
 
 import cv2
 import numpy as np
@@ -20,6 +23,31 @@ from .result_state import commit_reviewed_result, resolve_result_state
 from .schema_compat import as_dict
 from .workspace_guard import guarded_page_write
 from .review_clear_mask import safe_automatic_clear_seed
+
+def _load_settings_dict(path: Path) -> dict:
+    """Page-local settings JSON: corrupt/non-object content falls back to
+    defaults (with a warning) instead of crashing the review action."""
+    if not path.exists():
+        return {}
+    try:
+        data = load_json(path)
+    except Exception as exc:
+        logger.warning("忽略损坏的设置文件 %s: %s", path.name, exc)
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("忽略非对象的设置文件 %s", path.name)
+        return {}
+    return data
+
+
+def _settings_int(settings: dict, key: str, default: int, lo: int, hi: int) -> int:
+    try:
+        value = int(settings.get(key, default) or 0)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("设置 %s=%r 无效，使用默认值 %d", key, settings.get(key), default)
+        value = default
+    return max(lo, min(hi, value))
+
 
 def _read_layer_alpha(path: Path, shape: tuple[int, int]) -> np.ndarray | None:
     if not path.exists():
@@ -69,10 +97,26 @@ def _protected_chinese_mask(page_dir: Path, shape: tuple[int, int], *, extra_mas
         detail = cv2.absdiff(gray, local)
         edge = cv2.Canny(gray, 24, 72, L2gradient=True)
         ink_like = (detail >= 7) | (edge > 0)
+        # Detail/edge evidence only covers a band near stroke boundaries: the
+        # interior of a thick stroke (e.g. 16px) has detail~=0 and would be
+        # hollowed out by the erase.  Fill stroke interiors by colour: the
+        # patch paper is the dominant colour inside the alpha footprint, so
+        # alpha pixels far from that paper colour are Chinese ink, interior
+        # included, while clear-only paper pixels stay unprotected.
+        ink_core = np.zeros(shape, bool)
+        alpha_sel = alpha > 0
+        if np.any(alpha_sel):
+            colours = bgr[alpha_sel].astype(np.int16)
+            bins = (colours // 16).astype(np.int32)
+            keys = bins[:, 0] * 256 + bins[:, 1] * 16 + bins[:, 2]
+            paper_key = np.bincount(keys, minlength=4096).argmax()
+            paper = np.median(colours[keys == paper_key], axis=0)
+            dist = np.abs(bgr.astype(np.int16) - paper.astype(np.int16)).max(axis=2)
+            ink_core = alpha_sel & (dist >= 24)
         # Outside the JP clear footprint, nonzero transfer alpha is overwhelmingly
         # Chinese write alpha. Inside it, require actual stroke/detail evidence so
         # clear-only paper pixels never shield a missed Japanese fragment.
-        keep = (alpha > 0) & ((clear == 0) | ink_like)
+        keep = (alpha > 0) & ((clear == 0) | ink_like | ink_core)
         if np.any(keep):
             protect[keep] = 255
         sources.append(path.name)
@@ -184,10 +228,9 @@ def _apply_target_layer_erase_to_rendered(
     raw = (raw > 0).astype(np.uint8) * 255
     if refresh_base:
         write_image(page_dir / 'target_layer_erase_base.png', rendered)
-    settings_path = page_dir / 'target_layer_erase_settings.json'
-    settings = as_dict(load_json(settings_path)) if settings_path.exists() else {}
-    dilate_px = max(0, min(4, int(settings.get('dilate_px', 1) or 0)))
-    protect_margin = max(0, min(6, int(settings.get('protect_chinese_margin_px', 1) or 0)))
+    settings = _load_settings_dict(page_dir / 'target_layer_erase_settings.json')
+    dilate_px = _settings_int(settings, 'dilate_px', 1, 0, 4)
+    protect_margin = _settings_int(settings, 'protect_chinese_margin_px', 1, 0, 6)
     expanded = raw.copy()
     if cv2.countNonZero(expanded) and dilate_px > 0:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px * 2 + 1, dilate_px * 2 + 1))
@@ -205,8 +248,7 @@ def _apply_target_layer_erase_to_rendered(
     else:
         cleaned_target, clean_diag = _clean_target_under_erase_mask(target, effective, cfg)
         fill_mode = 'auto'
-        project_path = page_dir / 'project.json'
-        project = as_dict(load_json(project_path)) if project_path.exists() else {}
+        project = _load_settings_dict(page_dir / 'project.json')
         from .white_bubble_composite import fill_verified_white_under_mask
         cleaned_target = fill_verified_white_under_mask(target, cleaned_target, effective, project.get('target_bubbles', []))
     out = rendered.copy()
@@ -263,17 +305,66 @@ _RESTORE_MASK_DRIVERS = (
 )
 
 
-def _snapshot_restore_mask_drivers(page_dir: Path) -> None:
-    """Freeze driver-mask existence/content before restore subtracts their pixels.
+def _driver_pixels(path: Path) -> np.ndarray | None:
+    if not path.is_file():
+        return None
+    img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+    return None if img is None else (img > 0).astype(np.uint8) * 255
 
-    The old reset erased the visible TARGET restore, but did not put the mask
-    pixels it had removed back.  Later review replay therefore changed the page
-    despite a successful-looking reset.  Keep this small per-page inverse state.
+
+def _snapshot_restore_mask_drivers(page_dir: Path) -> None:
+    """Freeze driver-mask existence/content before restore subtracts pixels.
+
+    The snapshot is versioned with a three-way merge.  ``pre`` copies are the
+    driver state before the first restore; ``post`` copies are the state the
+    last restore back-projection left behind.  On a later restore, any driver
+    that differs from ``post`` was edited by the reviewer in between, so that
+    edit is merged into ``pre`` (pixels changed since ``post`` win) instead
+    of being silently reverted by reset.  Simply refreshing the snapshot on
+    every restore would instead lose the original pre-restore state whenever
+    apply-review replays the restore, breaking full undo.
     """
     folder = page_dir / ".target_restore_mask_backup"
     manifest = folder / "manifest.json"
     if manifest.exists():
-        return
+        try:
+            data = as_dict(load_json(manifest))
+        except Exception:
+            data = {}
+        files = as_dict(data.get("files"))
+        post_files = as_dict(data.get("post_files"))
+        if files or post_files:
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in _RESTORE_MASK_DRIVERS:
+                current = page_dir / name
+                post = folder / "post" / name
+                if bool(post_files.get(name)) == current.is_file():
+                    cur_px, post_px = _driver_pixels(current), _driver_pixels(post)
+                    if cur_px is not None and post_px is not None and cur_px.shape == post_px.shape \
+                            and np.array_equal(cur_px, post_px):
+                        continue  # untouched since last restore
+                    if cur_px is not None and post_px is not None and cur_px.shape == post_px.shape:
+                        pre_px = _driver_pixels(folder / name)
+                        base = pre_px if pre_px is not None and pre_px.shape == cur_px.shape \
+                            else np.zeros_like(cur_px)
+                        merged = np.where(cur_px != post_px, cur_px, base).astype(np.uint8)
+                        write_image(folder / name, merged)
+                        files[name] = True
+                        continue
+                elif not current.is_file():
+                    # Reviewer deleted the driver after the last restore.
+                    (folder / name).unlink(missing_ok=True)
+                    files[name] = False
+                    continue
+                # Created by the reviewer, or unreadable/resized: keep current.
+                if current.is_file():
+                    shutil.copy2(current, folder / name)
+                    files[name] = True
+            save_json(manifest, {
+                "schema": "folirina.target_restore_inverse.v2",
+                "files": files, "post_files": post_files,
+            })
+            return
     folder.mkdir(parents=True, exist_ok=True)
     presence = {}
     for name in _RESTORE_MASK_DRIVERS:
@@ -281,7 +372,36 @@ def _snapshot_restore_mask_drivers(page_dir: Path) -> None:
         presence[name] = bool(src.is_file())
         if src.is_file():
             shutil.copy2(src, folder / name)
-    save_json(manifest, {"schema": "folirina.target_restore_inverse.v1", "files": presence})
+        else:
+            (folder / name).unlink(missing_ok=True)
+    save_json(manifest, {"schema": "folirina.target_restore_inverse.v2",
+                         "files": presence, "post_files": {}})
+
+
+def _record_restore_post_state(page_dir: Path) -> None:
+    """Remember the driver state a restore back-projection left behind."""
+    folder = page_dir / ".target_restore_mask_backup"
+    manifest = folder / "manifest.json"
+    if not manifest.exists():
+        return
+    try:
+        data = as_dict(load_json(manifest))
+    except Exception:
+        return
+    post_dir = folder / "post"
+    post_dir.mkdir(parents=True, exist_ok=True)
+    post_files = {}
+    for name in _RESTORE_MASK_DRIVERS:
+        src = page_dir / name
+        post_files[name] = bool(src.is_file())
+        if src.is_file():
+            shutil.copy2(src, post_dir / name)
+        else:
+            (post_dir / name).unlink(missing_ok=True)
+    save_json(manifest, {
+        "schema": "folirina.target_restore_inverse.v2",
+        "files": as_dict(data.get("files")), "post_files": post_files,
+    })
 
 
 def _restore_mask_drivers_from_snapshot(page_dir: Path) -> bool:
@@ -289,7 +409,11 @@ def _restore_mask_drivers_from_snapshot(page_dir: Path) -> bool:
     manifest = folder / "manifest.json"
     if not manifest.exists():
         return False
-    data = as_dict(load_json(manifest))
+    try:
+        data = as_dict(load_json(manifest))
+    except Exception as exc:
+        logger.warning("TARGET restore 快照清单损坏，未回滚驱动蒙版: %s", exc)
+        return False
     files = as_dict(data.get("files"))
     for name in _RESTORE_MASK_DRIVERS:
         path = page_dir / name
@@ -320,7 +444,10 @@ def _target_edit_order(page_dir: Path) -> list[str]:
     """
     path = page_dir / _TARGET_EDIT_ORDER
     if path.exists():
-        saved = as_dict(load_json(path)).get('layers', [])
+        try:
+            saved = as_dict(load_json(path)).get('layers', [])
+        except Exception:
+            saved = []
         if isinstance(saved, list):
             result = [key for key in saved if key in _TARGET_EDIT_BASES and (page_dir / _TARGET_EDIT_BASES[key]).exists()]
             if len(result) == len(set(result)):
@@ -419,9 +546,8 @@ def _apply_target_layer_restore_to_rendered(
     raw = (raw > 0).astype(np.uint8) * 255
     if refresh_base:
         write_image(page_dir / 'target_layer_restore_base.png', rendered)
-    settings_path = page_dir / 'target_layer_restore_settings.json'
-    settings = as_dict(load_json(settings_path)) if settings_path.exists() else {}
-    dilate_px = max(0, min(4, int(settings.get('dilate_px', 0) or 0)))
+    settings = _load_settings_dict(page_dir / 'target_layer_restore_settings.json')
+    dilate_px = _settings_int(settings, 'dilate_px', 0, 0, 4)
     effective = raw.copy()
     if cv2.countNonZero(effective) and dilate_px > 0:
         k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_px * 2 + 1, dilate_px * 2 + 1))
@@ -432,6 +558,8 @@ def _apply_target_layer_restore_to_rendered(
     if cv2.countNonZero(effective) > 0:
         _snapshot_restore_mask_drivers(page_dir)
     persist_diag = _project_restore_back_into_masks(page_dir, effective)
+    if cv2.countNonZero(effective) > 0:
+        _record_restore_post_state(page_dir)
     write_image(page_dir / 'target_layer_restore_effective_mask.png', effective)
     write_image(page_dir / 'target_layer_restore_preview.png', out)
     diag = {
@@ -498,6 +626,13 @@ def reset_target_layer_erase_review(page_dir: str | Path) -> Path | None:
     """Remove the dedicated TARGET erase mask and restore its pre-erase base."""
     page_dir = Path(page_dir)
     base_path = page_dir / 'target_layer_erase_base.png'
+    if not base_path.exists():
+        # No pre-erase base to return to: deleting the reviewer's mask while
+        # leaving final unchanged would silently discard their edit.  Keep
+        # everything and report "nothing reset" (None); re-applying the erase
+        # recreates a base, after which reset works.
+        logger.warning("TARGET 擦除无基线图，未重置（保留蒙版）: %s", page_dir)
+        return None
     later_restore = _target_edit_precedes(page_dir, 'erase', 'restore') and (page_dir / 'manual_target_layer_restore_mask.png').exists()
     restored: Path | None = None
     if base_path.exists():
@@ -550,6 +685,11 @@ def reset_target_layer_restore_review(page_dir: str | Path, config: PipelineConf
     """Remove the dedicated TARGET restore mask and restore its pre-restore base."""
     page_dir = Path(page_dir)
     base_path = page_dir / 'target_layer_restore_base.png'
+    if not base_path.exists():
+        # As with erase reset: no base -> keep mask and driver snapshot,
+        # report None instead of deleting the edit and changing nothing.
+        logger.warning("TARGET 恢复无基线图，未重置（保留蒙版）: %s", page_dir)
+        return None
     later_erase = _target_edit_precedes(page_dir, 'restore', 'erase') and (page_dir / 'manual_target_layer_erase_mask.png').exists()
     restored: Path | None = None
     if base_path.exists():

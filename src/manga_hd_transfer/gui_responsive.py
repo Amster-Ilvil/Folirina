@@ -215,6 +215,9 @@ class ResponsiveCanvasView(QGraphicsView):
     """
 
     scaleChanged = Signal(float)
+    # Emitted for live drag frames as well as the settled fit, so a preview
+    # lifted out of the scaled canvas can follow the on-screen slot.
+    transformChanged = Signal(float)
 
     LIVE_FRAME_MS = 28
     SETTLE_MS = 140
@@ -366,6 +369,7 @@ class ResponsiveCanvasView(QGraphicsView):
         transform.scale(scale, scale)
         self.setTransform(transform, False)
         self.centerOn(self._proxy)
+        self.transformChanged.emit(scale)
         if notify:
             self.scaleChanged.emit(scale)
 

@@ -25,6 +25,23 @@ import numpy as np
 BRUSH_MODES = {"transparent", "hole", "restore"}
 
 
+def _validate_diameter(diameter: int) -> int:
+    if isinstance(diameter, bool) or not isinstance(diameter, (int, np.integer)) \
+            or int(diameter) < 1:
+        raise ValueError(f"brush diameter must be a positive integer, got {diameter!r}")
+    return int(diameter)
+
+
+def _validate_opacity(opacity: float) -> float:
+    try:
+        value = float(opacity)
+    except (TypeError, ValueError):
+        raise ValueError(f"transparent_opacity must be a number in [0, 1], got {opacity!r}") from None
+    if not np.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError(f"transparent_opacity must be finite and in [0, 1], got {opacity!r}")
+    return value
+
+
 def label_verified_white_bubbles(verified_white_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Label disconnected, already-verified white balloon interiors once per editor."""
     mask = np.asarray(verified_white_mask, np.uint8)
@@ -117,11 +134,12 @@ def stroke_bbox(
     *,
     pad: int = 2,
 ) -> tuple[int, int, int, int] | None:
+    diameter = _validate_diameter(diameter)
     h, w = map(int, shape)
     pts = _normalise_points(points)
     if h <= 0 or w <= 0 or not pts:
         return None
-    radius = max(1, int(round(max(1, int(diameter)) / 2.0))) + max(0, int(pad))
+    radius = max(1, int(round(diameter / 2.0))) + max(0, int(pad))
     xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
     x0 = max(0, min(xs) - radius); y0 = max(0, min(ys) - radius)
     x1 = min(w, max(xs) + radius + 1); y1 = min(h, max(ys) + radius + 1)
@@ -264,8 +282,16 @@ def reveal_alpha(
 ) -> np.ndarray:
     if transparent_mask.shape != hole_mask.shape:
         raise ValueError("brush reveal masks must have the same shape")
-    tr = _inward_feather(transparent_mask, transparent_feather_px).astype(np.float32)
-    opacity = float(np.clip(float(transparent_opacity), 0.0, 1.0))
+    opacity = _validate_opacity(transparent_opacity)
+    try:
+        feather = float(transparent_feather_px)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"transparent_feather_px must be a finite number, got {transparent_feather_px!r}") from None
+    if not np.isfinite(feather):
+        raise ValueError(
+            f"transparent_feather_px must be finite, got {transparent_feather_px!r}")
+    tr = _inward_feather(transparent_mask, int(feather)).astype(np.float32)
     tr *= opacity
     hole = np.where(np.asarray(hole_mask) > 0, 255.0, 0.0).astype(np.float32)
     return np.maximum(tr, hole).astype(np.uint8)
@@ -483,6 +509,7 @@ def compose_reveal_patch(
     The saved patch includes both cleaned background pixels and SOURCE ink so
     replay has exactly the same erase-before-reveal order as the live preview.
     """
+    _validate_opacity(transparent_opacity)
     if base_bgr.shape != underlay_bgr.shape or base_bgr.ndim != 3 or base_bgr.shape[2] != 3:
         raise ValueError("brush reveal base/underlay shape mismatch")
     if transparent_mask.shape != base_bgr.shape[:2] or hole_mask.shape != base_bgr.shape[:2]:
@@ -770,6 +797,9 @@ def mask_bbox(*masks: np.ndarray) -> list[int]:
 def mask_counts(transparent_mask: np.ndarray, hole_mask: np.ndarray, restore_mask: np.ndarray | None = None) -> dict[str, int]:
     tr = np.asarray(transparent_mask) > 0
     ho = np.asarray(hole_mask) > 0
+    if tr.shape != ho.shape:
+        raise ValueError(
+            f"brush reveal mask shape mismatch: transparent {tr.shape} vs hole {ho.shape}")
     counts = {
         "transparent_pixels": int(np.count_nonzero(tr & ~ho)),
         "hole_pixels": int(np.count_nonzero(ho)),

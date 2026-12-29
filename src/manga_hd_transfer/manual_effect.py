@@ -787,7 +787,11 @@ def clean_manual_target_text(
     safe interior first, falling back to a true flat-colour fill only when the
     container really is flat.
     """
-    mask=(np.asarray(clear_mask)>0).astype(np.uint8)*255
+    clear_arr=np.asarray(clear_mask)
+    if clear_arr.ndim!=2 or clear_arr.shape!=target.shape[:2]:
+        raise ValueError(
+            f"清除蒙版尺寸 {clear_arr.shape} 与 TARGET 尺寸 {target.shape[:2]} 不一致")
+    mask=(clear_arr>0).astype(np.uint8)*255
     out=target.copy()
     if cv2.countNonZero(mask)==0:
         return out,{"mode":"none","pixels":0}

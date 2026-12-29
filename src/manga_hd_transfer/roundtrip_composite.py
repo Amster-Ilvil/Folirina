@@ -116,7 +116,7 @@ def align(src, ret, regions):
     if len(holdout)<10 or np.percentile(holdout,95)>2.5: raise ValueError('Landmark cross-check failed')
     return cv.warpAffine(ret,T,(w,h),flags=cv.INTER_CUBIC,borderMode=cv.BORDER_CONSTANT),dict(matches=len(pairs),inliers=int(good.sum()),quadrants=sum(tile),median_px=float(np.median(e[good])),p95_px=float(np.percentile(e[good],95)),leave_one_out_p95_px=float(np.percentile(holdout,95)),transform=T.tolist())
 
-def apply(src, aligned, registry, reviewed, *, coverage=None):
+def apply(src, aligned, registry, reviewed, *, coverage=None, pending=None):
     out=src.copy(); auth=np.zeros(src.shape[:2],bool); layers=[]
     gray=cv.cvtColor(aligned,cv.COLOR_RGB2GRAY)
     by_id={r['id']:r for r in registry}
@@ -130,9 +130,19 @@ def apply(src, aligned, registry, reviewed, *, coverage=None):
             if r['id'] not in ids:raise ValueError('Unknown reviewed region')
             old=mask_for(src.shape,r['clear'])>0; donor=mask_for(src.shape,r['donor'])>0
             allowed=old|donor
-            if np.any(checked&allowed):raise ValueError('Overlapping approved edits; review required')
+            if np.any(checked&allowed):
+                if pending is None:raise ValueError('Overlapping approved edits; review required')
+                pending[r['id']]='与其他已确认框重叠，请调整范围。'
+                continue
+            if r['kind']=='lama_ink':
+                try:plan=la.plan(src,aligned,old,donor,r,by_id[r['id']])
+                except ValueError as exc:
+                    if pending is None:raise
+                    pending[r['id']]=str(exc)
+                    continue
+                plans.append((r['id'],plan))
             checked|=allowed
-            if r['kind']=='lama_ink':plans.append((r['id'],la.plan(src,aligned,old,donor,r)))
+        if not plans:raise ValueError(next(iter(pending.values())))
         out,auth,layers=la.combine(src,plans)
     for r in reviewed:
         if r['kind']=='lama_ink':continue

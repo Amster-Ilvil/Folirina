@@ -14,7 +14,10 @@ def snap_selection(image, authorization, *, mode='dark', threshold=120,
                    close=0, fill_holes=0):
     if image.dtype!=np.uint8 or image.ndim!=3 or image.shape[2]!=3:
         raise ValueError('选区需要原尺寸 BGR 图像')
-    if not 0<=int(threshold)<=255 or not 0<=int(grow)<=12 or not 1<=int(min_area)<=1000:
+    if any(type(v) is not int for v in (threshold,grow,min_area)):
+        raise ValueError(
+            f'吸附参数必须是整数，收到 threshold={threshold!r} grow={grow!r} min_area={min_area!r}')
+    if not 0<=threshold<=255 or not 0<=grow<=12 or not 1<=min_area<=1000:
         raise ValueError('吸附参数超界')
     if type(close) is not int or not 0<=close<=12 or type(fill_holes) is not int or not 0<=fill_holes<=4096:
         raise ValueError('闭合/填孔参数超界')

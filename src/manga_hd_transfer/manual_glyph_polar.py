@@ -5,12 +5,46 @@ compatible with `ReviewBook.edit(action)` and `apply_action`.
 """
 from __future__ import annotations
 
+import warnings
+
 import cv2
 import numpy as np
 from .manual_raster import selection_mask, bitmap_selection, apply_action
 from .manual_reletter import patch_action
 from .manual_ink_transfer import exclusion_mask
 from .manual_ink_protection import protected_ink_support
+
+
+def _validate_color(name: str, value) -> tuple[int, int, int]:
+    """A colour is exactly three integer channels in [0, 255].
+
+    Anything else (300 wrapping modulo 256, -5 raising OverflowError deep in
+    uint32 arithmetic, a 2-tuple broadcasting against the patch) is rejected
+    up front with the offending value named.
+    """
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    if (not isinstance(value, (tuple, list)) or len(value) != 3
+            or any(isinstance(c, bool) or not isinstance(c, (int, np.integer))
+                   or not 0 <= int(c) <= 255 for c in value)):
+        raise ValueError(
+            f"{name} 必须是 0–255 的三通道整数颜色，收到 {value!r}")
+    return tuple(int(c) for c in value)
+
+
+def _validate_polarity_thresholds(polarity, low, high) -> None:
+    if polarity not in ("auto", "dark", "light"):
+        raise ValueError(
+            f"polarity 必须是 auto/dark/light，收到 {polarity!r}")
+    try:
+        low_f, high_f = float(low), float(high)
+    except (TypeError, ValueError):
+        raise ValueError(f"字芯阈值无效：low={low!r} high={high!r}") from None
+    if not (np.isfinite(low_f) and np.isfinite(high_f)
+            and 0 <= low_f < high_f <= 255 and high_f - low_f >= 24):
+        raise ValueError(
+            f"字芯阈值无效：需要 0<=low<high<=255 且 high-low>=24，"
+            f"收到 low={low!r} high={high!r}")
 
 
 def detect_target_panel_lines(
@@ -47,6 +81,9 @@ def build_target_erase_mask(
     protect_background: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Flood thick white outlines around TARGET seed, isolate hair, protect borders."""
+    if isinstance(max_rim_px, bool) or not isinstance(max_rim_px, (int, float, np.integer, np.floating)) \
+            or not np.isfinite(float(max_rim_px)) or not 0 <= float(max_rim_px) <= 20:
+        raise ValueError(f"max_rim_px 必须在 0–20 之间，收到 {max_rim_px!r}")
     gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
     sc = scope.astype(bool)
     seed = target_seed.astype(bool) & sc
@@ -110,11 +147,16 @@ def extract_source_glyph_planes(
     SOURCE exclusion is enforced at every stage (core, halo dilation, feathering).
     Panel lines are NEVER subtracted here so cross-frame lettering stays intact.
     """
+    _validate_polarity_thresholds(polarity, low, high)
     s_gray = cv2.cvtColor(source_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     t_gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY)
     sc = scope.astype(bool)
     allowed = sc & valid.astype(bool) & (~excluded)
-    seed = source_seed.astype(bool) & allowed
+    raw_seed = source_seed.astype(bool)
+    seed = raw_seed & allowed
+    # Clipping to the authorization/valid/exclusion boundary is a safety
+    # invariant, but it must never be silent: report how much was cut.
+    seed_clipped_pixels = int(np.count_nonzero(raw_seed & ~allowed))
     if not seed.any():
         raise ValueError("中文有效选区为空（或全部被 SOURCE 排除）")
 
@@ -255,6 +297,7 @@ def extract_source_glyph_planes(
         "white_paper_ink": bool(white_paper_ink),
         "selected_components": int(len(keep)),
         "candidate_components": total_components,
+        "seed_clipped_pixels": seed_clipped_pixels,
     }
     return ink, halo, meta
 
@@ -302,18 +345,33 @@ def make_glyph_polar_action(
         raise ValueError("图像尺寸不匹配")
     if valid is None or valid.shape != before.shape[:2]:
         raise ValueError("需要有效配准范围")
-    if polarity not in ("auto", "dark", "light") or not (0 <= low < high <= 255 and high-low >= 24):
-        raise ValueError("字芯阈值无效")
+    _validate_polarity_thresholds(polarity, low, high)
+    ink_color = _validate_color("ink_color", ink_color)
+    halo_color = _validate_color("halo_color", halo_color)
     if not -1 <= halo_radius <= 12 or not 0 <= max_rim_px <= 20 or not 0 <= feather_sigma <= 2:
         raise ValueError("描边参数无效")
     scope = selection_mask(before.shape, authorization)
     excluded = exclusion_mask(before.shape, authorization, source_exclusion)
-    src_seed = selection_mask(before.shape, source_selection) & scope
+    # Selections extending past the authorization are clipped, not rejected:
+    # the GUI paints inside the authorization bbox while the scope itself may
+    # be a non-rectangular bitmap, and old recipes must keep replaying.  The
+    # authorization stays a hard write boundary, but the clipping is recorded
+    # in diagnostics and warned about instead of happening silently.
+    clipped: dict[str, int] = {}
+
+    def _clip_to_scope(name: str, selection) -> np.ndarray:
+        raw = selection_mask(before.shape, selection)
+        clipped[name] = int(np.count_nonzero(raw & ~scope))
+        return raw & scope
+
+    src_seed = _clip_to_scope("source", source_selection)
     tgt_seed = (
-        selection_mask(before.shape, target_selection) & scope
+        _clip_to_scope("target", target_selection)
         if target_selection is not None
         else np.zeros(scope.shape, bool)
     )
+    if source_anchor_selection is not None:
+        _clip_to_scope("source_anchor", source_anchor_selection)
 
     erase_mask, panel_lines = build_target_erase_mask(
         target, tgt_seed, scope, max_rim_px=max_rim_px, protect_panel_lines=protect_panel_lines, protect_background=protect_target_background
@@ -340,8 +398,13 @@ def make_glyph_polar_action(
     # brightness heuristic or an expanded text box. AI never rewrites it.
     if flat_selection is not None and protect_panel_lines and not tgt_seed.any():
         panel_lines = detect_target_panel_lines(cv2.cvtColor(target, cv2.COLOR_BGR2GRAY))
-    flat = (selection_mask(before.shape, flat_selection) & scope & ~panel_lines
+    flat = (_clip_to_scope("flat", flat_selection) & ~panel_lines
             if flat_selection is not None else np.zeros(scope.shape, bool))
+    if any(clipped.values()):
+        warnings.warn(
+            "字形迁移选区超出授权范围，已裁剪到授权区内："
+            + "，".join(f"{name} {count}px" for name, count in clipped.items() if count),
+            UserWarning, stacklevel=2)
     # A manually drawn white-paper selection must obey the same colour
     # barrier as the click suggestion. Never whiten coloured artwork.
     if flat_value not in (0, 255):
@@ -452,6 +515,7 @@ def make_glyph_polar_action(
             "write_pixels": int(actual.sum()),
             "authorized_support_pixels": int(write_mask.sum()),
             "excluded_pixels": int((excluded & scope).sum()),
+            "selection_clipped_pixels": dict(clipped),
         },
     )
     return act

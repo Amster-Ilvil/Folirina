@@ -25,16 +25,17 @@ def automatic_white_outline(region, core_rgb, alpha, owned, palette):
     elif np.mean(core_rgb[seed].max(axis=1) <= 50) < .84:
         return 0
 
-    return _rim_width(seed)
+    return _rim_width(seed,region.get('export_kind'))
 
 
-def _rim_width(seed):
-    # Estimate stroke thickness from distance maxima, not the detection box.
-    padded = np.pad(seed.astype(np.uint8), 1)
-    distance = cv.distanceTransform(padded, cv.DIST_L2, cv.DIST_MASK_PRECISE)
-    ridges = (distance > 0) & (distance >= cv.dilate(distance, np.ones((3, 3), np.uint8)))
-    typical_radius = float(np.median(distance[ridges]))
-    return max(1, min(10, int(typical_radius * .65 + .5)))
+def _rim_width(seed, kind=None):
+    # Uniform rim: clamp(0.09 em, 2, 4) px (SFX up to 5), where em is
+    # the glyph size estimated from the ink extent.  The old
+    # stroke-radius*0.65 rule made neighbouring glyphs jump between
+    # widths; a fixed fraction of the font size stays even down a
+    # vertical column and across horizontal rows.
+    from .roundtrip_sfx_backing import estimate_em, outline_width_for_em
+    return outline_width_for_em(estimate_em(seed), kind)
 
 
 def automatic_rim_seed(region, rgb, alpha, owned, palette, paper, face_hint):
@@ -63,6 +64,10 @@ def automatic_rim_seed(region, rgb, alpha, owned, palette, paper, face_hint):
         labels[fringe]=labels[near[0][fringe],near[1][fringe]]
     seed=np.zeros_like(glyph)
     strong_seed=np.zeros_like(glyph)
+    face_skipped=[]  # (win, part, weight): solid parts rejected only as
+    # possible hollow-face keylines; rescued below when they turn out to
+    # be one radical of an otherwise seeded solid glyph (e.g. 沿, whose
+    # right side encloses counters that look like a white face).
     orphan=bool(region.get('_unassigned_style'))
     for i,(x,y,w,h,n) in enumerate(stats[1:],1):
         if n<4:continue
@@ -87,16 +92,29 @@ def automatic_rim_seed(region, rgb, alpha, owned, palette, paper, face_hint):
             # actual keyline thickness), rather than add a second outer
             # halo and fill the character's true negative space.
             if np.count_nonzero(weight & face_hint[win])>=.60*n_ink:
-                continue
+                face_skipped.append((win,part,weight));continue
             contours,_=cv.findContours(np.uint8(part),cv.RETR_EXTERNAL,cv.CHAIN_APPROX_SIMPLE)
             shell=cv.drawContours(np.zeros(part.shape,np.uint8),contours,-1,1,cv.FILLED)>0
             face=face_hint[win]&shell&~part
             if face.sum()>=max(18,.30*n_ink):
                 # A credible outlined white face already has a keyline.
-                continue
+                face_skipped.append((win,part,weight));continue
         seed[win]|=part
         strong_seed[win]|=weight
-    return seed,_rim_width(strong_seed) if strong_seed.any() else 0
+    if face_skipped and seed.any():
+        # Sibling rescue: a solid glyph whose counter-enclosing radical
+        # was rejected as a hollow face (沿 right side) must still get a
+        # rim on that radical, or the white edge breaks along the glyph.
+        # A genuinely hollow glyph has no seeded sibling strokes nearby,
+        # so it stays unseeded.  Proximity is relative to the part size.
+        dist=cv.distanceTransform(np.uint8(~seed),cv.DIST_L2,cv.DIST_MASK_PRECISE)
+        for win,part,weight in face_skipped:
+            ys,xs=np.nonzero(part)
+            if not len(ys):continue
+            reach=max(5.,.30*max(ys.max()-ys.min()+1,xs.max()-xs.min()+1))
+            if float(dist[win][part].min())<=reach:
+                seed[win]|=part;strong_seed[win]|=weight
+    return seed,_rim_width(strong_seed,region.get('export_kind')) if strong_seed.any() else 0
 
 
 def _matched_strip_siblings(gray, neutral, contours, tree, result, groups, containers):
@@ -329,6 +347,13 @@ def opaque_white_faces(donor, blocked=None, *, containers=(), return_groups=Fals
                 # Counter of an already outlined glyph, not its white face:
                 # subtract it from the backing so the aperture stays open.
                 counter=cv.drawContours(np.zeros(shape,np.uint8),contours,child,1,cv.FILLED,offset=shift)>0
+                # The contour stops on the counter wall. One pixel of fringe
+                # beside a small counter, and two beside a large one, is the
+                # antialias that otherwise stays as a pale rim. The radius
+                # follows the hole, so a thin face is not given a fixed bite.
+                radius=2 if harea>=120 else 1
+                kernel=cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*radius+1,2*radius+1))
+                counter=cv.dilate(np.uint8(counter),kernel)>0
                 inside &= ~counter
             result[roi]|=inside
             if groups is not None:groups[roi][inside]=i+1
@@ -440,12 +465,12 @@ def atomic_face_owners(groups, ink_owner, alpha, structural, unassigned, *, prot
         # owner so residual JPEG matte cannot claim an entire chamber.
         sample=boundary&(ink_owner[win]>0)&(
             ((ink_owner[win]!=unassigned)&(alpha[win]>=.22))|
-            ((ink_owner[win]==unassigned)&(alpha[win]>=.42)))
+            ((ink_owner[win]==unassigned)&(alpha[win]>=.30)))
         if not sample.any():continue
         values,counts=np.unique(ink_owner[win][sample],return_counts=True)
         preferred=int(np.argmax(counts))
         owner=int(values[preferred])
-        if counts[preferred] < .87*counts.sum():continue
+        if counts[preferred] < .65*counts.sum():continue
         if owner==unassigned:
             # A detector-free rectangular frame can have the same very thin
             # wall as a hollow letter. Reject only page-spanning, nearly
@@ -572,9 +597,12 @@ def verified_outline_apertures(donor, automatic_faces):
             j=int(tree[j,0])
         if not nested and len(witnesses)>=2:
             typical=float(np.median([v for _,v in witnesses]))
+            ring_k=cv.getStructuringElement(cv.MORPH_ELLIPSE,(7,7))
             for _,near,white in children:
                 if near>max(3.,1.80*typical):
-                    result[win]|=white&~faces
+                    ring=(cv.dilate(np.uint8(white),ring_k)>0)&~white
+                    if ring.any() and np.count_nonzero(ring&faces)>=.35*ring.sum():
+                        result[win]|=white&~faces
     return result
 
 

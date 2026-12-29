@@ -40,9 +40,26 @@ class InkPaletteDialog(QDialog):
         self.contrast.setCurrentIndex(max(0,self.contrast.findData(palette.get('contrast',''))));form.addRow('清晰强化',self.contrast)
         self.width=QSpinBox();self.width.setRange(-1,16);self.width.setSpecialValueText('自动');self.width.setSuffix(' px')
         width=edit.get('white_outline_px')
-        self.width.setValue(-1 if width is None else width);form.addRow('描边宽度',self.width)
+        self.width.setValue(-1 if width is None else width)
+        width_row=QHBoxLayout();width_row.addWidget(self.width,1)
+        # Thin/thick presets resolve through the same em-scaled rule
+        # as the automatic pipeline; the spinbox stays for fine tuning.
+        from .roundtrip_sfx_backing import outline_preset_width
+        from . import roundtrip_geometry as geo
+        em=40.
+        shape=edit.get('donor') or edit.get('clear')
+        if shape is not None:
+            try:
+                a,b,c,d=geo.bounds(shape);em=float(max(12,min(c-a,d-b)))
+            except Exception:
+                pass
+        for preset,label in [('thin','细边'),('thick','粗边')]:
+            b=QPushButton(label);b.setAccessibleName('描边'+label+'预设')
+            b.clicked.connect(lambda _v=False,p=preset:self.width.setValue(outline_preset_width(em,p)))
+            width_row.addWidget(b)
+        form.addRow('描边宽度',width_row)
         self.fill=QComboBox()
-        for key,label in [('auto','自动识别'),('hollow','透明字孔'),('white','填空心字身内部'),('solid_white','仅填封闭字孔')]:
+        for key,label in [('auto','自动识别'),('hollow','透明字孔'),('white','填空心字身内部'),('solid_white','仅填封闭字孔'),('underlay_cutout','底图挖孔透字（带白边）')]:
             self.fill.addItem(label,key)
         from .roundtrip_style_preferences import resolved_fill_mode
         self.fill.setCurrentIndex(max(0,self.fill.findData(resolved_fill_mode(edit))))

@@ -1,0 +1,35 @@
+{
+  "schema": "folirina.mode_baseline.v2",
+  "version": "3.0.0",
+  "mode": "aligned_overlay_reveal",
+  "active": true,
+  "manifest_sha256": "1ee48b93d5df3b9d741e5554a4b7f3501aeadef0cb7cff67b4701481a53fe1e3",
+  "scoped_config_sha256": "7c4f0e9df0e1ac218d9a1a2c065fc5d758e076dac55ec32ad43b50219625a38d",
+  "workflow": [
+    "page_pair",
+    "registration",
+    "target_bubbles",
+    "hole_plan",
+    "hole_render",
+    "aligned_qa",
+    "aligned_persist"
+  ],
+  "fallback_policy": "none",
+  "config_root": "aligned_overlay_reveal",
+  "ui_defaults": {},
+  "owned_code_sha256": {
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/__init__.py": "491ea82fda975c0db60287ff604a0f3f18f24332835452ebfb7da240b44a82e0",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/bridge.py": "6fa9d7038f945025e5824d532a36efb8d1df1bb22d228930710a77a315a54092",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/container_detector.py": "3cf08e1be4d43de13b863ad79b9197473459a22f367be6516d55034ead9cbeb5",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/contract.py": "4954ba0eef4ccc87ce4fb424a755c71a192047e361b42d2edddebe07ed959343",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/core.py": "364bb1db663c69a97d5f43fc4745eea85a4851705aef236c9ffe7f65f77aea21",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/definition.py": "a8a866f5958461222d314b0428a1f587bfff15fb7c72e094b39b345fde6c766c",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/hole_renderer.py": "9089aae4cd0c1afdc7915ee9ddcca470126eca258d92405493830b699ee9cd49",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/persist.py": "b2bc6370fbe2a00d3d9a184ebfdefac0476a598df6e596b2c46ad3988240fa52",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/renderer.py": "50cc7a14ac401fa3696fa8ed6d924b4f8c15d11227f12786c74f6b2cc30a07ef",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/route.py": "c9e77c154a2729478d321dcc83001976a085e184cadbbe09c4d7c7ced5cce513",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/runner.py": "027c359cfe1eb4c7fbcf7ca17c181164e608f6a0a0d9eee6b094695a91729e88",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/source_text_render.py": "f7313059a608df11b4fd4475e00092cec8d926991c2cbf1649cf865682d454e9",
+    "src/manga_hd_transfer/modes/aligned_overlay_reveal/validator.py": "1c1c71f58c882b8c0fffda15be9dd53c495a005e18e336e074d8db8fcc22f44a"
+  }
+}

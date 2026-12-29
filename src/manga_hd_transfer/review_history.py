@@ -92,8 +92,12 @@ def load_review_history(page_root: str | Path) -> dict:
     if not isinstance(obj, dict):
         obj = {"schema": "mhd.review.history.v1", "undo": [], "redo": []}
     obj.setdefault("schema", "mhd.review.history.v1")
-    obj["undo"] = list(obj.get("undo") or [])[-_MAX_HISTORY:]
-    obj["redo"] = list(obj.get("redo") or [])[-_MAX_HISTORY:]
+    # Only a real list is a stack.  Coercing e.g. the string "abc" with
+    # list() would invent entries ['a', 'b', 'c'].
+    undo = obj.get("undo")
+    redo = obj.get("redo")
+    obj["undo"] = list(undo)[-_MAX_HISTORY:] if isinstance(undo, list) else []
+    obj["redo"] = list(redo)[-_MAX_HISTORY:] if isinstance(redo, list) else []
     return obj
 
 
@@ -101,9 +105,18 @@ def record_review_state(page_root: str | Path, current_state: dict, reason: str)
     root = Path(page_root)
     hist = load_review_history(root)
     undo = list(hist.get("undo") or [])
-    # Avoid stacking byte-identical snapshots on repeated Apply clicks.
-    if not undo or undo[-1].get("state") != current_state:
-        undo.append(_entry(current_state, reason))
+    redo = list(hist.get("redo") or [])
+    top = undo[-1] if undo else None
+    top_state = top.get("state") if isinstance(top, dict) else None
+    # No-op record: the state is already the top snapshot, or (after an undo
+    # emptied the undo stack) it is exactly the state currently on disk.
+    # Recording it must not destroy the redo branch -- a repeated Apply click
+    # is not a new edit branch.  A genuinely different state still clears redo.
+    if top_state == current_state or (
+        not undo and redo and _current_overrides(root) == current_state
+    ):
+        return {"undo": len(undo), "redo": len(redo)}
+    undo.append(_entry(current_state, reason))
     hist["undo"] = undo[-_MAX_HISTORY:]
     hist["redo"] = []
     _save_json(root / _HISTORY_NAME, hist)
@@ -124,9 +137,13 @@ def undo_review_state(page_root: str | Path) -> dict | None:
     snapshot = _capture_pair(root)
     current = _current_overrides(root)
     entry = undo.pop()
+    if not isinstance(entry, dict):
+        entry = {}  # corrupt entry: restore empty state, never crash
     redo = list(hist.get("redo") or [])
     redo.append(_entry(current, f"redo:{entry.get('reason','edit')}"))
     restored = deepcopy(entry.get("state") or {})
+    if not isinstance(restored, dict):
+        restored = {}
     try:
         _save_json(root / _OVERRIDES_NAME, restored)
         hist["undo"] = undo
@@ -147,9 +164,13 @@ def redo_review_state(page_root: str | Path) -> dict | None:
     snapshot = _capture_pair(root)
     current = _current_overrides(root)
     entry = redo.pop()
+    if not isinstance(entry, dict):
+        entry = {}  # corrupt entry: restore empty state, never crash
     undo = list(hist.get("undo") or [])
     undo.append(_entry(current, f"undo:{entry.get('reason','edit')}"))
     restored = deepcopy(entry.get("state") or {})
+    if not isinstance(restored, dict):
+        restored = {}
     try:
         _save_json(root / _OVERRIDES_NAME, restored)
         hist["undo"] = undo[-_MAX_HISTORY:]

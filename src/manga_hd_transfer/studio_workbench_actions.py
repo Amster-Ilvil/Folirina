@@ -26,11 +26,10 @@ from .gui_components import (
     ImageView, Card, WorkbenchPageRail, StableComboBox, StableSpinBox, StableDoubleSpinBox,
 )
 from .io_utils import load_json, save_json, write_image
-from .review_history import review_history_counts, load_review_history
-from .font_catalog import discover_fonts, import_font_to_library, persist_font_expression, font_library_dir
+from .review_history import load_review_history
 from .review_action_state import review_action_availability
 from .review_apply import (
-    apply_review_page, apply_manual_ocr_review, clear_ocr_review_blocks, generate_remove_text_preview,
+    apply_review_page, generate_remove_text_preview,
     apply_target_layer_erase_review, reset_target_layer_erase_review, apply_target_layer_restore_review,
     reset_target_layer_restore_review, reset_manual_force_transfer_review, manual_force_auto_evidence_masks,
 )
@@ -42,8 +41,8 @@ from .manual_review_service import (
     commit_manual_effect, apply_review_history_step, apply_review_overrides_transaction, run_manual_review_transaction,
 )
 from .gui_dialogs import confirm_action
+from .studio_state import TEXT_LAYER_REPLACE
 from .studio_review_views import RunLogDialog, MaskEditorDialog
-from .studio_ocr_editor import OCRBlockEditorDialog, is_ocr_edit_mode, load_ocr_blocks
 from .studio_region_editor import (
     RegionCompositeDialog, ManualEffectDialog, _json_dict_rows, _manual_effect_unhandled_candidates,
     _manual_effect_ops_for_mode,
@@ -797,6 +796,9 @@ class WorkbenchActionsMixin:
     def _run(self): self._sync(); self.window.run_current_page()
 
     def _reprocess_current_page(self):
+        if self.window.project.mode.currentData() == TEXT_LAYER_REPLACE:
+            self.window.run_current_page(fresh_reprocess=True)
+            return
         page_dir = self._current_page_dir()
         if page_dir is None or not (page_dir/"project.json").exists():
             notify(self, "请先处理当前页，再使用“重新处理当前页”。", "warning")
@@ -897,322 +899,5 @@ class WorkbenchActionsMixin:
             atomic_copy_file(final_path,dst)
         except OSError as exc:
             logger.warning("reviewed book-final sync failed: %s",exc)
-
-    def _manual_queue(self):
-        ws=self._workspace()
-        return list(ws.review_regions) if ws is not None else []
-
-
-    @staticmethod
-    def _manual_region_key(row: dict) -> str:
-        return str(row.get("target_region_id") or row.get("target_unit_id") or row.get("target_bubble_id") or "")
-
-
-    def _ocr_editor_context(self):
-        ws=self._workspace()
-        if ws is None or ws.page_root is None or not ws.project_path or not ws.project_path.exists():
-            return None
-        try:
-            project=normalize_project(load_json(ws.project_path))
-        except Exception:
-            return None
-        mode=str(as_dict(project.get("meta")).get("transfer_mode") or self.window.state.config.transfer.mode or "").strip().lower()
-        if not is_ocr_edit_mode(mode):
-            return None
-        pair=self.window.current_pair()
-        if pair is None:
-            return None
-        source_path=ws.page_root/"source_original.png"
-        target_path=ws.page_root/"target_original.png"
-        if not source_path.exists(): source_path=Path(pair.source_path)
-        if not target_path.exists(): target_path=Path(pair.target_path)
-        return ws,project,mode,source_path,target_path
-
-
-    def _open_ocr_block_editor(self):
-        ctx=self._ocr_editor_context()
-        if ctx is None:
-            QMessageBox.information(self.window,"当前页面不可编辑","人工 OCR 需要当前页已有 project.json、SOURCE 和 TARGET。处理完成后的 Direct、精准蒙版、两种 Reveal、精准蒙版+OCR 与 OCR重排页面均可使用。")
-            return
-        ws,project,mode,source_path,target_path=ctx
-        dialog=OCRBlockEditorDialog(ws.page_root,source_path,target_path,project,self.window.state.config,mode,parent=self.window)
-        if dialog.exec()!=QDialog.DialogCode.Accepted:
-            return
-        cfg=self.window.state.config.model_copy(deep=True)
-        def done(final):
-            final=Path(str(final)); self.window.state.last_result_path=str(final); self._sync_reviewed_book_final(final)
-            self.current_view="result"
-            for b,k in self.view_buttons: b.setChecked(k=="result")
-            self.window.statusBar().showMessage("人工 OCR 文本块已保存并局部重绘。",4500); self.refresh()
-        # Rebuild/replay may read several page artifacts and render text. Keep it
-        # off the GUI thread so closing the OCR editor never freezes the workbench.
-        self.window.run_page_action(
-            "应用人工 OCR", lambda: apply_manual_ocr_review(ws.page_root,cfg), done,
-            failure_title="应用人工 OCR 失败",
-        )
-
-
-    def _reset_ocr_blocks(self):
-        ctx=self._ocr_editor_context()
-        if ctx is None:
-            return
-        ws,project,mode,_source,_target=ctx
-        rows=load_ocr_blocks(ws.page_root,mode)
-        if not rows:
-            self.window.statusBar().showMessage("当前页没有人工 OCR 文本块。",2500); return
-        if not _confirm_destructive_action(
-            self.window,
-            "清空人工 OCR",
-            f"将清空当前页 {len(rows)} 个人工 OCR 文本块，并恢复不含人工 OCR 的复核结果。\n\n这不会修改当前整页自动模式，也不会删除 Direct / 精准蒙版 / Reveal 等自动产物。",
-            confirm_text="清空",
-        ):
-            return
-        cfg=self.window.state.config.model_copy(deep=True)
-        logger.info("manual OCR clear requested mode=%s page=%s blocks=%d", mode, ws.page_root, len(rows))
-        def action():
-            return clear_ocr_review_blocks(ws.page_root,cfg)
-        def done(final):
-            final=Path(str(final)); self.window.state.last_result_path=str(final); self._sync_reviewed_book_final(final)
-            self.current_view="result"
-            for b,k in self.view_buttons: b.setChecked(k=="result")
-            logger.info("manual OCR clear completed mode=%s page=%s", mode, ws.page_root); self.window.statusBar().showMessage("已清空人工 OCR 文本块，并恢复无 OCR 复核结果。",4500); self.refresh()
-        self.window.run_page_action(
-            "清空人工 OCR", action, done, failure_title="清空人工 OCR 失败",
-        )
-
-
-    def _manual_selection_changed(self, *_args):
-        queue=self._manual_queue(); idx=self.manual_target.currentIndex()
-        if idx < 0 or idx >= len(queue):
-            return
-        row=dict(queue[idx]); key=self._manual_region_key(row)
-        page_dir=self._current_page_dir()
-        override={}
-        if page_dir is not None:
-            op=page_dir/"review_overrides.json"
-            overrides=normalize_overrides(load_json(op) if op.exists() else {})
-            for item in _json_dict_rows(overrides.get("manual_reletter")):
-                if self._manual_region_key(item)==key:
-                    override=dict(item); break
-        current={**row, **override}
-        self.manual_text.blockSignals(True)
-        self.manual_text.setPlainText(str(current.get("text") or current.get("auto_text") or ""))
-        self.manual_text.blockSignals(False)
-        ori=str(current.get("orientation") or current.get("auto_orientation") or "auto")
-        oi=self.manual_orientation.findData(ori); self.manual_orientation.setCurrentIndex(max(0,oi))
-        br=str(current.get("line_break_mode") or "smart")
-        bi=self.manual_break_mode.findData(br); self.manual_break_mode.setCurrentIndex(max(0,bi))
-        lm=str(current.get("layout_mode") or getattr(self.window.state.config.lettering,"layout_mode","smart_scaling"))
-        li=self.manual_layout_mode.findData(lm); self.manual_layout_mode.setCurrentIndex(max(0,li))
-        font_value=str(current.get("font_path") or current.get("auto_font_path") or "")
-        self.manual_font.setText(font_value)
-        if hasattr(self,"manual_font_preset"):
-            preset=font_value if font_value in {"sans","serif","rounded","comic"} else "custom"
-            pi=self.manual_font_preset.findData(preset); self.manual_font_preset.setCurrentIndex(max(0,pi))
-        self.manual_font_size.setValue(int(current.get("font_size") or current.get("auto_font_size") or 0))
-        self.manual_columns.setValue(int(current.get("columns") or 0))
-        if hasattr(self,"manual_line_spacing"):
-            spacing=current.get("line_spacing_ratio")
-            self.manual_line_spacing.setValue(float(spacing) if spacing is not None else -1.0)
-        is_auto_reletter=str(row.get("review_kind") or "")=="reletter_auto"
-        self.manual_reset.setEnabled(bool(is_auto_reletter and override))
-        self.candidate_accept.setEnabled(not is_auto_reletter)
-        self.candidate_restore.setEnabled(not is_auto_reletter)
-        self._refresh_review_history_status()
-
-
-    def _apply_manual_font_preset(self):
-        value=str(self.manual_font_preset.currentData() or "custom") if hasattr(self,"manual_font_preset") else "custom"
-        if value != "custom": self.manual_font.setText(value)
-
-
-    def _refresh_manual_font_catalog(self, *, force: bool = False):
-        if not hasattr(self, "manual_font_catalog"):
-            return
-        current=self.manual_font.text().strip(); self.manual_font_catalog.blockSignals(True); self.manual_font_catalog.clear(); self.manual_font_catalog.addItem("选择字体库字体", "")
-        for row in discover_fonts(limit=180, force=force):
-            self.manual_font_catalog.addItem(str(row.get("name") or Path(str(row.get("path") or "")).stem), str(row.get("path") or ""))
-        idx=self.manual_font_catalog.findData(current) if current else -1; self.manual_font_catalog.setCurrentIndex(max(0,idx)); self.manual_font_catalog.blockSignals(False)
-        self.manual_font_catalog.setToolTip(f"Folirina 持久字体库：{font_library_dir()}")
-
-
-    def _apply_manual_catalog_font(self):
-        if not hasattr(self, "manual_font_catalog"):
-            return
-        path=str(self.manual_font_catalog.currentData() or "").strip()
-        if path:
-            self.manual_font.setText(path)
-            if hasattr(self, "manual_font_preset"):
-                idx=self.manual_font_preset.findData("custom")
-                if idx>=0: self.manual_font_preset.setCurrentIndex(idx)
-
-
-    def _persist_manual_font_expression(self):
-        raw=self.manual_font.text().strip()
-        if not raw:
-            return
-        try:
-            stored=persist_font_expression(raw, strict=True)
-        except Exception as exc:
-            self.window.statusBar().showMessage(f"字体不可用：{exc}", 4500); return
-        if stored != raw:
-            self.manual_font.setText(stored); self._refresh_manual_font_catalog()
-
-
-    def _choose_manual_reletter_font(self):
-        start=str(Path.home())
-        current=self.manual_font.text().strip()
-        if current and Path(current).exists(): start=str(Path(current).parent)
-        path,_=QFileDialog.getOpenFileName(self,"导入当前 Region 字体到 Folirina 字体库",start,"Fonts (*.ttf *.ttc *.otf *.otc);;All files (*)")
-        if not path:
-            return
-        try:
-            row=import_font_to_library(path)
-        except Exception as exc:
-            QMessageBox.warning(self,"字体导入失败",str(exc)); return
-        self.manual_font.setText(str(row.get("path") or "")); self._refresh_manual_font_catalog()
-
-
-    def _refresh_review_history_status(self):
-        page_dir=self._current_page_dir()
-        if page_dir is None or not hasattr(self,"manual_history_status"):
-            return
-        undo_n,redo_n=review_history_counts(page_dir)
-        self.manual_history_status.setText(f"历史 {undo_n} / 重做 {redo_n}")
-        self.manual_undo.setEnabled(undo_n>0); self.manual_redo.setEnabled(redo_n>0)
-
-
-    def _reset_manual_reletter(self):
-        ws=self._workspace(); queue=self._manual_queue(); idx=self.manual_target.currentIndex()
-        if ws is None or ws.page_root is None or not queue or idx < 0 or idx >= len(queue):
-            return
-        row=dict(queue[idx]); key=self._manual_region_key(row)
-        if not key: return
-        page_dir=ws.page_root; path=page_dir/"review_overrides.json"
-        overrides=normalize_overrides(load_json(path) if path.exists() else {})
-        entries=[x for x in _json_dict_rows(overrides.get("manual_reletter")) if self._manual_region_key(x)!=key]
-        overrides["manual_reletter"]=entries
-        overrides["status"]="reviewed" if not entries else "reviewed_with_manual_reletter"
-        try:
-            project_now=normalize_project(load_json(ws.project_path))
-            overrides["owner_transfer_mode"]=str(as_dict(project_now.get("meta")).get("transfer_mode", "") or self.window.state.config.transfer.mode)
-        except Exception:
-            overrides["owner_transfer_mode"]=str(self.window.state.config.transfer.mode)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            tx=apply_review_overrides_transaction(page_dir,overrides,self.window.state.config.model_copy(deep=True),history_reason="reset_manual_reletter")
-            final=tx.final_reviewed
-            self.window.state.last_result_path=str(final); self._sync_reviewed_book_final(final)
-            self.current_view="result"
-            for b,k in self.view_buttons: b.setChecked(k=="result")
-            self.window.statusBar().showMessage(f"已恢复自动重排：{key}",4500)
-            self.refresh()
-        except Exception as exc: QMessageBox.critical(self,"恢复自动重排失败",str(exc))
-        finally: QApplication.restoreOverrideCursor()
-
-
-    def _apply_manual_reletter(self):
-        ws=self._workspace()
-        queue=self._manual_queue()
-        idx=self.manual_target.currentIndex()
-        text=self.manual_text.toPlainText().strip()
-        if ws is None or ws.page_root is None or not ws.project_path or not ws.project_path.exists() or not queue or idx < 0 or idx >= len(queue):
-            QMessageBox.information(self,"没有待补文字","当前页没有需要人工补全的气泡。")
-            return
-        if not text:
-            notify(self, "请先输入这个气泡的完整中文译文。", "warning")
-            return
-        page_dir=ws.page_root
-        try:
-            managed_font=persist_font_expression(self.manual_font.text().strip(), strict=True)
-        except Exception as exc:
-            QMessageBox.warning(self,"字体不可用",str(exc)); return
-        if managed_font != self.manual_font.text().strip():
-            self.manual_font.setText(managed_font); self._refresh_manual_font_catalog()
-        row=dict(queue[idx])
-        override_path=page_dir/"review_overrides.json"
-        overrides=normalize_overrides(load_json(override_path) if override_path.exists() else {})
-        entries=_json_dict_rows(overrides.get("manual_reletter"))
-        region_key=self._manual_region_key(row)
-        target_id=str(row.get("target_bubble_id", ""))
-        item={
-            "review_kind": str(row.get("review_kind") or ""),
-            "target_region_id": str(row.get("target_region_id") or ""),
-            "target_unit_id": str(row.get("target_unit_id") or ""),
-            "target_bubble_id": target_id,
-            "target_bbox": as_list(row.get("target_bbox")),
-            "text": text,
-            "orientation": self.manual_orientation.currentData() or "auto",
-            "line_break_mode": self.manual_break_mode.currentData() or "smart",
-            "layout_mode": self.manual_layout_mode.currentData() or "smart_scaling",
-            "font_path": managed_font,
-            "font_size": int(self.manual_font_size.value()),
-            "columns": int(self.manual_columns.value()),
-            "line_spacing_ratio": None if float(self.manual_line_spacing.value()) < 0 else float(self.manual_line_spacing.value()),
-            "reason": row.get("reason", ""),
-        }
-        entries=[x for x in entries if self._manual_region_key(x) != region_key]
-        entries.append(item)
-        overrides["manual_reletter"]=entries
-        # Bubble-candidate decisions belong only to Direct/Mask review. Successful
-        # reletter regions are edited by immutable region id and never co-opt those
-        # route-specific restore/accept lists.
-        if str(row.get("review_kind") or "") != "reletter_auto":
-            overrides["restore_target_bubbles"]=[x for x in list(overrides.get("restore_target_bubbles",[]) or []) if str(x)!=target_id]
-            overrides["accept_candidate_targets"]=[x for x in list(overrides.get("accept_candidate_targets",[]) or []) if str(x)!=target_id]
-        overrides["status"]="reviewed_with_manual_reletter"
-        try:
-            project_now=normalize_project(load_json(ws.project_path))
-            overrides["owner_transfer_mode"]=str(as_dict(project_now.get("meta")).get("transfer_mode", "") or self.window.state.config.transfer.mode)
-        except Exception:
-            overrides["owner_transfer_mode"]=str(self.window.state.config.transfer.mode)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            tx=apply_review_overrides_transaction(page_dir,overrides,self.window.state.config.model_copy(deep=True),history_reason="apply_manual_reletter")
-            final=tx.final_reviewed
-            self.window.state.last_result_path=str(final)
-            pair=self.window.current_pair(); page_id=page_id_for_pair(pair) if pair is not None else ""
-            p=self.window.state.projects_by_page.get(page_id)
-            if p is not None: p.artifacts["final"]=str(final)
-            self._sync_reviewed_book_final(final)
-            self.current_view="result"
-            for b,k in self.view_buttons: b.setChecked(k=="result")
-            self.window.statusBar().showMessage(f"已更新重排文字：{region_key or target_id}",5000)
-            self.refresh()
-        except Exception as exc:
-            QMessageBox.critical(self,"补字失败",str(exc))
-        finally:
-            QApplication.restoreOverrideCursor()
-
-
-    def _set_candidate_decision(self, action: str):
-        ws=self._workspace(); queue=self._manual_queue(); idx=self.manual_target.currentIndex()
-        if ws is None or ws.page_root is None or not ws.project_path or not ws.project_path.exists() or not queue or idx < 0 or idx >= len(queue):
-            QMessageBox.information(self,"没有待复核中文","当前页没有低置信中文候选。")
-            return
-        page_dir=ws.page_root; row=dict(queue[idx]); tid=str(row.get("target_bubble_id", ""))
-        override_path=page_dir/"review_overrides.json"; overrides=normalize_overrides(load_json(override_path) if override_path.exists() else {})
-        accepted=set(map(str,overrides.get("accept_candidate_targets",[]) or [])); restored=set(map(str,overrides.get("restore_target_bubbles",[]) or []))
-        entries=[x for x in _json_dict_rows(overrides.get("manual_reletter")) if str(x.get("target_bubble_id", "")) != tid]
-        if action=="accept": accepted.add(tid); restored.discard(tid); overrides["status"]="reviewed_candidate_accepted"
-        else: restored.add(tid); accepted.discard(tid); overrides["status"]="reviewed_candidate_restored"
-        overrides["accept_candidate_targets"]=sorted(accepted); overrides["restore_target_bubbles"]=sorted(restored); overrides["manual_reletter"]=entries
-        try:
-            project_now=normalize_project(load_json(ws.project_path))
-            overrides["owner_transfer_mode"]=str(as_dict(project_now.get("meta")).get("transfer_mode", "") or self.window.state.config.transfer.mode)
-        except Exception:
-            overrides["owner_transfer_mode"]=str(self.window.state.config.transfer.mode)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            tx=apply_review_overrides_transaction(page_dir,overrides,self.window.state.config.model_copy(deep=True),history_reason=f"candidate_{action}")
-            final=tx.final_reviewed; self.window.state.last_result_path=str(final)
-            pair=self.window.current_pair(); page_id=page_id_for_pair(pair) if pair is not None else ""; p=self.window.state.projects_by_page.get(page_id)
-            if p is not None: p.artifacts["final"]=str(final)
-            self._sync_reviewed_book_final(final)
-            self.current_view="result"
-            for b,k in self.view_buttons: b.setChecked(k=="result")
-            self.window.statusBar().showMessage(("已接受中文候选：" if action=="accept" else "已还原日文：")+tid,5000); self.refresh()
-        except Exception as exc: QMessageBox.critical(self,"复核操作失败",str(exc))
-        finally: QApplication.restoreOverrideCursor()
 
 __all__ = ["WorkbenchActionsMixin"]

@@ -10,6 +10,9 @@ from .manual_reletter import patch_action
 
 
 def kernel(radius):
+    if isinstance(radius, bool) or not isinstance(radius, (int, np.integer)) or int(radius) < 0:
+        raise ValueError(f'kernel 半径必须是非负整数，收到 {radius!r}')
+    radius = int(radius)
     return cv2.getStructuringElement(cv2.MORPH_ELLIPSE,(2*radius+1,2*radius+1))
 
 

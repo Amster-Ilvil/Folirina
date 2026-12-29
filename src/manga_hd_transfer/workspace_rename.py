@@ -100,6 +100,27 @@ def _live_records(root,sections):
                     yield path
 
 
+def _repair_moved_paths(value, root, names):
+    """Reconnect paths from a moved project when the relative file exists."""
+    if isinstance(value,(str,Path)):
+        path=Path(value)
+        if not path.is_absolute() or path.exists():
+            return value
+        for parent in path.parents:
+            if parent.name not in names:
+                continue
+            candidate=root/path.relative_to(parent)
+            if candidate.exists() and candidate.resolve().is_relative_to(root):
+                return candidate if isinstance(value,Path) else str(candidate)
+        return value
+    if isinstance(value,dict):
+        return {_repair_moved_paths(k,root,names):_repair_moved_paths(v,root,names)
+                for k,v in value.items()}
+    if isinstance(value,list):
+        return [_repair_moved_paths(v,root,names) for v in value]
+    return value
+
+
 def rename_workspace(project,name,*,marker,sections,reserved=()):
     """Stage changed JSON, move directory, then publish; rollback on any error.
 
@@ -115,8 +136,6 @@ def rename_workspace(project,name,*,marker,sections,reserved=()):
     _assert_idle(root)
     info=load_json(root/marker)
     if not isinstance(info,dict):raise ValueError('项目清单损坏。')
-    if root==target and info.get('name')==target.name:
-        return root
     stage=Path(tempfile.mkdtemp(prefix='.folirina-rename-',dir=root.parent))
     holding=stage/'project'
     changes=[]
@@ -131,10 +150,22 @@ def rename_workspace(project,name,*,marker,sections,reserved=()):
             except (UnicodeError,ValueError):
                 if path==root/marker:raise ValueError('项目清单损坏。')
                 continue
-            new_data=rebase(data,root,target)
+            original_data=data
+            # A folder may already have been renamed in Finder. Its manifest
+            # still holds the previous name, which can identify stale paths.
+            previous_name=info.get('name')
+            if (isinstance(previous_name,str) and previous_name not in ('','.','..')
+                    and Path(previous_name).name==previous_name):
+                previous=root.with_name(previous_name)
+                if previous!=root and not previous.exists():
+                    data=rebase(data,previous,root,existing_only=False)
+            names={root.name}
+            if isinstance(info.get('name'),str):names.add(info['name'])
+            data=_repair_moved_paths(data,root,names)
+            new_data=rebase(data,root,target,existing_only=False)
             if path==root/marker:
                 new_data.update(name=target.name,updated_at=_now_iso())
-            if new_data==data:continue
+            if new_data==original_data:continue
             backup=stage/'backup'/rel
             backup.parent.mkdir(parents=True,exist_ok=True)
             shutil.copy2(path,backup)
@@ -142,6 +173,9 @@ def rename_workspace(project,name,*,marker,sections,reserved=()):
             save_json(fresh,new_data)
             if path!=root/marker:shutil.copystat(path,fresh)
             changes.append(rel)
+        if root==target and not changes:
+            shutil.rmtree(stage)
+            return root
         _assert_idle(root)
         _target(root,target.name,reserved)
         for rel in changes:

@@ -218,7 +218,8 @@ def list_projects(root: Path, extra=()) -> list[Path]:
     root = Path(root).expanduser().resolve()
     results = {}
     candidates = [Path(p) for p in extra if p]
-    for container in [root / GROUP, root]:
+    from .workspace_series import folders
+    for container in [root / GROUP, root, *folders(root / GROUP)]:
         if container.is_dir() and not container.is_symlink():
             try:
                 candidates.extend(container.iterdir())
@@ -248,10 +249,10 @@ def rename_project(workspace_root: Path,path: Path,name: str) -> Path:
     if project==group or group.is_relative_to(project):
         raise ValueError("这是工作区容器，不是独立项目。")
     require_manifest(project)
-    return rename_workspace(project,name,marker=MARKER,sections=(RECORD_DIR,),reserved=(GROUP,'projects'))
+    return rename_workspace(project,name,marker=MARKER,sections=(RECORD_DIR,),reserved=(GROUP,'projects','中日替换'))
 
 
-def reset_processing(path: Path) -> Path:
+def reset_processing(path: Path, workspace_root: Path | None = None) -> Path:
     original = Path(path).expanduser()
     if original.is_symlink():
         raise ValueError("不能重置链接指向的工作区。")
@@ -261,7 +262,8 @@ def reset_processing(path: Path) -> Path:
     updated = manifest["pages"] != [p.name for p in sources]
     return reset_sections(root, STORAGE_ROOTS, STORAGE_ROOTS,
                           after=(lambda: write_queue(root, sources)) if updated else None,
-                          metadata_files=(MARKER,) if updated else ())
+                          metadata_files=(MARKER,) if updated else (),
+                          recovery_parent=(Path(workspace_root).resolve() / GROUP) if workspace_root else None)
 
 
 def delete_project(workspace_root: Path, path: Path) -> Path:
@@ -275,7 +277,8 @@ def delete_project(workspace_root: Path, path: Path) -> Path:
     require_manifest(root)
     # Moving a verified project is safe even if an original page is offline or
     # has been removed. Opening it and deleting it need not have identical requirements.
-    if root.parent != group:
+    from .workspace_series import folders
+    if root.parent not in (group, *folders(group)):
         # Portable projects can be managed too, but a folder
         # containing unrelated top-level data must never be retired wholesale.
         unknown = [item.name for item in root.iterdir()
@@ -283,7 +286,8 @@ def delete_project(workspace_root: Path, path: Path) -> Path:
                    and not (item.name == ".DS_Store" and not item.is_symlink() and item.is_file())]
         if unknown:
             raise ValueError("此搬移工作区含其他文件，请先移走它们；项目未删除。")
-    return retire(root)
+    group.mkdir(parents=True, exist_ok=True)
+    return retire(root, recovery_parent=group)
 
 
 # Generated file stems are parsed by section rather than using a prefix glob:

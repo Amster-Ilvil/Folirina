@@ -47,7 +47,7 @@ def _runs(ink, *, robust=False):
     return [(int(y[0]),int(y[-1])+1) for y in ys if len(y)>=5]
 
 
-def _scope_plan(src,donor,sc,dc):
+def _scope_plan(src,donor,sc,dc,region=None):
     x,y,w,h=cv.boundingRect(np.uint8(sc|dc))
     if not (8<=w<=550 and 8<=h<=650 and w*h<=215000):
         raise ValueError('这个按钮只用于一个已复核文字组，请缩小框。')
@@ -58,8 +58,18 @@ def _scope_plan(src,donor,sc,dc):
     if la._same_raster(s,d,a&b):raise ValueError('两版字形近似，先保留原字。')
     # Protect a verified, matching bubble edge, not neighbouring drawing.
     frame=la._shared_frame(og,cg,a)
+    donor_frame=la._shared_frame(cg,og,b)
+    if region is not None:
+        go=la._glyph_support(region.get('cleanup_glyph_mask'),src.shape[:2],sc,sl)
+        gd=la._glyph_support(region.get('donor_glyph_mask'),src.shape[:2],dc,sl)
+        if go is not None and gd is not None:
+            if la._same_glyphs(og,cg,go[0],gd[0]):raise ValueError('两版字形近似，先保留原字。')
+            frame=a&~la._glyph_zone(og,go[0],a,go[1])[0]
+            donor_frame=b&~la._glyph_zone(cg,gd[0],b,gd[1])[0]
+            frame=frame|la._shared_rules(og,cg,a)
+            donor_frame=donor_frame|la._shared_rules(cg,og,b)
     old=_text_cores(np.where(frame,255,og).astype(np.uint8),a&~frame,outlined=False)
-    new=_text_cores(cg,b,outlined=True)
+    new=_text_cores(np.where(donor_frame,255,cg).astype(np.uint8),b&~donor_frame,outlined=True)
     if min(old.sum(),new.sum())<50:
         raise ValueError('没有可靠分离出两版笔画，未修改。')
     clean=la._expand(old,3)&a&~frame
@@ -97,7 +107,7 @@ def _scope_plan(src,donor,sc,dc):
 
 
 
-def _plan_for_review(src, donor, clear, take, selected):
+def _plan_for_review(src, donor, clear, take, selected, region=None):
     """Keep the existing plain preview, but respect the paired ink selector."""
     style=selected.get('ink_style','plain')
     if style=='auto':
@@ -107,12 +117,19 @@ def _plan_for_review(src, donor, clear, take, selected):
         if not clear.any() or not take.any() or color.shape!=(3,) or not np.isfinite(color).all() or np.any((color<0)|(color>255)):
             raise ValueError('清字框、译字框或字色无效。')
         style=la._choose_auto(_gray(src[sl]),_gray(donor[sl]),clear[sl],take[sl],color)
+    if region is not None and selected.get('ink_style','plain')=='auto' and style in ('plain','outlined'):
+        try:
+            shared=la.plan(src,donor,clear,take,dict(selected,_paired_verified=True),region)
+        except ValueError:
+            shared=None
+        if shared is not None and shared.style=='outlined':
+            return shared
     if style=='plain':
-        return _scope_plan(src,donor,clear,take)
+        return _scope_plan(src,donor,clear,take,region)
     # The whole-page paired compositor already handles white, outlined and
     # chromatic ink. Reuse those exact guards/masks rather than treating the
     # donor as dark ink on white or pasting its background.
-    return la.plan(src,donor,clear,take,dict(selected,ink_style=style,_paired_verified=True))
+    return la.plan(src,donor,clear,take,dict(selected,ink_style=style,_paired_verified=True),region)
 
 
 def repair_one(jp,cn,registered,meta,selected,peers,base,out,*,stopped=lambda:False):
@@ -132,7 +149,8 @@ def repair_one(jp,cn,registered,meta,selected,peers,base,out,*,stopped=lambda:Fa
             if any(np.any((ms|ds) & (mask_for(src.shape,validate(r[k],w,h))>0)) for k in ('clear','donor')):
                 raise ValueError('这个框和其他已确认框重叠，未替换。')
     if stopped():return None
-    p=_plan_for_review(src,donor,ms,ds,selected)
+    region=next((r for r in meta.get('regions',[]) if r.get('id')==selected['id']),None)
+    p=_plan_for_review(src,donor,ms,ds,selected,region)
     if stopped():return None
     result,authority,reports=la.combine(src,[(selected['id'],p)])
     if stopped():return None

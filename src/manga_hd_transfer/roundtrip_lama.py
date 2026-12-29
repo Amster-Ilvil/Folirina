@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import cv2 as cv
 import numpy as np
 
-from .review_outline_guard import conservative_outline_mask, exact_gray
+from .structured_background_guard import conservative_outline_mask, exact_gray
 from .roundtrip_flat_lettering import base_and_clear, lifted_alpha
 
 
@@ -92,23 +92,111 @@ def _touched_text_edge(gray, scope):
 
 
 def _shared_frame(a, b, scope):
-    """Protect only a registered dark line that continues outside the edit."""
-    hard=(a<125)&(b<125)
-    n,labels,stats,_=cv.connectedComponentsWithStats(hard.astype(np.uint8),8)
+    """Protect a dark line on `a` that continues outside the edit and that `b` also draws.
+
+    Two scans of one page rarely agree pixel for pixel, so the second edition
+    only has to show a dark line within a couple of pixels.
+    """
+    ink=a<142
+    n,labels,stats,_=cv.connectedComponentsWithStats(ink.astype(np.uint8),8)
     edge=scope&~cv.erode(scope.astype(np.uint8),np.ones((5,5),np.uint8)).astype(bool)
     ring=_expand(scope,6)&~scope
+    witness=_expand(b<150,2)
     keep=np.zeros(scope.shape,bool)
-    for i in np.unique(labels[edge & hard]):
+    for i in np.unique(labels[edge & ink]):
         if i==0:continue
         x,y,w,h,area=stats[i]
         if area<14 or max(w,h)<12:continue
         sl=np.s_[y:y+h,x:x+w]
         c=labels[sl]==i
-        if np.count_nonzero(c&ring[sl])>=8 and np.count_nonzero(c&~scope[sl])>=12:
-            keep[sl]|=c
-    # One antialias pixel at most, and only if the second edition provides
-    # substantially the same shade. Do not protect its unrelated lettering.
-    return _expand(keep,1)&(np.abs(a.astype(np.int16)-b.astype(np.int16))<=25)
+        if np.count_nonzero(c&ring[sl])<8 or np.count_nonzero(c&~scope[sl])<12:continue
+        inside=c&scope[sl]
+        if not inside.any() or np.mean(witness[sl][inside])<.85:continue
+        keep[sl]|=c
+    # Cover the line's own antialiased fringe.
+    return keep|(_expand(keep,2)&(a<235))
+
+
+def _glyph_support(payload, shape, scope, sl):
+    """Detector glyph mask for one side, or None when it no longer fits the scope."""
+    if not isinstance(payload,dict) or not payload:return None
+    from .koharu_mask_codec import decode_mask
+    try:
+        raw=decode_mask(payload,shape)>0
+        grid=payload['canvas']
+        step=max(shape[0]/max(1,grid[0]),shape[1]/max(1,grid[1]))
+    except (KeyError,TypeError,ValueError,cv.error):
+        return None
+    total=int(raw.sum())
+    if total<12:return None
+    inside=raw&scope
+    count=int(inside.sum())
+    if count<.70*total or count>.86*scope.sum():return None
+    return raw[sl],int(np.clip(round(3*step),3,8))
+
+
+def _same_glyphs(og, cg, mo, md):
+    """Untranslated lettering keeps the same strokes in both editions."""
+    union=int((mo|md).sum())
+    if not union or (mo&md).sum()<.55*union:return False
+    old=(og<128)&_expand(mo,3); new=(cg<128)&_expand(md,3)
+    if old.sum()<12 or new.sum()<12:return False
+    return bool(np.mean(_expand(new,2)[old])>.88 and np.mean(_expand(old,2)[new])>.88)
+
+
+def _shared_rules(a, b, scope):
+    """Long thin strokes drawn identically on both editions, such as a speech rule."""
+    ink=(a<200)&scope
+    joined=cv.morphologyEx(ink.astype(np.uint8),cv.MORPH_CLOSE,np.ones((3,3),np.uint8))
+    n,labels,stats,_=cv.connectedComponentsWithStats(joined,8)
+    witness=_expand(b<215,2)
+    keep=np.zeros(scope.shape,bool)
+    for i,(x,y,w,h,area) in enumerate(stats[1:],1):
+        if max(w,h)<24 or max(w,h)<6*max(1,min(w,h)):continue
+        sl=np.s_[y:y+h,x:x+w]
+        c=labels[sl]==i
+        if np.mean(witness[sl][c])>.9:keep[sl]|=c
+    return _expand(keep,2)&scope
+
+
+def _over_artwork(image, glyph, scope):
+    ring=_expand(glyph,14)&~_expand(glyph,5)&scope
+    if ring.sum()<64:ring=_expand(glyph,14)&~_expand(glyph,5)
+    if ring.sum()<64:return False
+    px=image[ring]
+    gray=cv.cvtColor(px[None],cv.COLOR_RGB2GRAY)[0]
+    return float(np.mean((gray<200)|(np.ptp(px,axis=1)>25)))>.2
+
+
+def _artwork_plan(src, cn, region, row):
+    """Lettering over artwork: clear the old glyph with its rim and redraw the new one."""
+    from .roundtrip_paired_lama_layer import _local_plan
+    p=_local_plan(src,cn,region,row,smart_outline=True,faithful_face=True,face_variant='restore')
+    l,t,r,b=p['rect']
+    alpha=p['opacity']
+    color=np.rint(p['premul']/np.maximum(alpha,1e-8)).clip(0,255).astype(np.uint8)
+    opacity=(np.rint(alpha*255)/255).astype(np.float32)
+    layer=np.repeat(color[...,None],3,axis=2)
+    layer[opacity==0]=0
+    return InkPlan(p['clean'],opacity,layer,'outlined',(l,t,r-l,b-t))
+
+
+def _glyph_zone(gray, glyph, scope, reach):
+    """Pixels that belong to the detected lettering, including its stroke fringes."""
+    near=_expand(glyph,reach)
+    ink=gray<200
+    n,labels,stats,_=cv.connectedComponentsWithStats(ink.astype(np.uint8),8)
+    overlap=np.bincount(labels[glyph&ink],minlength=n)
+    area=stats[:,4]
+    owned=(overlap>=.5*np.maximum(area,1))&(overlap>0)
+    owned[0]=False
+    strokes=owned[labels]
+    zone=near|_expand(strokes,2)
+    # A long drawing line that merely grazes the lettering stays on the page.
+    foreign=(overlap<.5*np.maximum(area,1))&(area>=40)
+    foreign[0]=False
+    zone&=~(foreign[labels]&~glyph)
+    return zone&scope, strokes
 
 
 def _flat_proof(source, clear, *, bright=False, scope=None):
@@ -162,14 +250,16 @@ def _choose_auto(a,b,o,d,color):
     return 'outlined' if ma<184 else 'plain'
 
 
-def plan(src, cn, old_scope, donor_scope, row):
+def plan(src, cn, old_scope, donor_scope, row, region=None):
     """Reject unreliable glyph support, not large verified rectangles. RGB data."""
     old_scope=np.asarray(old_scope,dtype=bool); donor_scope=np.asarray(donor_scope,dtype=bool)
     union=old_scope|donor_scope
     x,y,w,h=cv.boundingRect(union.astype(np.uint8))
-    from .roundtrip_area_budget import within_roi_budget
-    if not (w>=6 and h>=6 and within_roi_budget(w,h)):
-        raise ValueError('LaMa 选区过小或超过当前设备安全内存预算。')
+    from .roundtrip_area_budget import budget_error_message, within_roi_budget
+    if w < 6 or h < 6:
+        raise ValueError('LaMa 选区过小。')
+    if not within_roi_budget(w,h):
+        raise ValueError(budget_error_message('LaMa 选区'))
     # Local arrays keep temporary allocations proportional to a text group.
     # Retain real surrounding pixels for the outline guard. Cropping exactly to
     # the reviewed rectangle makes all pixels in scope and defeats that guard.
@@ -180,9 +270,14 @@ def plan(src, cn, old_scope, donor_scope, row):
     o,d=old_scope[sl],donor_scope[sl]
     if o.sum()<24 or d.sum()<24:raise ValueError('清字框或译字框过小。')
     a,b=src[sl],cn[sl]
-    if _same_raster(a,b,o&d):
-        raise ValueError('供图字形与原图过于相似，可能未翻译；保留原字。')
+    glyphs=None
+    if region is not None and row.get("_paired_verified"):
+        go=_glyph_support(region.get('cleanup_glyph_mask'),src.shape[:2],old_scope,sl)
+        gd=_glyph_support(region.get('donor_glyph_mask'),src.shape[:2],donor_scope,sl)
+        if go is not None and gd is not None:glyphs=(go,gd)
     cg,og=cv.cvtColor(b,cv.COLOR_RGB2GRAY),cv.cvtColor(a,cv.COLOR_RGB2GRAY)
+    if _same_raster(a,b,o&d) or (glyphs is not None and _same_glyphs(og,cg,glyphs[0][0],glyphs[1][0])):
+        raise ValueError('供图字形与原图过于相似，可能未翻译；保留原字。')
     color=np.asarray(row.get('color',[24,24,24]),dtype=np.float32)
     if color.shape!=(3,) or not np.isfinite(color).all() or np.any((color<0)|(color>255)):
         raise ValueError('字色无效。')
@@ -192,6 +287,13 @@ def plan(src, cn, old_scope, donor_scope, row):
     scoped_paper=None
     if style=='auto':
         style=_choose_auto(og,cg,o,d,color)
+        if glyphs is not None and style in ('plain','outlined') and (
+                style=='outlined' or _over_artwork(a,glyphs[0][0],o) or _over_artwork(b,glyphs[1][0],d)):
+            try:
+                return _artwork_plan(src,cn,region,row)
+            except (KeyError,TypeError,ValueError,cv.error) as exc:
+                if style=='plain':
+                    raise ValueError(f'文字压在画面上，无法可靠分离：{exc}') from exc
     if style=='color':
         if np.ptp(color)<=35:raise ValueError('请用字色指定足够饱和的拟声颜色。')
         hue=int(cv.cvtColor(color.astype(np.uint8).reshape(1,1,3),cv.COLOR_RGB2HSV)[0,0,0])
@@ -259,12 +361,28 @@ def plan(src, cn, old_scope, donor_scope, row):
         # In a verified paired page, a matching line anchored outside the
         # edit can be a speech-balloon border crossing a tight review shape.
         # Remove it from both inputs to the ink extractor, never from the page.
-        guard_o=_shared_frame(og,cg,o) if row.get("_paired_verified") else np.zeros_like(o)
-        guard_d=_shared_frame(og,cg,d) if row.get("_paired_verified") else np.zeros_like(d)
-        og_edge=np.where(guard_o,255,og).astype(np.uint8)
-        cg_edge=np.where(guard_d,255,cg).astype(np.uint8)
-        if _touched_text_edge(og_edge,o) or _touched_text_edge(cg_edge,d):
-            raise ValueError('笔画贴到复核框边缘，可能截掉文字；请扩大或调整这一个框。')
+        if glyphs is not None:
+            # The detector already located the lettering on both editions.
+            # Balloon borders and artwork inside the rectangle are not ink.
+            (mo,ro),(md,rd)=glyphs
+            zone_o,strokes_o=_glyph_zone(og,mo,o,ro)
+            zone_d,strokes_d=_glyph_zone(cg,md,d,rd)
+            guard_o,guard_d=o&~zone_o,d&~zone_d
+            guard_o=guard_o|_shared_rules(og,cg,o)
+            guard_d=guard_d|_shared_rules(cg,og,d)
+            for gray,glyph,strokes,scope in ((og,mo,strokes_o,o),(cg,md,strokes_d,d)):
+                edge=scope&~cv.erode(scope.astype(np.uint8),np.ones((5,5),np.uint8)).astype(bool)
+                cut=edge&(glyph|strokes)&(gray<142)
+                outside=glyph&~scope&(gray<142)
+                if np.count_nonzero(cut)>=9 and np.count_nonzero(outside)>=9:
+                    raise ValueError('笔画贴到复核框边缘，可能截掉文字；请扩大或调整这一个框。')
+        else:
+            guard_o=_shared_frame(og,cg,o) if row.get("_paired_verified") else np.zeros_like(o)
+            guard_d=_shared_frame(cg,og,d) if row.get("_paired_verified") else np.zeros_like(d)
+            og_edge=np.where(guard_o,255,og).astype(np.uint8)
+            cg_edge=np.where(guard_d,255,cg).astype(np.uint8)
+            if _touched_text_edge(og_edge,o) or _touched_text_edge(cg_edge,d):
+                raise ValueError('笔画贴到复核框边缘，可能截掉文字；请扩大或调整这一个框。')
         ds,db,dcore=base_and_clear(b,(d&~guard_d).astype(np.uint8)*255,color.tolist())
         os,_,ocore=base_and_clear(a,(o&~guard_o).astype(np.uint8)*255,color.tolist())
         clean=np.zeros(o.shape,bool);clean[os]=ocore&o[os]

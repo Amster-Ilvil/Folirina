@@ -582,7 +582,7 @@ def masks_and_matte(source, donor, coverage, regions, reviews, *, early=None, im
         edit=edits.get(key,{})
         ax,ay,bx,by=r['gemini_context_bbox_xyxy']
         own=np.s_[ay:by,ax:bx]
-        width=effective_white_outline_px(edit,r.get('export_kind'),source[own],coverage[own],legacy=legacy_white_outline)
+        width=effective_white_outline_px(edit,r.get('export_kind'),source[own],coverage[own],legacy=legacy_white_outline,ink=safe&(alpha[window]>.14),base=base[window])
         white_support=None
         palette=palettes[key]
         sides=palette.get('sides','auto')
@@ -607,7 +607,7 @@ def masks_and_matte(source, donor, coverage, regions, reviews, *, early=None, im
             np.maximum(faces[window],ink_alpha,out=faces[window])
             face_counts[key]=int(np.count_nonzero(ink_alpha))
         if key in base_ink_layers:
-            default=effective_white_outline_px({},r.get('export_kind'),source[own],coverage[own])
+            default=effective_white_outline_px({},r.get('export_kind'),source[own],coverage[own],ink=safe&(alpha[window]>.14),base=base[window])
             seed=((alpha[window]>.14) if white_support is None else white_support)&(base_owners[window]==base_allocation[key])
             stroke_geometry[key]=(r,window,safe,seed,{
                 'default_width':default,'current_width':width,
@@ -654,7 +654,7 @@ def masks_and_matte(source, donor, coverage, regions, reviews, *, early=None, im
         # closed-counter-only mode for an untouched `auto`, but it must never
         # replace an explicit whole-glyph white fill selected in the UI.
         if 'counter' in palette and mode=='auto':mode='solid_white'
-        if key not in ids or mode=='hollow' or (mode=='auto' and r.get('export_kind')!='tight_sfx'):
+        if key not in ids or mode=='hollow' or (mode=='auto' and r.get('export_kind') not in ('tight_sfx','tight_text')):
             continue
         safe=ink_scope & active[window] & ~hollow[window]
         # Letter interiors are white pixels in the donor and therefore do
@@ -670,6 +670,17 @@ def masks_and_matte(source, donor, coverage, regions, reviews, *, early=None, im
         # excluded here so this fill cannot claim another selected layer.
         fill_scope &= ~reserved[window]
         fill_evidence=(alpha[window]>.16)&safe
+        if mode == 'underlay_cutout':
+            from .roundtrip_ink_fill import underlay_cutout_matte
+            halo_r=2 if edits.get(key,{}).get('white_outline_px') is None else int(edits[key]['white_outline_px'])
+            matte=underlay_cutout_matte(donor,window,fill_scope,radius=halo_r)
+            keep=(matte>0)&fill_scope
+            if keep.any():
+                alpha[window][keep]=np.maximum(alpha[window][keep],matte[keep])
+                color[window][keep]=donor[window][keep]
+                fills[key]=int(keep.sum())
+                fill_masks[key]=(window,keep)
+            continue
         if mode in ('white','solid_white'):
             if mode=='solid_white':
                 finder=compact_counters if palette else solid_white_counters
@@ -680,7 +691,20 @@ def masks_and_matte(source, donor, coverage, regions, reviews, *, early=None, im
             # outlined SFX. Paint the face underneath the accepted donor ink,
             # otherwise a face pigment (especially black) replaces the glyph
             # outline and makes the returned lettering look like a blurry slab.
+            # Never paint over strong donor ink -- including ink owned by
+            # a duplicate sibling row.  Painting only under this row's
+            # own evidence turned hollow glyphs into solid white slabs
+            # when a text/SFX duplicate split the ownership.
             fill &= ~fill_evidence
+            fill &= ~(alpha[window]>.16)
+            if mode=='white' and not legacy_white_fill:
+                from .roundtrip_sfx_backing import backing_enabled,hollow_evidence,silhouette_backing,estimate_em
+                if backing_enabled(edits.get(key,{})) and hollow_evidence(fill_evidence,fill):
+                    em=estimate_em(fill_evidence)
+                    reach=cv.dilate(fill_evidence.astype(np.uint8),
+                        cv.getStructuringElement(cv.MORPH_ELLIPSE,(21,21)))>0
+                    permit=(fill_scope|(reach&coverage[window]))&~reserved[window]&~protected[window]
+                    fill=silhouette_backing(fill_evidence,fill,permit,em=em)&~(alpha[window]>.16)
             # Some returned SFX contours are not included in the old detector
             # ink stencil. Recover only dark donor pixels immediately around
             # the proven white face, inside the same authorized aperture. This
@@ -718,7 +742,7 @@ def masks_and_matte(source, donor, coverage, regions, reviews, *, early=None, im
                 counter_edge[window]|=counters if 'counter' in palette else fill
             forced[window]|=fill
             continue
-        if mode=='auto' and r.get('export_kind')=='tight_sfx':
+        if mode=='auto' and r.get('export_kind') in ('tight_sfx','tight_text'):
             # On clean white returns an outlined SFX can have a white glyph
             # face over arbitrary manga art. The legacy detector only tried
             # to fill when the *old* Japanese ink was already white, leaving
@@ -726,6 +750,20 @@ def masks_and_matte(source, donor, coverage, regions, reviews, *, early=None, im
             # reader as a fallback; its ownership is still the glyph scope.
             face_fill=bounded_white_fill(donor,window,fill_scope,glyphs=fill_evidence,
                                          legacy=legacy_white_fill)
+            from .roundtrip_sfx_backing import backing_enabled,hollow_evidence,silhouette_backing,estimate_em
+            is_hollow=hollow_evidence(fill_evidence,face_fill)
+            if r.get('export_kind')=='tight_text' and not is_hollow:
+                continue
+            if face_fill.any() and is_hollow and backing_enabled(edits.get(key,{})) and not legacy_white_fill:
+                # Opaque silhouette backing: close the open negative
+                # space between strokes so residual old lettering on
+                # the plate cannot show through the hollow glyph.
+                em=estimate_em(fill_evidence)
+                reach=cv.dilate(fill_evidence.astype(np.uint8),
+                    cv.getStructuringElement(cv.MORPH_ELLIPSE,(21,21)))>0
+                permit=(fill_scope|(reach&coverage[window]))&~reserved[window]&~protected[window]
+                face_fill=silhouette_backing(fill_evidence,face_fill,permit,em=em)
+                face_fill&=~(alpha[window]>.16)
             if face_fill.any():
                 fills[key]=int(face_fill.sum())
                 fill_masks[key]=(window,face_fill)
