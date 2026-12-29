@@ -104,8 +104,20 @@ def refine_registration_with_structure(
     """Apply a tiny, strictly-gated structure-only ECC residual correction."""
     if not bool(getattr(cfg, "structure_refine_enabled", True)):
         return result
+    # Admission by geometric evidence, not the blended confidence: the
+    # scalar caps out on cross-rendition pairs (inlier ratio depressed by
+    # features with no counterpart), and those are exactly the pages that
+    # need structure refinement.  ECC itself stays strictly gated below
+    # (min ECC, correlation gain, feature-error worsening), so admitting
+    # more candidates cannot silently degrade geometry.
     if float(result.confidence) < float(getattr(cfg, "structure_refine_min_confidence", 0.72)):
-        return result
+        evidence_ok = (
+            int(result.num_matches) >= 15
+            and float(result.reprojection_error) <= 4.0
+            and float(result.spatial_coverage) >= 0.08
+        )
+        if not evidence_ok:
+            return result
     if "identity" in str(result.method).lower() and source.shape[:2] == target.shape[:2]:
         return result
 
@@ -160,7 +172,14 @@ def refine_registration_with_structure(
             gaussFiltSize=int(getattr(cfg, "structure_refine_gauss_size", 5)),
         )
         if not np.isfinite(float(cc)) or float(cc) < float(getattr(cfg, "structure_refine_min_ecc", 0.70)):
-            return result
+            # Record measured structure evidence even when refinement is
+            # not applied; evidence grading/reporting uses it.
+            diagnostics = dict(result.diagnostics)
+            diagnostics.update({"structure_ecc": float(cc) if np.isfinite(float(cc)) else 0.0,
+                                "structure_corr_before": float(before),
+                                "structure_corr_after": float(before),
+                                "structure_refine_applied": False})
+            return replace(result, diagnostics=diagnostics)
         dx, dy = float(W[0, 2]), float(W[1, 2])
         angle = math.degrees(math.atan2(float(W[1, 0]), float(W[0, 0])))
         if max(abs(dx), abs(dy)) > float(getattr(cfg, "structure_refine_max_shift_px", 3.0)):

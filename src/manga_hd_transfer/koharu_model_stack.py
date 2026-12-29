@@ -11,7 +11,7 @@ Reletter installation.
 from dataclasses import dataclass, field
 from typing import Literal
 
-Stage = Literal["detection", "ocr", "inpainting"]
+Stage = Literal["detection", "inpainting"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,53 +50,6 @@ KOHARU_MODEL_SPECS: dict[str, KoharuModelSpec] = {
         ),
         recommended={"shape": 1152, "text_threshold": 0.25, "sfx_threshold": 0.20, "bubble_threshold": 0.50, "panel_threshold": 0.50},
         notes="Instance segmentation classes: text, onomatopoeia, bubble, panel.",
-    ),
-    "manga_ocr": KoharuModelSpec(
-        key="manga_ocr",
-        label="Manga OCR",
-        stage="ocr",
-        repo="mayocream/manga-ocr",
-        license="Apache-2.0",
-        runtime="transformers",
-        files=(
-            ModelFile("config.json"),
-            ModelFile("preprocessor_config.json"), ModelFile("special_tokens_map.json"),
-            ModelFile("tokenizer_config.json"), ModelFile("vocab.txt"),
-            ModelFile("model.safetensors"),
-        ),
-        notes="Japanese manga crop recognizer; layout detection is supplied separately.",
-    ),
-    "baberu_ocr": KoharuModelSpec(
-        key="baberu_ocr",
-        label="Baberu OCR · ONNX 121 MB",
-        stage="ocr",
-        repo="genshiai-daichi/baberu-ocr",
-        revision="d9cc13153e9a1cd8fdfa3b7b1cc329da2020aeae",
-        license="Apache-2.0",
-        runtime="onnxruntime",
-        files=(
-            ModelFile("onnx_infer.py"),
-            ModelFile("onnx/vision_int4.onnx"),
-            ModelFile("onnx/decoder_prefill_int8.onnx"),
-            ModelFile("onnx/decoder_step_int8.onnx"),
-            ModelFile("tokenizer/vocab.json"),
-        ),
-        notes="Crop OCR for Japanese/Chinese/English; Folirina feeds layout text crops.",
-    ),
-    "ocr48px": KoharuModelSpec(
-        key="ocr48px",
-        label="Manga Image Translator 48px AR OCR",
-        stage="ocr",
-        repo="zyddnys/manga-image-translator",
-        revision="3e29cd63a0ce7d1b4013b0a6e56da4cddaf4fe5b",
-        license="GPL-3.0 upstream runtime; optional external cache",
-        runtime="isolated-torch-pinned-source",
-        files=(
-            ModelFile("ocr_ar_48px.ckpt", "29daa46d080818bb4ab239a518a88338cbccff8f901bef8c9db191a7cb97671d"),
-            ModelFile("alphabet-all-v7.txt", "f5722368146aa0fbcc9f4726866e4efc3203318ebb66c811d8cbbe915576538a"),
-        ),
-        recommended={"text_height": 48, "beam_size": 5, "max_sequence_length": 255},
-        notes="Official classic 48px autoregressive manga OCR. The verified checkpoint/dictionary and exact pinned upstream source are fetched only on explicit user request; GPL source is never bundled in the Folirina ZIP. Native inference runs in the isolated Torch worker; external-command mode remains an optional fallback.",
     ),
     "lama_manga": KoharuModelSpec(
         key="lama_manga",

@@ -25,6 +25,7 @@ SCHEMA_VERSION = 1
 PROJECT_FORMAT = "folirina-project"
 PROJECT_FILE = ".folirina-project.json"
 SESSION_FILE = "metadata/session.json"
+REPLACE_GROUP = "中日替换"
 
 
 def _now_iso() -> str:
@@ -67,15 +68,106 @@ class ProjectWorkspaceManager:
 
     @property
     def projects_root(self) -> Path:
-        # New projects live directly in the user-selected workspace directory.
-        # Legacy <workspace>/projects/<name> projects remain discoverable.
+        # New projects live in <workspace>/中日替换.
+        # Legacy projects directly in the workspace directory and legacy
+        # <workspace>/projects/<name> projects remain discoverable in place.
         return self.workspace_root
+
+    @property
+    def replace_root(self) -> Path:
+        return self.workspace_root / REPLACE_GROUP
+
+    def ensure_replace_root(self) -> Path:
+        group = self.replace_root
+        if group.is_symlink() or (group.exists() and not group.is_dir()):
+            raise ValueError("工作区下的「中日替换」被其他文件或链接占用，请更换工作区位置。")
+        if (group / PROJECT_FILE).is_file():
+            raise ValueError("工作区下的「中日替换」是一个项目目录，请先将其改名。")
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        group.mkdir(exist_ok=True)
+        return group
+
+    def ensure_category_folders(self) -> None:
+        """Create the two category folders; never move or delete anything."""
+        from .roundtrip_workspace import GROUP as EXTRACT_GROUP
+        try:
+            self.ensure_replace_root()
+        except (ValueError, OSError):
+            pass
+        extract = self.workspace_root / EXTRACT_GROUP
+        try:
+            if not extract.is_symlink() and not (extract / PROJECT_FILE).is_file() \
+                    and not (extract.exists() and not extract.is_dir()):
+                self.workspace_root.mkdir(parents=True, exist_ok=True)
+                extract.mkdir(exist_ok=True)
+        except OSError:
+            pass
+
+    def legacy_replace_projects(self) -> list[Path]:
+        """Replace projects still stored in the legacy root or <root>/projects."""
+        root = self.workspace_root
+        found: list[Path] = []
+        for parent in (root, root / "projects"):
+            if parent.is_symlink() or not parent.is_dir():
+                continue
+            try:
+                children = sorted(parent.iterdir(), key=lambda p: p.name.casefold())
+            except OSError:
+                continue
+            for folder in children:
+                if folder.is_symlink() or not folder.is_dir() or folder.name.startswith("."):
+                    continue
+                if parent == root and folder.name in {REPLACE_GROUP, "projects", "提取与回贴"}:
+                    continue
+                if self._read_info(folder) is not None:
+                    found.append(folder)
+        return found
+
+    def organize_legacy_replace_projects(self, paths: Iterable[str | Path]) -> list[tuple[Path, Path]]:
+        """Move confirmed legacy replace projects into <workspace>/中日替换.
+
+        Only folders returned by :meth:`legacy_replace_projects` are eligible.
+        Every candidate is validated (ownership, links, processing locks) before
+        anything moves; each move is a same-volume rename, so project contents
+        and relative paths inside the project stay untouched.
+        """
+        legacy = {p.resolve() for p in self.legacy_replace_projects()}
+        planned: list[Path] = []
+        for value in paths:
+            candidate = Path(value).expanduser()
+            if candidate.is_symlink():
+                raise ValueError(f"不能整理链接指向的项目：{candidate}")
+            project = candidate.resolve()
+            if project not in legacy:
+                raise ValueError(f"不是旧位置的中日替换项目：{candidate}")
+            owned = self._owned_lifecycle_project(candidate)
+            if owned not in planned:
+                planned.append(owned)
+        if not planned:
+            return []
+        group = self.ensure_replace_root()
+        if group.stat().st_dev != self.workspace_root.stat().st_dev:
+            raise ValueError("「中日替换」与工作区不在同一磁盘，未移动任何项目。")
+        moved: list[tuple[Path, Path]] = []
+        active = self.active_project.resolve() if self.active_project is not None else None
+        for project in planned:
+            if project.stat().st_dev != group.stat().st_dev:
+                raise ValueError(f"项目与「中日替换」不在同一磁盘，未移动：{project.name}")
+        for project in planned:
+            target = self._unique_project_dir(project.name, ignore=project)
+            project.rename(target)
+            if active is not None and active == project:
+                self.active_project = target
+            moved.append((project, target))
+        return moved
 
     def set_workspace_root(self, path: str | Path, *, create: bool = True) -> Path:
         root = Path(path).expanduser().resolve()
         if create:
             root.mkdir(parents=True, exist_ok=True)
         self.workspace_root = root
+        if create:
+            self.ensure_category_folders()
         if self.active_project is not None:
             try:
                 self.active_project.resolve().relative_to(root)
@@ -87,7 +179,9 @@ class ProjectWorkspaceManager:
         if not self.projects_root.exists():
             return []
         rows: list[FolirinaProjectInfo] = []
-        roots = (self.projects_root, self.projects_root / "projects")
+        from .workspace_series import folders
+        roots = (self.replace_root, self.projects_root, self.projects_root / "projects",
+                 *folders(self.replace_root))
         for root in roots:
             if not root.is_dir():
                 continue
@@ -102,7 +196,7 @@ class ProjectWorkspaceManager:
         return rows
 
     def create_project(self, name: str) -> FolirinaProjectInfo:
-        self.projects_root.mkdir(parents=True, exist_ok=True)
+        self.ensure_replace_root()
         display = str(name or "").strip() or "未命名项目"
         target = self._unique_project_dir(display)
         target.mkdir(parents=True)
@@ -142,7 +236,8 @@ class ProjectWorkspaceManager:
             return self.open_project(source)
         try:
             relative = source.relative_to(self.projects_root.resolve())
-            if len(relative.parts) == 1 or (len(relative.parts) == 2 and relative.parts[0] == "projects"):
+            if (len(relative.parts) == 1 or (len(relative.parts) == 2
+                    and relative.parts[0] in ("projects", REPLACE_GROUP))):
                 return self.open_project(source)
         except (ValueError, OSError):
             pass
@@ -152,9 +247,9 @@ class ProjectWorkspaceManager:
             pass
         else:
             raise ValueError("工作区不能位于待导入项目内部，请选择项目之外的工作区目录。")
-        self.projects_root.mkdir(parents=True, exist_ok=True)
+        group = self.ensure_replace_root()
         target = self._unique_project_dir(info.name)
-        with tempfile.TemporaryDirectory(prefix=".project-import-", dir=self.projects_root) as td:
+        with tempfile.TemporaryDirectory(prefix=".project-import-", dir=group) as td:
             staged = Path(td) / "project"
             shutil.copytree(source, staged, copy_function=shutil.copy2)
             payload = self._project_payload(staged)
@@ -170,10 +265,16 @@ class ProjectWorkspaceManager:
         candidate = Path(path).expanduser()
         root = self.projects_root.resolve()
         project = candidate.resolve()
-        if candidate.is_symlink() or ((root / "projects").is_symlink() and project.parent == (root / "projects").resolve()):
+        replace_root = root / REPLACE_GROUP
+        if candidate.is_symlink() or ((root / "projects").is_symlink() and project.parent == (root / "projects").resolve()) \
+                or (replace_root.is_symlink() and project.parent == replace_root.resolve()):
             raise ValueError("不能操作链接指向的项目")
-        if project.parent != root and project.parent != root / "projects":
+        from .workspace_series import folders
+        series = folders(replace_root)
+        if project.parent not in (root, root / "projects", replace_root, *series):
             raise ValueError("只能操作当前工作区中的命名项目目录")
+        if project in (replace_root, root / "projects"):
+            raise ValueError("这是工作区分类目录，不是独立项目")
         if (project / PROJECT_FILE).is_symlink() or self._read_info(project) is None:
             raise ValueError("目标目录不是有效 Folirina 项目")
         from .workspace_guard import _is_stale, _load_lock, _DEFAULT_STALE_SECONDS
@@ -188,10 +289,20 @@ class ProjectWorkspaceManager:
                     raise ValueError("项目正在处理页面，请等待任务结束")
         return project
 
+    def rename_project(self,path: str | Path,name: str) -> FolirinaProjectInfo:
+        from .workspace_rename import rename_workspace
+        project=self._owned_lifecycle_project(path)
+        active=self.active_project is not None and self.active_project.resolve()==project
+        renamed=rename_workspace(project,name,marker=PROJECT_FILE,
+                                 sections=('metadata','output','exports','cache'),
+                                 reserved=('projects','提取与回贴',REPLACE_GROUP))
+        if active:self.active_project=renamed
+        return self._info_from_payload(renamed,self._project_payload(renamed))
+
     def delete_project(self, path: str | Path) -> Path:
         from .workspace_lifecycle import retire
         project = self._owned_lifecycle_project(path)
-        backup = retire(project)
+        backup = retire(project, recovery_parent=self.ensure_replace_root())
         if self.active_project is not None and self.active_project.resolve() == project:
             self.active_project = None
         return backup
@@ -203,7 +314,19 @@ class ProjectWorkspaceManager:
         payload = self._project_payload(project)
         payload.update(active_stage="workspace", updated_at=_now_iso())
         return reset_sections(project, cleanup, tuple(p for p in self.LAYOUT if p.split("/")[0] in cleanup),
-                              after=lambda: save_json(project / PROJECT_FILE, payload))
+                              after=lambda: save_json(project / PROJECT_FILE, payload),
+                              recovery_parent=self.ensure_replace_root())
+
+    def lossless_copy_default(self, project: str | Path) -> Path:
+        """Default destination for a lossless copy: inside the 中日替换 category folder."""
+        project = Path(project)
+        group = self.ensure_replace_root()
+        base = group / f"{project.name}_无损瘦身副本"
+        candidate, serial = base, 2
+        while candidate.exists() or candidate.is_symlink():
+            candidate = group / f"{base.name} {serial}"
+            serial += 1
+        return candidate
 
     def export_project_backup(self, destination: str | Path, *, include_cache: bool = False) -> Path:
         """Create a portable project ZIP. Cache is excluded by default."""
@@ -458,6 +581,8 @@ class ProjectWorkspaceManager:
         active_stage: str | None = None,
     ) -> None:
         project = self._require_project()
+        pairs = list(pairs)
+        index = max(0, min(int(selected_index or 0), max(0,len(pairs)-1)))
         payload = {
             "schema_version": SCHEMA_VERSION,
             "source_dir": self._encode_path(source_dir),
@@ -466,7 +591,8 @@ class ProjectWorkspaceManager:
             # still point to a free-standing Folirina_Output directory; never
             # persist that path as the destination of a managed project.
             "output_dir": self._encode_path(str(self.output_dir or "")),
-            "selected_index": max(0, int(selected_index or 0)),
+            "selected_index": index,
+            "selected_target": self._encode_path(pairs[index].target_path) if pairs else {},
             "book_pairing_ready": bool(book_pairing_ready),
             "restored_processed_only": bool(restored_processed_only),
             "page_marks": dict(page_marks or {}),
@@ -477,6 +603,23 @@ class ProjectWorkspaceManager:
         }
         save_json(project / SESSION_FILE, payload)
         self.touch(active_stage=active_stage)
+
+    def remember_selected_page(self, index: int, pair: PagePair) -> None:
+        """Atomically update the cursor, without serializing unrelated GUI state."""
+        path = self._require_project() / SESSION_FILE
+        if not path.is_file():
+            return  # A new project's full session will be written by its owner.
+        raw = load_json(path)
+        if not isinstance(raw,dict) or raw.get("schema_version") != SCHEMA_VERSION:
+            return
+        target = self._encode_path(pair.target_path)
+        if raw.get("selected_index")==index and raw.get("selected_target")==target:
+            return
+        if not any(isinstance(entry,dict) and entry.get("target_path")==target
+                   for entry in raw.get("pairs",[])):
+            return  # Do not attach an unsaved pair to the old session.
+        raw.update(selected_index=index, selected_target=target)
+        save_json(path,raw)
 
     def load_session(self) -> dict[str, Any]:
         project = self._require_project()
@@ -507,6 +650,14 @@ class ProjectWorkspaceManager:
             raise ValueError("项目 session.json 版本不受支持")
         old_output = self._decode_path(raw.get("output_dir"))
         managed_output = str(self.output_dir or "")
+        pairs = [self._pair_from_dict(row) for row in list(raw.get("pairs") or []) if isinstance(row, dict)]
+        index = raw.get("selected_index",0)
+        if type(index) is not int:
+            index=0
+        index=max(0,min(index,max(0,len(pairs)-1)))
+        selected_target=self._decode_path(raw.get("selected_target"))
+        if selected_target:
+            index=next((i for i,pair in enumerate(pairs) if pair.target_path==selected_target),index)
         return {
             "source_dir": self._decode_path(raw.get("source_dir")),
             "target_dir": self._decode_path(raw.get("target_dir")),
@@ -514,8 +665,8 @@ class ProjectWorkspaceManager:
             # Keep a breadcrumb for opt-in migration; NEVER move, overwrite or
             # silently delete pre-existing legacy outputs on project restore.
             "legacy_output_dir": old_output if old_output and Path(old_output).resolve() != Path(managed_output).resolve() else "",
-            "pairs": [self._pair_from_dict(row) for row in list(raw.get("pairs") or []) if isinstance(row, dict)],
-            "selected_index": max(0, int(raw.get("selected_index") or 0)),
+            "pairs": pairs,
+            "selected_index": index,
             "page_marks": dict(raw.get("page_marks") or {}),
             "config": dict(raw.get("config") or {}),
             "studio_transfer_route": str(raw.get("studio_transfer_route") or ""),
@@ -609,14 +760,28 @@ class ProjectWorkspaceManager:
         for rel in self.LAYOUT:
             (project / rel).mkdir(parents=True, exist_ok=True)
 
-    def _unique_project_dir(self, name: str) -> Path:
+    def _unique_project_dir(self, name: str, *, ignore: Path | None = None) -> Path:
         base = _safe_component(name)
-        target = self.projects_root / base
-        serial = 2
+        group = self.replace_root
+        ignored = ignore.resolve() if ignore is not None else None
         legacy_root = self.projects_root / "projects"
-        while (target.exists() or target.is_symlink() or (legacy_root / target.name).exists()
-               or target.name == "提取与回贴"):
-            target = self.projects_root / f"{base} {serial}"
+        reserved = {"提取与回贴", REPLACE_GROUP, "projects"}
+
+        def taken(folder_name: str) -> bool:
+            if folder_name in reserved:
+                return True
+            for parent in (group, self.projects_root, legacy_root):
+                candidate = parent / folder_name
+                if ignored is not None and candidate == ignored:
+                    continue
+                if candidate.exists() or candidate.is_symlink():
+                    return True
+            return False
+
+        target = group / base
+        serial = 2
+        while taken(target.name):
+            target = group / f"{base} {serial}"
             serial += 1
         return target
 

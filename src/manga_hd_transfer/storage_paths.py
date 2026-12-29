@@ -11,10 +11,16 @@ import platform
 from pathlib import Path
 
 
-def model_home() -> Path:
+def model_home_candidates() -> tuple[Path, ...]:
+    """All model roots discovery should search, preferred first.
+
+    The legacy root stays searchable even after the preferred root has been
+    created (e.g. by a fresh download): otherwise models installed by older
+    versions become invisible the moment the new directory appears.
+    """
     override = str(os.environ.get("FOLIRINA_MODEL_HOME", "") or os.environ.get("MHD_MODEL_HOME", "") or "").strip()
     if override:
-        return Path(override).expanduser().resolve()
+        return (Path(override).expanduser().resolve(),)
     home = Path.home()
     system = platform.system()
     if system == "Darwin":
@@ -27,8 +33,15 @@ def model_home() -> Path:
     else:
         preferred = home / ".local" / "share" / "folirina" / "models"
         legacy = home / ".local" / "share" / "manga-hd-transfer" / "models"
-    if not preferred.exists() and legacy.exists():
-        return legacy
+    return (preferred, legacy)
+
+
+def model_home() -> Path:
+    preferred, *rest = model_home_candidates()
+    if not preferred.exists():
+        for legacy in rest:
+            if legacy.exists():
+                return legacy
     return preferred
 
 
@@ -36,4 +49,4 @@ def runtime_home() -> Path:
     return model_home().parent / "runtime"
 
 
-__all__ = ["model_home", "runtime_home"]
+__all__ = ["model_home", "model_home_candidates", "runtime_home"]

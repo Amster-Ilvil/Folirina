@@ -59,3 +59,4 @@ def recover_partial_columns(source,target,rendered,reg,se,te,records):
    if changed.sum()<50 or changed.sum()>0.6*S.size:continue
    out[roi][changed]=res[changed];mask[roi][changed]=255;report.append({'bbox':list(map(int,[l,yy0,r,yy1])),'pixels':int(changed.sum()),'prior_core_coverage':float(cov),'white_target':float((T>=225).mean()),'source_text_index':i})
  return out,mask,report
+

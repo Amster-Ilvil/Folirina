@@ -15,19 +15,63 @@ UNASSIGNED = "__translated_page_unassigned__"
 
 
 def white_matte(donor):
-    """Return straight RGB and float alpha; white alone is transparent in RGB."""
+    """Transparent-bottom matte of a white-backed translated sheet.
+
+    Returns straight (unmixed, decontaminated) RGB and float alpha.
+    The donor paper itself is truly transparent: near-white paper and
+    the faint JPEG/resampling haze around glyphs get alpha exactly 0,
+    so counters, inter-glyph gaps and everything outside the glyphs
+    show the clean plate unchanged.  Only glyph cores and their real
+    antialias fringe (weak coverage hugging a strong core) keep alpha.
+    White faces/backing are deliberate overlays added later by the
+    hollow/connected-backing logic, never paper leaking through here.
+    """
     if donor.ndim != 3 or donor.shape[2] not in (3, 4) or donor.dtype != np.uint8:
         raise ValueError("Expected an RGB or RGBA 8-bit translated page.")
     if donor.shape[2] == 4:
         return donor[..., :3].copy(), donor[..., 3].astype(np.float32) / 255.
     floor = np.minimum(np.minimum(donor[..., 0], donor[..., 1]), donor[..., 2])
     ink = 255 - floor
+    # Paper dead zone: a white sheet scanned/JPEGged/resampled is not
+    # exactly 255, but coverage of <=2/255 is paper, not lettering.
+    keep = ink > 2
+    # Weak coverage far from any glyph core is compression ringing /
+    # resampling haze, not antialiasing: unmixing it would paint a
+    # dark/saturated veil over the plate around every column.  Real
+    # AA fringe sits within ~2px of a core and is kept untouched.
+    weak = keep & (ink < 18)
+    if weak.any():
+        core = ink >= 36
+        if core.any():
+            from scipy.ndimage import distance_transform_edt
+            dist = distance_transform_edt(~core)
+            haze = weak & (dist > 2.5)
+            if haze.any():
+                # A large weak-only component is pale lettering/fill
+                # with no strong core anywhere; never erase it whole.
+                count, labels, stats, _ = cv.connectedComponentsWithStats(
+                    weak.astype(np.uint8), connectivity=8)
+                if count > 1:
+                    has_core = np.zeros(count, bool)
+                    near = weak & (dist <= 2.5)
+                    has_core[np.unique(labels[near])] = True
+                    pale = (~has_core) & (stats[:, 4] >= 300)
+                    pale[0] = False
+                    if pale.any():
+                        haze &= ~pale[labels]
+                keep &= ~haze
     out = np.zeros_like(donor)
-    hit = ink > 0
-    out[hit] = np.rint(
-        (donor[hit].astype(np.float32) - floor[hit, None]) * 255. / ink[hit, None]
+    out[keep] = np.rint(
+        (donor[keep].astype(np.float32) - floor[keep, None]) * 255. / ink[keep, None]
     ).astype(np.uint8)
-    return out, ink.astype(np.float32) / 255.
+    alpha = np.where(keep, ink.astype(np.float32) / 255., 0.)
+    return out, alpha
+
+
+def transparent_rgba(donor):
+    """The translated sheet as a true transparent-bottom RGBA layer."""
+    rgb, alpha = white_matte(donor)
+    return np.dstack((rgb, np.rint(alpha * 255).astype(np.uint8)))
 
 
 def _shape_window(shape, page):
@@ -337,8 +381,12 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
     _attach_punctuation(labels,stats,owners,allocation[UNASSIGNED],donor[..., :3],solid)
     _pin_independent_owners(owners,allocation,labels,regions,edits,count-1 if has_unlabelled else 0)
     apply_exact_masks(owners,allocation,alpha,edits,allocation[UNASSIGNED])
-    from .roundtrip_editable_ownership import coalesce_redundant_sfx
+    from .roundtrip_editable_ownership import coalesce_redundant_sfx, coalesce_duplicate_text_sfx
     aliases=coalesce_redundant_sfx(owners,allocation,alpha,regions,edits,locked=seam_locked,prior_aliases=prior_aliases)
+    # Same-box text+SFX duplicate: one owner, SFX style policy, both routes.
+    dup_aliases,dup_edits=coalesce_duplicate_text_sfx(owners,allocation,alpha,regions,edits,locked=seam_locked)
+    aliases.update(dup_aliases)
+    if dup_edits:edits={**edits,**dup_edits}
     from .roundtrip_lettering_defaults import recover_scaled_peer_faces
     auto_faces,auto_groups=recover_scaled_peer_faces(
         donor_rgb,owners,allocation,regions,alpha,auto_faces,auto_groups,structural)
@@ -418,7 +466,7 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
         solid_black=(mode=="hollow" and face=="original" and
                      palette=={"face":"#000000"} and edit.get("white_outline_px")==0)
         contrast_mode=palette.get("contrast") in ("adaptive","block")
-        requested_width = 0 if dark_white else edit.get("white_outline_px")
+        requested_width = edit.get("white_outline_px")
         radius = outline_width(requested_width, palette)
         x, y, u, v = box
         win = np.s_[y:v,x:u]
@@ -474,9 +522,87 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
                 rim_seed=np.zeros_like(owned)
                 rim_seed[win]=local_seed
                 radius=auto_rim
+        # Silhouette backing for outlined/hollow lettering: the verified
+        # face only covers enclosed chambers, so old lettering kept by
+        # the clean plate shows through the open negative space between
+        # strokes.  Close the glyph silhouette (ink+face) and clear any
+        # residual outlined SFX still on the plate inside the box.
+        backing_page=None; residual_page=None; residual_rgb=None
+        backing_ink_page=None
+        from .roundtrip_sfx_backing import (backing_enabled, hollow_evidence,
+            silhouette_backing, clustered_silhouette_backing,
+            clustered_connected_backing,
+            residual_sfx_clear, auto_outline_width, estimate_em)
+        ink_page=owned&(source_alpha>.14)&~structural
+        if automatic_candidate and radius and rim_seed is not None and requested_width is None:
+            # The legacy rim seed does not look at the plate: cancel the
+            # automatic rim on light uniform paper, keep it on dark or
+            # busy plates.  Explicit widths are never cancelled.
+            from .roundtrip_sfx_backing import background_needs_outline
+            if not background_needs_outline(ink_page[win],base[win])[0]:
+                radius=0; rim_seed=None; auto_rim=0
+        if automatic_candidate and not radius and requested_width is None and ink_page.any():
+            strong=owned&(source_alpha>=.55)
+            if strong.any() and float(np.mean(core_rgb[strong].max(axis=1)<=80))>=.70:
+                radius=auto_outline_width(ink_page[win],base[win],
+                                          rim_region.get('export_kind') if rim_region else None)
+                auto_rim=radius
+        backing_face=complete_face if complete_face is not None else np.zeros_like(owned)
+        backing_ok=(backing_enabled(edit) and not dark_white and donor.shape[2]==3
+                    and (mode in ('auto','white','solid_white')
+                         or edit.get('sfx_backing') is True
+                         or edit.get('connected_backing') is True)
+                    and (region is None or (region.get('export_kind') in ('tight_sfx','tight_text')
+                                            and not region.get('export_outline'))))
+        if backing_ok:
+            permit_page=(~structural)&((core_owners==0)|(core_owners==index)|
+                         ((core_owners==allocation[UNASSIGNED])&(source_alpha<.14)))
+            em=estimate_em(ink_page)
+            if edit.get('sfx_backing') is True:
+                backing_page=silhouette_backing(ink_page,backing_face,permit_page,em=em)
+                backing_ink_page=ink_page
+            elif edit.get('connected_backing') is False:
+                # Manual opt-out of the connected slab; hollow-face
+                # silhouette backing keeps its previous behaviour.
+                backing_page,backing_ink_page=clustered_silhouette_backing(
+                    ink_page,backing_face,permit_page)
+                if not backing_page.any():
+                    backing_page=None; backing_ink_page=None
+            else:
+                # Per-cluster evidence: hollow face, source keyline
+                # silhouette, or dark lettering on a dark plate gets
+                # one connected white backing; solid/coloured
+                # neighbours on light paper keep the thin rim only.
+                expand=edit.get('connected_backing_px')
+                backing_page,backing_ink_page=clustered_connected_backing(
+                    ink_page,backing_face,base,permit_page,
+                    donor_rgb=donor_rgb,
+                    expand=int(expand) if expand is not None else None,
+                    force=edit.get('connected_backing') is True)
+                if not backing_page.any():
+                    backing_page=None; backing_ink_page=None
+            if region is not None and (region.get('export_kind')=='tight_sfx'
+                                       or edit.get('sfx_backing') is True):
+                bx,by,bu,bv=(int(t) for t in region['bbox_xyxy'])
+                pad=int(max(10,round(.45*em)))
+                cx0,cy0=max(0,bx-pad),max(0,by-pad)
+                cx1,cy1=min(w,bu+pad),min(h,bv+pad)
+                crop=np.s_[cy0:cy1,cx0:cx1]
+                rmask,rrgb=residual_sfx_clear(base[crop],ink_page[crop],
+                    [bx-cx0,by-cy0,bu-cx0,bv-cy0],em=em,permit=permit_page[crop])
+                if rmask.any():
+                    residual_page=np.zeros_like(owned); residual_page[crop]=rmask
+                    residual_rgb=np.zeros_like(base); residual_rgb[crop]=rrgb
+                    # Residual clearing is plate cleaning, not lettering:
+                    # bake it into a derived plate so moving the glyph
+                    # layer later cannot carry the inpaint patch away.
+                    base=base.copy()
+                    base[residual_page]=residual_rgb[residual_page]
         # The chamber is an indivisible translation-layer mask. Its geometry
         # extends the rendering ROI itself rather than being clipped by it.
         render_extent=owned | complete_face if (auto_fill or explicit_fill or solid_black) and complete_face is not None else owned
+        if backing_page is not None:render_extent=render_extent|backing_page
+        if residual_page is not None:render_extent=render_extent|residual_page
         x, y, u, v = _window_of(render_extent, max(5 if dark_white else 2, radius+2))
         local = np.s_[y:v,x:u]
         layer = owned[local]
@@ -485,7 +611,16 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
         wants_face_fill = (explicit_fill or
                            (mode == "auto" and "face" in palette and face == "original"))
         face_fill = None
-        topological_fill = complete_face[local].copy() if (auto_fill or solid_black) and complete_face is not None else None
+        # Automatic fill paints only verified hollow faces opaque.
+        # Solid glyphs' enclosed counters are negative space: they stay
+        # transparent so the plate shows through instead of a flat
+        # white/grey blank plugging the stroke interior.  Decided per
+        # text cluster, like the silhouette backing above.
+        if auto_fill and complete_face is not None:
+            from .roundtrip_sfx_backing import clustered_face_fill
+            topological_fill = clustered_face_fill(ink_page, complete_face)[local].copy()
+        else:
+            topological_fill = None
         if explicit_fill and donor.shape[2]==3 and explicit_faces is None:
             explicit_faces=explicit_white_topology(donor_rgb,containers=guides,automatic_faces=auto_faces,
                                                   protected_apertures=aperture_mask)
@@ -497,6 +632,17 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             topological_fill = explicit_faces[local] & (face_owner[local]==index) & ~blocked
             if complete_face is not None:
                 topological_fill |= complete_face[local]&~blocked
+        if mode == "underlay_cutout":
+            from .roundtrip_ink_fill import underlay_cutout_matte
+            halo_r=2 if edit.get("white_outline_px") is None else int(edit["white_outline_px"])
+            matte=underlay_cutout_matte(donor_rgb,local,~blocked,radius=halo_r)
+            write=(matte>0)&~blocked
+            if write.any():
+                m_a=matte[write]
+                direct_mask[local][write]=np.maximum(direct_mask[local][write],m_a)
+                direct_premul[local][write]=donor_rgb[local][write].astype(np.float32)*m_a[:,None]
+                fills[key]=int(write.sum())
+            continue
         if wants_face_fill:
             glyph_evidence = style_layer & (source_alpha[local] > .16)
             face_fill = bounded_white_fill(donor_rgb, local, ~blocked,
@@ -578,7 +724,7 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             render_palette.pop("face",None)
         else:
             styled_rgb = core_rgb[local]
-        if "face" in render_palette and donor.shape[2] == 3:
+        if "face" in render_palette and donor.shape[2] == 3 and not solid_black:
             # RGB white unmatting only bounds opacity; with explicit pigment,
             # normalize each selected component to restore its solid body.
             if peaks is None:
@@ -593,15 +739,6 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             local_peaks=peaks[labels[local]]
             denom=np.where(local_peaks>=.25,local_peaks,1.)
             a=np.divide(a,denom,out=np.zeros_like(a),where=layer)
-            if solid_black:
-                # An originally pastel solid face has low white-matte
-                # opacity even though its interior is real pigment. An
-                # interior witness excludes paper/JPEG noise, promotes
-                # the pigment to opaque black and leaves true holes
-                # transparent. Outer antialias remains proportional.
-                support=(source_alpha[local]>=.16)&style_layer
-                interior=cv.erode(np.uint8(support),np.ones((3,3),np.uint8))>0
-                a[interior]=1.
 
         if nearest is None and (radius or "counter" in palette):
             from .roundtrip_outline_ownership import nearest_ink_owner
@@ -613,9 +750,13 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             # over that residual matte, even inside an enclosed counter.
             allowed_empty |= ((core_owners[local] == allocation[UNASSIGNED])
                               & (source_alpha[local] < 18/255))
-        if (rim_seed is not None or contrast_mode) and donor.shape[2]==3:
+        if (rim_seed is not None or contrast_mode or (radius and requested_width is not None)) and donor.shape[2]==3:
             # Faint RGB matte can be assigned to a different rectangle.
             # It is not foreign ink; let the nearest solid text own that halo.
+            # An explicit outline width is likewise a deliberate repair
+            # instruction: without this, the permit stayed inside the
+            # ownership footprint and the manual rim came out fragmented
+            # while the automatic rim (rim_seed set) was complete.
             allowed_empty |= source_alpha[local] < .14
         if nearest is not None:
             allowed_empty &= nearest[local] == index
@@ -627,7 +768,7 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             hint=complete_face[local]
             if hint.sum()>=max(20,.25*style_layer.sum()):
                 rim_face=hint
-        if rim_face is not None and rim_seed is None and not contrast_mode:
+        if rim_face is not None and rim_seed is None and not contrast_mode and requested_width is None:
             reach=max(6,radius+5)
             near_face=cv.dilate(np.uint8(rim_face),
                                 cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*reach+1,2*reach+1)))>0
@@ -678,10 +819,9 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
         # A verified white-faced glyph may still contain dark nested
         # counters. The automatic exterior classifier intentionally skips its
         # existing black keyline; do not let that also cancel its inner rim.
-        auto_face_rim = automatic_candidate and ("face" not in palette or
-                                                 pigment(palette,"face").max()<=50)
-        if (palette.get("contrast")!="block" and complete_face is not None and (auto_face_rim or
-                (radius and palette.get("sides","auto") in ("auto","inner","both"))) and
+        auto_face_rim = False
+        if (palette.get("contrast")!="block" and complete_face is not None and
+                (radius and palette.get("sides","auto") in ("inner","both")) and
                 requested_width != 0 and (rim_region is not None and
                 rim_region.get("export_kind") in ("tight_sfx","tight_text","tight_reviewed"))):
             extra=outlined_face_inner_stroke(a,core_rgb[local],complete_face[local],
@@ -691,6 +831,17 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             if extra.any():
                 if edge_pixels is None:edge_pixels=extra>0
                 else:edge_pixels |= extra>0
+        if auto_rim and requested_width is None and edge_pixels is not None and edge_pixels.any():
+            # The rim was decided per text cluster; fade it out where the
+            # plate under it is light paper so a neighbouring white
+            # bubble/frill does not get a white slab.  Original ink
+            # coverage is never reduced.
+            from .roundtrip_sfx_backing import outline_plate_gate
+            gate=outline_plate_gate(base[local])
+            gated=np.maximum(a,sty*gate)
+            sty=np.where(edge_pixels,gated,sty)
+            restore=edge_pixels&(a>=sty)
+            color[restore]=core_rgb[local][restore]
         if counters is not None:
             # Explicit fill stays opaque even when a weak original AA pixel
             # or the inner outline calculation would have left it dark.
@@ -722,7 +873,9 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             # Bright near-white JPEG matte is not intentional ink. Clear it
             # only away from real stroke edges, never on a dark divider.
             local_rgb=donor_rgb[local]
-            bright_matte=(local_rgb[...,0]>=240)&(local_rgb[...,1]>=240)&(local_rgb[...,2]>=240)
+            # Force opaque white only on the face interior. The pixel beside
+            # a keyline stays on the source coverage so the edge stays smooth.
+            bright_matte=(local_rgb[...,0]>=230)&(local_rgb[...,1]>=230)&(local_rgb[...,2]>=230)
             near_ink = cv.dilate(np.uint8(~bright_matte), np.ones((3,3),np.uint8))>0
             pure_face = face_fill & bright_matte & ~near_ink
             sty[pure_face]=1.
@@ -736,10 +889,62 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             raw=source_alpha[local]*style_layer
             evidence=complete_face[local] if complete_face is not None else None
             sty,color,info=dark_render(donor_rgb[local],raw,core_rgb[local],base[local],
-                                       dark_permit,sty,color,evidence)
+                                       dark_permit,sty,color,evidence,
+                                       outline_px=requested_width)
             sty[keep]=source_alpha[local][keep];color[keep]=core_rgb[local][keep]
             fills[key]=(int(fills.get(key,0))+info['recovered']) if info['outlined'] else 0
             outlines[key]=info['outline_pixels'];faces[key]=info['face_pixels']
+        elif (mode=="auto" and face=="original" and not (edit.get("ink_palette") or {})
+              and edit.get("white_outline_px") is None and donor.shape[2]==3
+              and not (radius and backing_page is None)):
+            # With an automatic white rim already separating solid ink
+            # from a dark plate, plate-contrast restyling must not
+            # reinterpret a solid glyph's counter as a hollow face.
+            # Hollow layers (backing_page set) still get reinforced.
+            # Hollow white-face ink and solid black ink both fail on a dark
+            # clean plate unless the plate itself decides the contrast.
+            from .roundtrip_plate_contrast import restyle_dark_plate
+            owners_local=core_owners[local]
+            plate_permit=((owners_local==0)|(owners_local==index)|
+                          ((owners_local==allocation[UNASSIGNED])&(source_alpha[local]<.14)))&~blocked
+            raw=source_alpha[local]*style_layer
+            evidence=complete_face[local] if complete_face is not None else None
+            sty,color,info=restyle_dark_plate(donor_rgb[local],raw,core_rgb[local],base[local],
+                                             plate_permit,sty,color,evidence)
+            sty[keep]=source_alpha[local][keep];color[keep]=core_rgb[local][keep]
+            if info["changed"]:
+                fills[key]=int(fills.get(key,0))+info["filled"]
+                outlines[key]=int(outlines.get(key,0))+info["outlined"]
+                faces[key]=int(faces.get(key,0))+info["filled"]
+        if backing_page is not None and backing_page[local].any():
+            # Painted after the plate-contrast pass, which clears white
+            # halos outside a hollow keyline; the silhouette is the
+            # deliberate opaque body, composited behind the ink.
+            from .roundtrip_ink_fill import glyph_white_outline
+            backing_local=backing_page[local]&~blocked
+            if residual_page is not None and residual_page[local].any():
+                fills[key]=int(fills.get(key,0))+int(residual_page[local].sum())
+            # Size the halo from the outlined glyphs' face chambers,
+            # not the whole layer: neighbouring solid captions must
+            # not widen it, and keyline-merged ink columns would read
+            # as one huge glyph and top the width out.
+            halo_ink=(complete_face[local]&backing_local
+                      if complete_face is not None else ink_page[local])
+            if not halo_ink.any():halo_ink=ink_page[local]
+            halo_radius=radius if requested_width is not None else auto_outline_width(
+                halo_ink,base[local],region.get('export_kind') if region else None)
+            if halo_radius:
+                band=glyph_white_outline(backing_local,~blocked,halo_radius)
+                if band.any():
+                    # Rim only where the plate is actually dark; fade it
+                    # out over light paper/frills instead of a white slab.
+                    gray=cv.cvtColor(base[local],cv.COLOR_RGB2GRAY).astype(np.float32)
+                    band=band*np.clip((190.-gray)/90.,0,1)
+                    composite_outline(sty,color,band,pigment(palette,'outline'))
+                    outlines[key]=int(outlines.get(key,0))+int(np.count_nonzero(band>.05))
+            face_color=pigment(palette,'face' if 'face' in palette else 'counter')
+            composite_outline(sty,color,backing_local.astype(np.float32),face_color)
+            fills[key]=max(int(fills.get(key,0)),int(backing_local.sum()))
         hit_box=_window_of(sty>0)
         if hit_box is None:
             continue

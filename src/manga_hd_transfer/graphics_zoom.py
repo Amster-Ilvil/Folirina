@@ -103,15 +103,23 @@ class GraphicsZoomController(QObject):
             # transforms on Qt6.  During an active gesture responsiveness matters
             # more than a transient sub-pixel interpolation pass.
             self.view.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            begin = getattr(self.view, "_begin_fast_display", None)
+            if callable(begin):
+                begin()
             self._fast_quality = True
         self._quality_timer.start(self.QUALITY_SETTLE_MS)
 
     def _restore_quality(self) -> None:
         if not self._fast_quality:
             return
-        if self.smooth_when_idle:
-            self.view.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         self._fast_quality = False
+        # Image previews rebuild a screen-sized raster here.  Other views keep
+        # the previous idle smooth-transform behaviour.
+        refresh = getattr(self.view, "_refresh_display_quality", None)
+        if callable(refresh):
+            refresh()
+        elif self.smooth_when_idle:
+            self.view.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
         self.view.viewport().update()
 
     def cancel_pending(self, *, restore_quality: bool = True) -> None:

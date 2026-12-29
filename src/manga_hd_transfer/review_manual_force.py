@@ -7,7 +7,11 @@ Qt widgets and from the main review dispatcher.
 """
 
 from pathlib import Path
+import logging
+
 import cv2
+
+logger = logging.getLogger(__name__)
 import numpy as np
 
 from .config import PipelineConfig
@@ -191,7 +195,17 @@ def _keep_components_touching(mask: np.ndarray, support: np.ndarray, *, halo_px:
 
 def _manual_force_settings(page_dir: Path) -> dict:
     path = page_dir / "manual_force_settings.json"
-    data = load_json(path) if path.exists() else {}
+    data = {}
+    if path.exists():
+        try:
+            loaded = load_json(path)
+        except Exception as exc:
+            logger.warning("忽略损坏的设置文件 %s: %s", path.name, exc)
+            loaded = {}
+        if isinstance(loaded, dict):
+            data = loaded
+        else:
+            logger.warning("忽略非对象的设置文件 %s", path.name)
     return {
         "use_auto_evidence": bool(data.get("use_auto_evidence", True)),
         "owner_transfer_mode": str(data.get("owner_transfer_mode", "") or "").strip().lower(),

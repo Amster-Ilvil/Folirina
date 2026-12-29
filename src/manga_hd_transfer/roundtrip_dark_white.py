@@ -53,12 +53,13 @@ def _luminance(v):
     v=np.asarray(v,np.float32)/255.
     return np.where(v<=.04045,v/12.92,((v+.055)/1.055)**2.4)
 
-def _contrast_ring(a, plate, permit):
+def _contrast_ring(a, plate, permit, width=None):
     """Straight-alpha black keyline rendered only under actual stroke
     support. All local variation is confined to edge width."""
     a=a.astype(np.float32,copy=True)
     if not np.any(a>0):
         return a,np.zeros((*a.shape,3),np.uint8),np.zeros(a.shape,bool)
+    forced=None if width is None else float(width)
     solid=a>=.52
     if not solid.any():
         solid=(a>.14) if np.any(a>.14) else a>0
@@ -69,29 +70,53 @@ def _contrast_ring(a, plate, permit):
     owner,cells=grid if grid is not None else (np.ones(a.shape,np.int32),[(0,0,a.shape[1],a.shape[0])])
     owner_near=owner[near[0],near[1]]
     face=clean.copy();m=clean>=.14
-    face[m]=clean[m]*clean[m]*(3-2*clean[m]);face[clean>=.87]=1.
+    # Preserve the donor coverage on the antialiased fringe and only
+    # boost the core to opaque white.  A plain smoothstep thins every
+    # fringe pixel below 50% coverage, so white strokes rendered
+    # narrower than the donor glyph and their edges went grey where
+    # the plate showed through.  Lettering renderers composite the
+    # stroke behind a full-coverage fill (paint-order: stroke fill);
+    # max(coverage, smoothstep) is that fill for raster ink.
+    face[m]=np.maximum(clean[m],clean[m]*clean[m]*(3-2*clean[m]))
+    face[clean>=.87]=1.
     bg=cv.cvtColor(plate,cv.COLOR_RGB2GRAY)
+    if forced is None:
+        # One uniform keyline width for the whole layer, scaled by
+        # glyph size like every other lettering stroke (koharu:
+        # stroke proportional to size, capped at 1/8 em;
+        # manga-translator-ui: 0.07 em default).  The previous fixed
+        # 0.85-2.25 px, re-decided per glyph cell from local plate
+        # contrast and multiplied by 0.28 on dark cells, made the
+        # black edge around white text uneven within one caption,
+        # hairline on large SFX and counter-filling on small text.
+        # Plate brightness only picks the ratio, once per layer:
+        # a near-black plate needs just a separating hairline, a
+        # mid/light busy plate needs a real keyline.
+        from .roundtrip_sfx_backing import estimate_em
+        em=estimate_em(solid)
+        ring_zone=(dist>=2)&(dist<=max(6.,0.18*em))&permit
+        median=float(np.median(bg[ring_zone])) if int(ring_zone.sum())>=24 else 0.
+        ratio=.035 if median<=70 else .05 if median<=150 else .065
+        layer_width=float(np.clip(ratio*em,1.25,5.))
+    else:
+        layer_width=max(0.,forced)
     ring=np.zeros_like(a)
     H,W=a.shape
     for i,(cx0,cy0,cx1,cy1) in enumerate(cells,1):
-        # A 5-pixel halo includes every generated keyline sample while
+        # A halo includes every generated keyline sample while
         # avoiding repeated full-frame distance transforms on dense pages.
-        win=np.s_[max(0,cy0-5):min(H,cy1+5),max(0,cx0-5):min(W,cx1+5)]
+        halo=int(max(5,np.ceil(layer_width)+2))
+        win=np.s_[max(0,cy0-halo):min(H,cy1+halo),max(0,cx0-halo):min(W,cx1+halo)]
         gm=solid[win]&(owner[win]==i)
         if not gm.any():continue
-        L=_luminance(bg[win][gm]);contrast=float(np.mean(1.05/(L+.05)>=4.5))
-        width=.85 if contrast>=.96 else 1.4 if contrast>=.90 else 2.0 if contrast>=.75 else 2.25
-        seed=np.where(owner_near[win]==i,face[win],0).astype(np.float32)
-        rr=max(1,int(np.ceil(width)));small=max(1,int(np.floor(width)))
-        k1=cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*small+1,2*small+1))
-        k2=cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*rr+1,2*rr+1))
-        f=max(0.,min(1.,width-small))
-        edge=cv.dilate(seed,k1)*(1-f)+cv.dilate(seed,k2)*f
+        width=layer_width
+        if width<=0:
+            continue
         dd=cv.distanceTransform(np.uint8(~gm),cv.DIST_L2,cv.DIST_MASK_PRECISE)
-        bright=np.clip((bg[win].astype(np.float32)-100)/85,0,1)
-        edge=np.maximum(edge,np.clip(2.15-dd,0,1)*bright)
+        # Sub-pixel smooth Euclidean distance ramp avoids the stair-stepped
+        # jagged outline produced by discrete ellipse dilation.
+        edge=np.clip(width+0.5-dd,0.0,1.0).astype(np.float32)
         edge*=((owner_near[win]==i)&~gm&permit[win])
-        if contrast>=.96:edge*=.28
         np.maximum(ring[win],edge,out=ring[win])
     seam=opposing_channel_mask(solid,ring>0,3)
     seam&=(bg<145)|(dist>=3.0)
@@ -103,7 +128,7 @@ def _contrast_ring(a, plate, permit):
     assert np.all(face[a>=.52]>=a[a>=.52]-1e-6)
     return face,np.uint8(np.rint(C)),ring>0
 
-def render(donor,raw_alpha,raw_rgb,plate,permit,auto_alpha,auto_rgb,face_evidence):
+def render(donor,raw_alpha,raw_rgb,plate,permit,auto_alpha,auto_rgb,face_evidence,outline_px=None):
     """Style only an independent layer. auto_alpha/auto_rgb contain the
     original no-extra-rim automatic white-face layer. Guards apply to newly
     recovered pixels and generated keyline, not to existing actual ink."""
@@ -146,12 +171,12 @@ def render(donor,raw_alpha,raw_rgb,plate,permit,auto_alpha,auto_rgb,face_evidenc
             independent_alpha=np.where(own_solid,a,0)
             A[own_solid]=0;C[own_solid]=0
             available=permit&((A<=.01)|own_solid)
-            wa,wc,rim=_contrast_ring(independent_alpha,plate,available)
+            wa,wc,rim=_contrast_ring(independent_alpha,plate,available,outline_px)
             hit=wa>0
             A[hit]=wa[hit];C[hit]=wc[hit]
             extra_outline=int(rim.sum())
         return A,C,dict(recovered=int(detail['repair_pixels']),outlined=True,
                        outline_pixels=extra_outline,face_pixels=int(whitecore.sum())+int(independent.sum()))
-    A,C,rim=_contrast_ring(a,plate,permit|own)
+    A,C,rim=_contrast_ring(a,plate,permit|own,outline_px)
     return A,C,dict(recovered=0,outlined=False,outline_pixels=int(rim.sum()),
                    face_pixels=int(np.count_nonzero(a>=.52)))

@@ -116,9 +116,16 @@ class NativeDetector:
         side=1920 if variant=='highres' else 1152
         self.cfg=cfg.model_copy(update={'koharu_layout_model_path':str(path),'koharu_layout_shape':side,'koharu_layout_postprocess_max_side':side})
 
-    def detect(self,rgb,*,focused=False,include_sfx=True):
+    def detect(self,rgb,*,focused=False,include_sfx=True,paired=False):
         from .layout_evidence import collect_koharu_layout_evidence
-        e=collect_koharu_layout_evidence(cv.cvtColor(rgb,cv.COLOR_RGB2BGR),self.cfg,role='roundtrip',allow_missing=False)
+        cfg=self.cfg
+        from .koharu_highres import configured_thresholds
+        thresholds=configured_thresholds(str(cfg.koharu_layout_model_path),cfg)
+        if paired:
+            cfg=cfg.model_copy(update={key:min(.15,float(getattr(cfg,key))) for key in (
+                'koharu_layout_text_threshold','koharu_layout_sfx_threshold',
+                'koharu_highres_text_threshold','koharu_highres_sfx_threshold')})
+        e=collect_koharu_layout_evidence(cv.cvtColor(rgb,cv.COLOR_RGB2BGR),cfg,role='roundtrip',allow_missing=False)
         h,w=rgb.shape[:2]
         out=[];bubbles=[]
         for j,item in enumerate(e.items):
@@ -137,6 +144,9 @@ class NativeDetector:
             if item.meta.get('foreground_mask'):
                 # Keep cleanup evidence separate from export/paste geometry.
                 out[-1]['cleanup_glyph_mask']=item.meta['foreground_mask']
+        if paired:
+            from .roundtrip_candidate_fusion import fuse_candidates
+            out=fuse_candidates(out,w,h,thresholds={'text':thresholds['text_threshold'],'sfx':thresholds['sfx_threshold']})
         if focused:
             from .roundtrip_focus import apply_focus
             return apply_focus(out,bubbles,w,h)
@@ -145,11 +155,26 @@ class NativeDetector:
 
 def model_session(path,cfg=None):
     if Path(path).is_dir():return NativeDetector(path,cfg)
+    # Official process-level opt-out must be set before importing ORT.
+    import os
+    os.environ.setdefault('ORT_DISABLE_TELEMETRY','1')
     try:import onnxruntime as ort
     except ImportError as exc:raise ValueError('这个 ONNX 模型还缺 ONNX Runtime 依赖；可改选原有 Folirina Koharu 模型目录。') from exc
     if not Path(path).is_file() or sha(Path(path))!=MODEL_SHA256:
         raise ValueError('请选择说明指定的 Koharu 1152 ONNX 文件；文件版本或校验值不匹配。')
-    options=ort.SessionOptions();options.intra_op_num_threads=4;options.inter_op_num_threads=1
+    # Apple Silicon uses the same CoreML GPU session as MR detection. CPU keeps
+    # the older allocator limits, because the 1152 masks are large.
+    from .mr_compat_direct import inference_providers, _open_onnx_session
+    if inference_providers()[0] == "CoreMLExecutionProvider":
+        try:
+            return _open_onnx_session(path)
+        except Exception:
+            pass
+    options=ort.SessionOptions();options.intra_op_num_threads=2;options.inter_op_num_threads=1
+    # The large 1152 segmentation outputs exhausted the CPU allocator on
+    # constrained machines when both pages were inferred in one session.
+    options.enable_cpu_mem_arena=False;options.enable_mem_pattern=False
+    options.graph_optimization_level=ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
     return ort.InferenceSession(str(path),sess_options=options,providers=['CPUExecutionProvider'])
 
 
@@ -280,10 +305,10 @@ def workspace_originals(root):
 
 
 
-def detect_page(session,p,*,focused=True,include_sfx=True):
+def detect_page(session,p,*,focused=True,include_sfx=True,paired=False):
     src=read(p);h,w=src.shape[:2]
-    regions=(session.detect(src,focused=focused,include_sfx=include_sfx) if isinstance(session,NativeDetector)
-             else detect(session,src,focused=focused,include_sfx=include_sfx))
+    regions=(session.detect(src,focused=focused,include_sfx=include_sfx,paired=paired) if isinstance(session,NativeDetector)
+             else detect(session,src,focused=focused,include_sfx=include_sfx,paired=paired))
     return {'source_sha256':sha(p),'width':w,'height':h,'regions':regions}
 
 
@@ -517,6 +542,8 @@ def compose_page(src_path,return_path,registered,data,reviews,out,*,auto_continu
         final,mask,entries=apply_whole_areas(src,a,data['regions'],checked,coverage)
     elif seam_safe:
         final,mask,entries=apply(src,a,data['regions'],checked,coverage=coverage)
+    elif is_project:
+        final,mask,entries=apply(src,a,data['regions'],checked,pending=pending)
     else:
         final,mask,entries=apply(src,a,data['regions'],checked)
     if auto_continuation and seam_safe and coverage is not None:
@@ -526,7 +553,7 @@ def compose_page(src_path,return_path,registered,data,reviews,out,*,auto_continu
         if (sha(exp)!=export_sha or sha(manifest)!=manifest_sha or sha(src_path)!=data['source_sha256']
                 or sha(return_path)!=registered['return_sha256'] or sha(registered['path'])!=registered['aligned_sha256']):
             raise ValueError('回贴过程中输入已变化，未写入成品。')
-    if is_project and (len(entries)!=len(reviews) or any(not r.get('real_inference') for r in entries)):
+    if is_project and (len(entries)!=len(reviews)-len(pending) or any(not r.get('real_inference') for r in entries)):
         raise RuntimeError('该页没有为全部已审核区域实际运行 LaMa，未写入结果。')
     if np.any(final[~mask]!=src[~mask]):raise ValueError('框外像素改变，已拒绝输出。')
     if not any(r['changed_px'] for r in entries):
@@ -535,8 +562,8 @@ def compose_page(src_path,return_path,registered,data,reviews,out,*,auto_continu
     if dst.resolve() in {src_path.resolve(),return_path.resolve()}:
         raise ValueError('成品目录不能覆盖输入。')
     save_png(dst,final)
-    save_document(workspace_sidecar(out,dst),{'regions':entries,**({'pending':pending} if layered else {}),'outside_changed':0,'registration':registered['metrics'],'source_sha256':data['source_sha256'],'return_sha256':registered['return_sha256'],'aligned_sha256':registered['aligned_sha256'],
-        'output_sha256':sha(dst),'review_scopes':[{k:r[k] for k in ('id','clear','donor','whole_area','whole_area_scope') if k in r} for r in reviews]})
+    save_document(workspace_sidecar(out,dst),{'regions':entries,**({'pending':pending} if layered or is_project else {}),'outside_changed':0,'registration':registered['metrics'],'source_sha256':data['source_sha256'],'return_sha256':registered['return_sha256'],'aligned_sha256':registered['aligned_sha256'],
+        'output_sha256':sha(dst),'review_scopes':[{k:r[k] for k in ('id','clear','donor','whole_area','whole_area_scope') if k in r} for r in reviews if not (is_project and r['id'] in pending)]})
     return dst
 
 
@@ -554,7 +581,7 @@ def paired_preview(jp, cn, registered, meta, candidates, out, *, stopped=lambda:
     if src.shape!=donor.shape:raise ValueError('对齐图与底图尺寸不一致。')
     h,w=src.shape[:2]
     checked=[]; pending={}
-    valid_ids={r['id'] for r in meta['regions']}
+    valid_ids={r['id']:r for r in meta['regions']}
     seen=set()
     for row in candidates:
         if stopped():return None,pending
@@ -564,7 +591,7 @@ def paired_preview(jp, cn, registered, meta, candidates, out, *, stopped=lambda:
                 raise ValueError('请确认区域 ID 和 LaMa 取字方式。')
             seen.add(key)
             a,b=(mask_for(src.shape,validate(row[k],w,h))>0 for k in ('clear','donor'))
-            p=la.plan(src,donor,a,b,dict(row,_paired_verified=True))
+            p=la.plan(src,donor,a,b,dict(row,_paired_verified=True),valid_ids[key])
             if not row.get('approved') and (p.style not in ('plain','white') or row.get('label')=='sfx'):
                 raise ValueError('复杂描边或跨画线，建议看框后再确认。')
             checked.append((key,p,cv.boundingRect(np.uint8(a|b))))
@@ -595,10 +622,26 @@ def paired_preview(jp, cn, registered, meta, candidates, out, *, stopped=lambda:
         pending=pending, unmatched=meta.get('paired_detection',{}),outside_changed=0))
     return dst,pending
 
-def detect_paired(session, jp, aligned_cn):
+def detect_paired(session, jp, aligned_cn, include_sfx=True):
     """Suggest only mutually supported regions; isolated text remains a manual review task."""
-    t=detect_page(session,jp,focused=False)
-    c=detect_page(session,aligned_cn,focused=False)
+    t=detect_page(session,jp,focused=False,include_sfx=include_sfx,paired=True)
+    c=detect_page(session,aligned_cn,focused=False,include_sfx=include_sfx,paired=True)
+    return pair_detected_regions(t,c)
+
+
+def detect_paired_arrays(session,src,donor,*,include_sfx=False):
+    if src.shape!=donor.shape:raise ValueError('中文供图未映射到日文画布。')
+    h,w=src.shape[:2]
+    def rows(image):
+        return (session.detect(image,focused=False,include_sfx=include_sfx,paired=True) if isinstance(session,NativeDetector)
+                else detect(session,image,focused=False,include_sfx=include_sfx,paired=True))
+    return pair_detected_regions({'width':w,'height':h,'regions':rows(src)},
+                                 {'width':w,'height':h,'regions':rows(donor)})
+
+
+def pair_detected_regions(t,c):
+    # The exact R36/R39 mutual-match policy is shared by both Direct entries.
+    t=dict(t)
     w,h=t['width'],t['height']
     if (w,h)!=(c['width'],c['height']):raise ValueError('中文供图未映射到日文画布。')
     def proposal(a,b):
@@ -622,8 +665,9 @@ def detect_paired(session, jp, aligned_cn):
         ix.add(i);jx.add(j);q=pad(a['bbox_xyxy']);r=pad(b['bbox_xyxy'])
         x,y,u,v=q
         out.append(dict(a,id=f'p{i:03d}',bbox_xyxy=q,donor_shape=r,
-                        recommended_mode='lama_ink',
+                        recommended_mode='lama_ink', donor_glyph_mask=b.get('cleanup_glyph_mask'),
+                        donor_candidate_ids=b.get('candidate_ids', [b['id']]),
                         gemini_context_bbox_xyxy=[max(0,min(x,r[0])-30),max(0,min(y,r[1])-30),min(w,max(u,r[2])+30),min(h,max(v,r[3])+30)]))
     t['regions']=out
-    t['paired_detection']={'jp':len(left),'cn':len(right),'paired':len(out),'unpaired_jp':len(left)-len(ix),'unpaired_cn':len(right)-len(jx)}
+    t['paired_detection']={'revision':2,'jp':len(left),'cn':len(right),'paired':len(out),'unpaired_jp':len(left)-len(ix),'unpaired_cn':len(right)-len(jx)}
     return t

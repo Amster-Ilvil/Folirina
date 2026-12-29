@@ -109,7 +109,7 @@ def _superresolve_patch(patch: np.ndarray, desired_scale: float, cfg: MaskReplac
             backend = "lanczos"
         else:
             try:
-                from ...superres import upscale_patch
+                from .superres import upscale_patch
                 result, actual = upscale_patch(
                     patch, desired_scale, model_path=cfg.sr_model_path,
                     device_preference=cfg.sr_device, precision=cfg.sr_precision,

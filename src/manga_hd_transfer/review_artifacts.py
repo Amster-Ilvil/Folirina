@@ -17,6 +17,7 @@ from .schema_compat import as_dict_rows, normalize_overrides
 
 
 STATIC_REVIEW_INPUTS: tuple[str, ...] = (
+    "mtu_text_edits.json",
     "review_overrides.json",
     "review_history.json",
     "manual_force_transfer_mask.png",

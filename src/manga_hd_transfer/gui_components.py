@@ -9,8 +9,8 @@ importing the monolithic StudioWindow module.
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QSize, QTimer, Signal, QRectF, QPoint
-from PySide6.QtGui import QPixmap, QPainter, QColor, QImageReader, QIcon
+from PySide6.QtCore import Qt, QSize, QTimer, Signal, QRectF, QPoint, QPointF
+from PySide6.QtGui import QPixmap, QPainter, QColor, QImage, QImageReader, QIcon, QTransform
 from PySide6.QtWidgets import (
     QApplication, QDialog, QWidget, QFrame, QLabel, QPushButton, QVBoxLayout, QHBoxLayout,
     QRadioButton, QSizePolicy, QGraphicsView, QGraphicsScene, QListWidget, QListWidgetItem, QComboBox, QMenu, QLineEdit, QAbstractItemView,
@@ -101,26 +101,69 @@ class StableComboBox(QComboBox):
         # Ignore the wheel so the enclosing scroll area can consume it.
         event.ignore()
 
-    def _popup_anchor_and_width(self) -> tuple[QPoint, int]:
+    @staticmethod
+    def _embedded_proxy(widget: QWidget):
+        # Child widgets inside the scaled Studio canvas do not own the proxy.
+        # Walk up to the proxied root so popup coordinates follow the view scale.
+        current = widget
+        while current is not None:
+            try:
+                proxy = current.graphicsProxyWidget()
+            except RuntimeError:
+                return None, None
+            if proxy is not None:
+                return current, proxy
+            current = current.parentWidget()
+        return None, None
+
+    def _map_embedded_point(self, owner: QWidget, proxy, local: QPoint) -> QPoint | None:
+        try:
+            if proxy.scene() is None or not proxy.scene().views():
+                return None
+            view = proxy.scene().views()[0]
+            point = self.mapTo(owner, local)
+            scene = proxy.mapToScene(QPointF(point))
+            viewport = view.mapFromScene(scene)
+            return view.viewport().mapToGlobal(viewport)
+        except (AttributeError, RuntimeError, TypeError):
+            return None
+
+    def _popup_anchor_and_width(self) -> tuple[QPoint, QPoint, int]:
         # QWidget.mapToGlobal() is not consistently useful for children embedded
         # in QGraphicsProxyWidget. Map through the owning scene/view when present.
-        try:
-            proxy = self.graphicsProxyWidget()
-            if proxy is not None and proxy.scene() is not None and proxy.scene().views():
-                view = proxy.scene().views()[0]
-                rect = proxy.subWidgetRect(self)
-                scene_left = proxy.mapToScene(rect.bottomLeft())
-                scene_right = proxy.mapToScene(rect.bottomRight())
-                vp_left = view.mapFromScene(scene_left)
-                vp_right = view.mapFromScene(scene_right)
-                global_left = view.viewport().mapToGlobal(vp_left)
-                global_right = view.viewport().mapToGlobal(vp_right)
-                return global_left, max(1, abs(global_right.x() - global_left.x()))
-        except (AttributeError, RuntimeError, TypeError):
-            pass
+        owner, proxy = self._embedded_proxy(self)
+        if owner is not None and proxy is not None:
+            top = self._map_embedded_point(owner, proxy, QPoint(0, 0))
+            left = self._map_embedded_point(owner, proxy, QPoint(0, self.height()))
+            right = self._map_embedded_point(owner, proxy, QPoint(self.width(), self.height()))
+            if top is not None and left is not None and right is not None:
+                return left, top, max(1, abs(right.x() - left.x()))
+        top = self.mapToGlobal(QPoint(0, 0))
         left = self.mapToGlobal(QPoint(0, self.height()))
         right = self.mapToGlobal(QPoint(self.width(), self.height()))
-        return left, max(1, abs(right.x() - left.x()))
+        return left, top, max(1, abs(right.x() - left.x()))
+
+    def _popup_position(self, menu: QMenu, anchor: QPoint, top: QPoint) -> QPoint:
+        menu.adjustSize()
+        hint = menu.sizeHint()
+        width = max(menu.minimumWidth(), hint.width(), 1)
+        height = max(hint.height(), 1)
+        screen = QApplication.screenAt(anchor) or self.screen() or QApplication.primaryScreen()
+        if screen is None:
+            return anchor
+        avail = screen.availableGeometry()
+        x = anchor.x()
+        if x + width > avail.right() + 1:
+            x = avail.right() - width + 1
+        x = max(avail.left(), x)
+        y = anchor.y()
+        if y + height > avail.bottom() + 1:
+            y = top.y() - height
+        if y < avail.top():
+            y = avail.top()
+        if y + height > avail.bottom() + 1:
+            y = max(avail.top(), avail.bottom() - height + 1)
+        return QPoint(int(x), int(y))
 
     def _highlight_menu_row(self, row: int) -> None:
         row = int(row)
@@ -176,7 +219,7 @@ class StableComboBox(QComboBox):
             action.hovered.connect(lambda r=row: self._highlight_menu_row(r))
             action.triggered.connect(lambda _checked=False, r=row: self._activate_menu_row(r))
 
-        anchor, visual_width = self._popup_anchor_and_width()
+        anchor, top, visual_width = self._popup_anchor_and_width()
         menu.setMinimumWidth(max(visual_width, 180))
         self._stable_popup = menu
 
@@ -186,7 +229,7 @@ class StableComboBox(QComboBox):
 
         menu.aboutToHide.connect(_clear_popup)
         menu.destroyed.connect(lambda _obj=None: _clear_popup())
-        menu.popup(anchor)
+        menu.popup(self._popup_position(menu, anchor, top))
 
     def hidePopup(self) -> None:  # noqa: N802 - Qt API
         menu = self._stable_popup
@@ -234,6 +277,39 @@ def _fit_scene_rect(scene: QGraphicsScene) -> QRectF:
     if rect.isNull() or rect.isEmpty():
         return rect
     return rect.adjusted(-3.0, -3.0, 3.0, 3.0)
+
+
+def _shrink_qimage(image: QImage, width: int, height: int) -> QImage:
+    """Shrink one preview raster to the pixels that will actually be shown.
+
+    Folirina's saved lettering path uses area sampling, because a production
+    shrink must keep stroke coverage and must not invent edges.  A screen
+    preview is different: the page is inspected, then discarded.  On this
+    manga sample, area sampling made the fitted page look soft again, while
+    one Lanczos shrink kept line art and screentone readable.  100% still
+    shows the untouched source raster.
+    """
+    width = max(1, int(width))
+    height = max(1, int(height))
+    image = image.convertToFormat(QImage.Format.Format_ARGB32)
+    if image.isNull() or (image.width() == width and image.height() == height):
+        return image
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return image.scaled(width, height, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    height_px, width_px = image.height(), image.width()
+    stride = image.bytesPerLine()
+    packed = np.frombuffer(image.constBits(), dtype=np.uint8).reshape(height_px, stride)[:, : width_px * 4]
+    bgra = np.ascontiguousarray(packed.reshape(height_px, width_px, 4))
+    resized = cv2.resize(bgra, (width, height), interpolation=cv2.INTER_LANCZOS4)
+    return QImage(resized.data, width, height, int(resized.strides[0]), QImage.Format.Format_ARGB32).copy()
+
+
+def _lanczos_pixmap(source: QPixmap, width: int, height: int) -> QPixmap:
+    """Downscale a preview to the pixels the screen will actually show."""
+    return QPixmap.fromImage(_shrink_qimage(source.toImage(), width, height))
 
 class StableThumbnailList(QListWidget):
     """Thumbnail gallery with deliberately damped trackpad/wheel scrolling.
@@ -513,11 +589,14 @@ class ImageView(QGraphicsView):
         self._auto_fit = True
         self._zoom_controller = GraphicsZoomController(
             self, minimum_scale=0.05, maximum_scale=12.0,
-            on_manual_zoom=lambda: setattr(self, '_auto_fit', False),
+            on_manual_zoom=self._note_manual_zoom,
         ) if zoomable else None
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self._item = None
+        self._source_pixmap = QPixmap()
+        self._preview_key = None
+        self._fast_display = False
         self._current_key = None
         # Switching workbench tabs used to synchronously decode the same multi-MB
         # manga PNG/JPEG every time. Keep a tiny LRU of decoded QPixmaps; QPixmap is
@@ -526,6 +605,14 @@ class ImageView(QGraphicsView):
         # The workbench has 10 view tabs. Five cached views churn on normal
         # compare cycles; with a bounded ~2K overview allow eight cached tabs.
         self._pixmap_cache_limit = 8 if self._max_decode_side else 5
+        # Screen-sized previews are cheap to keep and expensive to rebuild on
+        # every tab switch.  The key includes the source pixmap and the exact
+        # device size, so a resize cannot reuse a stale raster.
+        self._preview_cache: OrderedDict[tuple[int, int, int, float], QPixmap] = OrderedDict()
+        # Workbench compare cycles through the Japanese page, Chinese page and
+        # replacement. Keep those screen rasters, plus a few neighbouring views.
+        self._preview_cache_limit = max(10, self._pixmap_cache_limit)
+        self._atomic_paint = 0
         # Auto-fit previews must not let transient scrollbars change the viewport
         # size while a new page is being installed.  Qt's AsNeeded policy can
         # otherwise create a resize -> fitInView -> scrollbar -> resize feedback
@@ -552,57 +639,155 @@ class ImageView(QGraphicsView):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumHeight(320)
         if zoomable:
-            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            # Fitted compare views do not need scrollbars. Showing them for one
+            # frame shrinks the viewport and makes the page jump while switching
+            # the Japanese, Chinese and replacement rasters, which differ in size.
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+            self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
-    def set_image(self, path: str | Path | None):
-        if not path:
-            if self._item is not None:
-                self._scene.clear(); self._item = None
-            self._current_key = None
-            return False
+    def _note_manual_zoom(self):
+        self._auto_fit = False
+        self._sync_scrollbar_policy()
+
+    def _sync_scrollbar_policy(self):
+        if self._zoom_controller is None:
+            return
+        policy = (
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            if self._auto_fit
+            else Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        )
+        self.setHorizontalScrollBarPolicy(policy)
+        self.setVerticalScrollBarPolicy(policy)
+
+    def _begin_atomic_paint(self):
+        self._atomic_paint += 1
+        if self._atomic_paint == 1:
+            self.setUpdatesEnabled(False)
+            self.viewport().setUpdatesEnabled(False)
+
+    def _end_atomic_paint(self):
+        self._atomic_paint = max(0, self._atomic_paint - 1)
+        if self._atomic_paint == 0:
+            self.viewport().setUpdatesEnabled(True)
+            self.setUpdatesEnabled(True)
+            self.viewport().update()
+
+    def _clear_image(self):
+        if self._item is not None:
+            self._scene.clear()
+            self._item = None
+        self._source_pixmap = QPixmap()
+        self._preview_key = None
+        self._current_key = None
+
+    def _decode_pixmap(self, path: str | Path):
         p = Path(path)
         try:
             st = p.stat()
         except OSError:
-            if self._item is not None:
-                self._scene.clear(); self._item = None
-            self._current_key = None
-            return False
+            return None, None
         key = (str(p.resolve()), int(st.st_mtime_ns), int(st.st_size), int(self._max_decode_side))
-        if key == self._current_key and self._item is not None:
-            return True
         pix = self._pixmap_cache.pop(key, None)
         if pix is None:
             if self._max_decode_side > 0:
                 reader = QImageReader(str(p)); reader.setAutoTransform(True)
-                size = reader.size()
-                if size.isValid() and max(size.width(), size.height()) > self._max_decode_side:
-                    target = size.scaled(QSize(self._max_decode_side, self._max_decode_side), Qt.AspectRatioMode.KeepAspectRatio)
-                    reader.setScaledSize(target)
                 image = reader.read()
+                if not image.isNull() and max(image.width(), image.height()) > self._max_decode_side:
+                    # Decoder-side scaled reads are fast and soft.  Shrink once
+                    # with the same preview sampler used by the fitted view.
+                    target = QSize(image.width(), image.height()).scaled(
+                        QSize(self._max_decode_side, self._max_decode_side),
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                    )
+                    image = _shrink_qimage(image, target.width(), target.height())
                 pix = QPixmap.fromImage(image) if not image.isNull() else QPixmap()
             else:
                 pix = QPixmap(str(p))
-            if pix.isNull():
-                # Do not leave the previously selected page visible when a new
-                # file exists but cannot be decoded.  A stale preview is worse
-                # than an empty preview because it can make the operator edit the
-                # wrong page.
-                if self._item is not None:
-                    self._scene.clear(); self._item = None
-                self._current_key = None
-                return False
+        if pix is None or pix.isNull():
+            return key, None
         self._pixmap_cache[key] = pix
         while len(self._pixmap_cache) > self._pixmap_cache_limit:
             self._pixmap_cache.popitem(last=False)
+        return key, pix
+
+    def _install_source_pixmap(self, pix: QPixmap):
+        # comic-translate, BallonsTranslator and Folirina's own review canvas keep
+        # the pixmap item and replace its pixels. Clearing the scene paints an
+        # empty frame before the next page is fitted.
+        if self._item is None:
+            self._scene.clear()
+            self._item = self._scene.addPixmap(pix)
+        else:
+            for item in list(self._scene.items()):
+                if item is not self._item:
+                    self._scene.removeItem(item)
+            self._item.setPixmap(pix)
+        self._item.setPos(0.0, 0.0)
+        self._item.setTransform(QTransform())
+        # Scene coordinates stay in source pixels so review boxes keep matching
+        # the file even while the displayed raster is a screen-sized preview.
+        self._scene.setSceneRect(QRectF(0.0, 0.0, float(pix.width()), float(pix.height())))
+
+    def _present_fitted_image(self):
+        self._fit_pending = False
+        if self._item is None:
+            return
+        if self.viewport().width() < 8 or self.viewport().height() < 8:
+            self._schedule_fit()
+            return
+        if self._auto_fit:
+            self._apply_fit()
+        else:
+            self._refresh_display_quality()
+
+    def cache_images(self, paths):
+        """Decode neighbouring compare views without changing the visible page."""
+        for path in paths or ():
+            if path:
+                self._decode_pixmap(path)
+
+    def set_image(self, path: str | Path | None):
+        if not path:
+            self._begin_atomic_paint()
+            try:
+                self._clear_image()
+            finally:
+                self._end_atomic_paint()
+            return False
+        key, pix = self._decode_pixmap(path)
+        if key is not None and key == self._current_key and self._item is not None:
+            return True
+        if pix is None:
+            # Do not leave the previously selected page visible when a new
+            # file exists but cannot be decoded.  A stale preview is worse
+            # than an empty preview because it can make the operator edit the
+            # wrong page.
+            self._begin_atomic_paint()
+            try:
+                self._clear_image()
+            finally:
+                self._end_atomic_paint()
+            return False
         if self._zoom_controller is not None:
             self._zoom_controller.cancel_pending()
-        self._auto_fit = True
-        self._scene.clear(); self._item = self._scene.addPixmap(pix)
-        self._scene.setSceneRect(self._item.boundingRect())
-        self._current_key = key
-        self._schedule_fit()
+        # Decode first so the previous page stays on screen. Then replace the
+        # raster and fit it before the viewport is allowed to paint. The Chinese
+        # page in this sample is 800x1137 and the Japanese/result pages are
+        # 1441x2048, so painting the new full raster at the previous view scale
+        # flashes a wrong-sized page.
+        self._begin_atomic_paint()
+        try:
+            self._auto_fit = True
+            self._sync_scrollbar_policy()
+            self._source_pixmap = pix
+            self._preview_key = None
+            self._fast_display = False
+            self._install_source_pixmap(pix)
+            self._current_key = key
+            self._present_fitted_image()
+        finally:
+            self._end_atomic_paint()
         return True
 
     def clear_cache(self):
@@ -614,7 +799,78 @@ class ImageView(QGraphicsView):
         as a source of stale UI pixels.
         """
         self._pixmap_cache.clear()
+        self._preview_cache.clear()
+        self._preview_key = None
         self._current_key = None
+
+    def _begin_fast_display(self):
+        """Show the source raster while a zoom gesture is still moving."""
+        self._fast_display = True
+        self._present_source()
+
+    def _present_source(self):
+        if self._item is None or self._source_pixmap.isNull():
+            return
+        self._item.setPixmap(self._source_pixmap)
+        self._item.setTransform(QTransform())
+        self._preview_key = None
+
+    def _refresh_display_quality(self):
+        """Rasterize the fitted page once, at the pixels this view paints."""
+        self._fast_display = False
+        if self._item is None or self._source_pixmap.isNull():
+            return
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        view_scale = abs(float(self.transform().m11()))
+        device_scale = view_scale * dpr
+        source_w = int(self._source_pixmap.width())
+        source_h = int(self._source_pixmap.height())
+        if source_w < 1 or source_h < 1:
+            return
+        # At or above one source pixel per device pixel, keep the original
+        # raster and sample it without a second blur.
+        if device_scale >= 0.999:
+            self._present_source()
+            self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+            return
+        target_w = max(1, int(round(source_w * device_scale)))
+        target_h = max(1, int(round(source_h * device_scale)))
+        view_w = max(1, int(round(self.viewport().width() * dpr)))
+        view_h = max(1, int(round(self.viewport().height() * dpr)))
+        if self._auto_fit and (target_w > view_w or target_h > view_h):
+            fit = min(view_w / float(source_w), view_h / float(source_h))
+            target_w = max(1, int(round(source_w * fit)))
+            target_h = max(1, int(round(source_h * fit)))
+        preview_key = (target_w, target_h, round(dpr, 3), int(self._source_pixmap.cacheKey()))
+        if preview_key != self._preview_key:
+            preview = self._preview_cache.pop(preview_key, None)
+            if preview is None:
+                preview = _lanczos_pixmap(self._source_pixmap, target_w, target_h)
+                preview.setDevicePixelRatio(dpr)
+            self._preview_cache[preview_key] = preview
+            while len(self._preview_cache) > self._preview_cache_limit:
+                self._preview_cache.popitem(last=False)
+            self._item.setPixmap(preview)
+            logical_w = float(target_w) / dpr
+            logical_h = float(target_h) / dpr
+            transform = QTransform()
+            transform.scale(source_w / max(logical_w, 1.0e-6), source_h / max(logical_h, 1.0e-6))
+            self._item.setTransform(transform)
+            self._preview_key = preview_key
+        # fitInView leaves a fractional scale, so the screen would resample the
+        # Lanczos preview again.  Snap the view to one preview pixel per device pixel.
+        self._snap_preview_view(target_w, target_h, source_w, source_h)
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+
+    def _snap_preview_view(self, target_w: int, target_h: int, source_w: int, source_h: int):
+        center = self.mapToScene(self.viewport().rect().center())
+        transform = QTransform()
+        transform.scale(float(target_w) / float(source_w), float(target_h) / float(source_h))
+        self.setTransform(transform)
+        if self._auto_fit and self._item is not None:
+            self.centerOn(self._item)
+        else:
+            self.centerOn(center)
 
     def _schedule_fit(self):
         if self._item is None or self._fit_pending:
@@ -638,12 +894,14 @@ class ImageView(QGraphicsView):
             if not rect.isNull() and not rect.isEmpty():
                 self.fitInView(rect, Qt.AspectRatioMode.KeepAspectRatio)
                 self.centerOn(self._item)
+            self._refresh_display_quality()
         finally:
             self._fit_in_progress = False
 
     def fit_to_window(self):
         if self._item is not None:
             self._auto_fit = True
+            self._sync_scrollbar_policy()
             if self._zoom_controller is not None:
                 self._zoom_controller.cancel_pending()
             self._schedule_fit()
@@ -654,6 +912,7 @@ class ImageView(QGraphicsView):
             if self._zoom_controller is not None:
                 self._zoom_controller.cancel_pending()
             self.resetTransform()
+            self._refresh_display_quality()
 
     def zoom_by(self, factor):
         if self._item is not None and self._zoom_controller is not None:
@@ -681,6 +940,14 @@ class ImageView(QGraphicsView):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._schedule_fit()
+        if not self._auto_fit:
+            self._refresh_display_quality()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._schedule_fit()
+        if not self._auto_fit:
+            self._refresh_display_quality()
 
 class Card(QFrame):
     def __init__(self, title: str = "", subtitle: str = "", *, blue=False, parent=None):

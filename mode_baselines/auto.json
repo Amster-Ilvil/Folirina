@@ -1,0 +1,22 @@
+{
+  "schema": "folirina.mode_baseline.v2",
+  "version": "3.0.0",
+  "mode": "auto",
+  "active": false,
+  "manifest_sha256": "db10dd4ddcb9beb036e4c6d103af8c06503ace324b80e8c440886bb17d2a26b5",
+  "scoped_config_sha256": "a69a1d97cfb93e4d78f167e0237d89cd2122002c9a2c0141e1f891ffce618047",
+  "workflow": [
+    "page_pair",
+    "registration",
+    "legacy_direct_arbitration",
+    "legacy_mask_fallback",
+    "legacy_persist"
+  ],
+  "fallback_policy": "legacy_frozen_orchestrator",
+  "config_root": "legacy_auto",
+  "ui_defaults": {},
+  "owned_code_sha256": {
+    "src/manga_hd_transfer/modes/legacy_auto/__init__.py": "491ea82fda975c0db60287ff604a0f3f18f24332835452ebfb7da240b44a82e0",
+    "src/manga_hd_transfer/modes/legacy_auto/definition.py": "8aa9941828022bc278131aa93a263caed5ecad0ce019e22096a770f57168a988"
+  }
+}

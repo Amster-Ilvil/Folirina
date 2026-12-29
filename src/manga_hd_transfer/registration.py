@@ -503,6 +503,142 @@ def register_images(source: np.ndarray, target: np.ndarray, config: Registration
         return _run_registration_refiner(source, target, base, cfg)
     raise ValueError(f"Unknown registration backend: {cfg.backend}")
 
+def registration_evidence_level(registration: RegistrationResult) -> tuple[str, str]:
+    """Grade registration evidence for reporting; never a processing gate.
+
+    Paired input is the user's decision: a page they paired/registered must
+    be processed.  Evidence only grades how much the result should be
+    flagged for review.  The scalar confidence mixes inlier ratio, median
+    error and coverage, so cross-rendition pairs (B/W scan vs colour
+    master, low-res vs HD) cap out well below same-rendition pairs even
+    with hundreds of inliers at ~1px error -- colour-only features have no
+    B/W counterpart, which depresses the inlier ratio, not the geometry.
+    Grading therefore weighs absolute evidence (inlier count, median
+    error, spatial coverage, structure ECC/correlation) the way geometric
+    verification does elsewhere (COLMAP: >=15 inliers, ratio >=0.25,
+    error <=4px; manga-remake alignment: >=100 matches, ratio >=0.5),
+    instead of trusting the blended scalar alone.
+
+    Levels: "strong" (no flag), "review" (processed, flagged),
+    "weak" (processed, strongly flagged as suspected mispair/misalign).
+    """
+    conf = float(registration.confidence)
+    err = float(registration.reprojection_error)
+    matches = int(registration.num_matches)
+    coverage = float(registration.spatial_coverage)
+    ratio = float(registration.inlier_ratio)
+    diag = registration.diagnostics or {}
+    ecc = float(diag.get("structure_ecc", 0.0) or 0.0)
+    corr = float(diag.get("structure_corr_after", 0.0) or 0.0)
+    detail = (
+        f"置信度 {conf:.3f}，中位误差 {err:.2f}px，内点 {matches}"
+        f"（内点率 {ratio:.2f}），空间覆盖 {coverage:.2f}"
+    )
+    if ecc > 0.0 or corr > 0.0:
+        detail += f"，结构 ECC {ecc:.2f}/相关 {corr:.2f}"
+    strong = (
+        (conf >= 0.80 and err <= 3.0)
+        or (matches >= 60 and err <= 2.0 and coverage >= 0.25 and ratio >= 0.50)
+        or (matches >= 40 and err <= 2.5 and coverage >= 0.20
+            and ecc >= 0.80 and corr >= 0.75)
+    )
+    if strong:
+        return "strong", detail
+    review = (
+        matches >= 15 and err <= 4.0 and coverage >= 0.08 and ratio >= 0.25
+    ) or (ecc >= 0.70 and corr >= 0.65 and err <= 4.0)
+    if review:
+        return "review", detail
+    return "weak", detail
+
+
+def registration_usability(registration: RegistrationResult) -> tuple[bool, str]:
+    """The only hard stop: geometry that cannot map the page at all.
+
+    Confidence/evidence never block a paired page (see
+    registration_evidence_level).  Processing is impossible only when the
+    transform itself is unusable: non-finite or singular matrix, folding
+    or mirroring, extreme scale/stretch, or the mapped source landing
+    (almost) entirely outside the target canvas.  Pose-limit checks of
+    this kind are the standard guard in registration tools; everything
+    short of them still produces a mappable page and is handled by
+    evidence grading plus review flags.
+    """
+    try:
+        m = np.asarray(registration.matrix, dtype=np.float64)
+    except (TypeError, ValueError):
+        return False, "配准矩阵不可读"
+    if m.shape == (2, 3):
+        m = np.vstack((m, [0.0, 0.0, 1.0]))
+    if m.shape != (3, 3) or not np.all(np.isfinite(m)):
+        return False, "配准矩阵无效（形状或非有限值）"
+    if abs(m[2, 2]) < 1e-12:
+        return False, "配准矩阵退化（齐次项为零）"
+    m = m / m[2, 2]
+    sw, sh = (float(v) for v in registration.source_size)
+    tw, th = (float(v) for v in registration.target_size)
+    if min(sw, sh, tw, th) <= 0:
+        return False, "源/目标尺寸无效"
+    corners = np.array(
+        [[0.0, 0.0], [sw, 0.0], [sw, sh], [0.0, sh]], dtype=np.float64
+    )
+    hom = np.hstack((corners, np.ones((4, 1)))) @ m.T
+    if not np.all(np.isfinite(hom)) or np.any(np.abs(hom[:, 2]) < 1e-9):
+        return False, "配准映射退化（角点落到无穷远）"
+    if np.any(hom[:, 2] < 0) and np.any(hom[:, 2] > 0):
+        return False, "配准映射折叠（透视分母变号）"
+    mapped = hom[:, :2] / hom[:, 2:3]
+    # Signed area flips under mirroring/folding.
+    def _area(pts: np.ndarray) -> float:
+        x, y = pts[:, 0], pts[:, 1]
+        return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+    if _area(mapped) <= 0:
+        return False, "配准映射镜像或折叠（有向面积非正）"
+    # Scale relative to the plain resize prior: a registered pair may be
+    # legitimately rescaled (low-res source onto HD target), so judge the
+    # deviation from that prior, not the absolute scale.
+    prior = np.array([tw / sw, th / sh])
+    jac = m[:2, :2]
+    try:
+        singular = np.linalg.svd(jac, compute_uv=False)
+    except np.linalg.LinAlgError:
+        return False, "配准矩阵不可分解"
+    rel = singular / np.array([max(prior), min(prior)])
+    if not np.all(np.isfinite(rel)) or rel.min() < 0.25 or rel.max() > 4.0:
+        return False, (
+            f"配准尺度极端（相对缩放先验 {rel.min():.2f}–{rel.max():.2f} 倍），"
+            "无法映射整页"
+        )
+    if rel.max() / max(rel.min(), 1e-9) > 4.0:
+        return False, f"配准拉伸极端（各向异性 {rel.max() / rel.min():.1f} 倍），无法映射整页"
+    # Overlap of the mapped source quad with the target canvas.
+    quad = mapped.astype(np.float32)
+    canvas = np.array(
+        [[0.0, 0.0], [tw, 0.0], [tw, th], [0.0, th]], dtype=np.float32
+    )
+    inter_area, _ = cv2.intersectConvexConvex(quad, canvas)
+    quad_area = abs(_area(mapped))
+    overlap = float(inter_area) / max(quad_area, 1e-9)
+    if overlap < 0.10:
+        return False, f"配准映射几乎落在目标画布外（重叠 {overlap:.0%}），无法替换"
+    return True, f"映射重叠 {overlap:.0%}"
+
+
+def registration_evidence(registration: RegistrationResult) -> tuple[bool, str]:
+    """Backward-compatible wrapper: usable geometry + evidence detail.
+
+    Historically this was a confidence gate that dropped paired pages.
+    It now reports only geometric usability; evidence strength is graded
+    separately by registration_evidence_level and must not block a page
+    the user paired.
+    """
+    usable, why = registration_usability(registration)
+    level, detail = registration_evidence_level(registration)
+    if not usable:
+        return False, f"{why}（{detail}）"
+    return True, f"{detail}，证据等级 {level}"
+
+
 def warp_source_to_target(source: np.ndarray, registration: RegistrationResult) -> np.ndarray:
     tw, th = registration.target_size
     return cv2.warpPerspective(source, registration.matrix, (tw, th), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(255, 255, 255))

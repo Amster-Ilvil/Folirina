@@ -150,25 +150,28 @@ class ReviewBook:
                 raise ValueError(f"{role} 模式不可用于此操作：{st['reason']}")
 
     def open(self,pid):
-        self.page_id=None;self.images={};self.valid=None
-        p=self.pages[pid]
-        if not all(k in p['files'] for k in ('source','target')):raise ValueError('复核包缺少必需图像')
-        if ('direct' not in p['files'] and p.get('manual_only_seed') is not True
-                and not self.mode_status('direct',pid)['rejected']):raise ValueError('复核包缺少必需图像')
-        self._check_roles(self.entry(pid),pid)
-        roles=('source','target')+tuple(r for r in ('direct','hole') if self.mode_status(r,pid)['available'])
-        imgs={k:read_rgb(self._file(p,k)) for k in roles}
-        h,w=imgs['target'].shape[:2];H=np.asarray(p['matrix'],np.float64)
-        if H.shape==(2,3):H=np.vstack([H,[0,0,1]])
-        if H.shape!=(3,3) or not np.isfinite(H).all() or abs(np.linalg.det(H))<1e-12:raise ValueError('配准矩阵无效')
-        if any(imgs[k].shape!=imgs['target'].shape for k in ('direct','hole') if k in imgs):raise ValueError('成品尺寸错误')
-        s=imgs['source'];imgs['source']=cv2.warpPerspective(s,H,(w,h),borderValue=(255,255,255))
-        self.valid=cv2.warpPerspective(np.full(s.shape[:2],255,np.uint8),H,(w,h),flags=cv2.INTER_NEAREST)>0
-        if self._pair_blocked(pid):self.valid.fill(False)
-        self.images=imgs;self.page_id=pid
-        try:return self.render()
+        # A failed open must keep the previously opened page intact.
+        previous=(self.page_id,self.images,self.valid)
+        try:
+            p=self.pages[pid]
+            if not all(k in p['files'] for k in ('source','target')):raise ValueError('复核包缺少必需图像')
+            if ('direct' not in p['files'] and p.get('manual_only_seed') is not True
+                    and not self.mode_status('direct',pid)['rejected']):raise ValueError('复核包缺少必需图像')
+            self._check_roles(self.entry(pid),pid)
+            roles=('source','target')+tuple(r for r in ('direct','hole') if self.mode_status(r,pid)['available'])
+            imgs={k:read_rgb(self._file(p,k)) for k in roles}
+            h,w=imgs['target'].shape[:2];H=np.asarray(p['matrix'],np.float64)
+            if H.shape==(2,3):H=np.vstack([H,[0,0,1]])
+            if H.shape!=(3,3) or not np.isfinite(H).all() or abs(np.linalg.det(H))<1e-12:raise ValueError('配准矩阵无效')
+            if any(imgs[k].shape!=imgs['target'].shape for k in ('direct','hole') if k in imgs):raise ValueError('成品尺寸错误')
+            s=imgs['source'];imgs['source']=cv2.warpPerspective(s,H,(w,h),borderValue=(255,255,255))
+            valid=cv2.warpPerspective(np.full(s.shape[:2],255,np.uint8),H,(w,h),flags=cv2.INTER_NEAREST)>0
+            if self._pair_blocked(pid):valid.fill(False)
+            self.images=imgs;self.page_id=pid;self.valid=valid
+            return self.render()
         except Exception:
-            self.images={};self.page_id=None;self.valid=None;raise
+            self.page_id,self.images,self.valid=previous
+            raise
 
     def entry(self,pid=None):
         key=pid or self.page_id
@@ -300,7 +303,7 @@ class ReviewBook:
 
     def checked(self,index):
         e=self.entry();n=len(self.pages[self.page_id]['regions'])
-        if not 0<=index<n:raise ValueError('问题编号无效')
+        if type(index) is not int or not 0<=index<n:raise ValueError('问题编号无效')
         self._save({**e,'checked':sorted(set(e['checked'])|{index}),'approved':False})
 
     def mark_region(self,index,decision):

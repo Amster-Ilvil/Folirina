@@ -1,0 +1,48 @@
+{
+  "schema": "folirina.mode_baseline.v2",
+  "version": "3.0.0",
+  "mode": "direct_patch",
+  "active": true,
+  "manifest_sha256": "5028b5da395701b48dd806406ae966cbb2fb75c390908c47505f7b214daa7dfa",
+  "scoped_config_sha256": "cf2cb96da9781323fdc330653a0ef2b95f09a63e1a76406ae2089be0557701fb",
+  "workflow": [
+    "page_pair",
+    "registration",
+    "direct_candidates",
+    "direct_render",
+    "direct_qa",
+    "direct_persist"
+  ],
+  "fallback_policy": "none",
+  "config_root": "direct_patch",
+  "ui_defaults": {
+    "exact_identity_copy": true
+  },
+  "owned_code_sha256": {
+    "src/manga_hd_transfer/pipeline_direct_arbitration.py": "30e18edd3471ed1f791d30489271918d44b921ad1dcece480ade863c828fd99d",
+    "src/manga_hd_transfer/direct_patch_mode.py": "50813e1089e16132f136af2bec3889d3a2c30761d820c152bc5113a7da8ff757",
+    "src/manga_hd_transfer/direct_patch_bridge.py": "1504ca27e2dee40388e72075b756d5849ac9f6fb02029b474282e5696cfd9523",
+    "src/manga_hd_transfer/direct_patch_runner.py": "f800660b1e0f019b3ce2fe4362d65ec4b8ecd501e85116e0e91407e61ddf9580",
+    "src/manga_hd_transfer/modes/direct_patch/__init__.py": "491ea82fda975c0db60287ff604a0f3f18f24332835452ebfb7da240b44a82e0",
+    "src/manga_hd_transfer/modes/direct_patch/container_renderer.py": "80b9d5f8a2cc57f0531f6e7abe8ba711f69a7354af178060e4af9dc78fd9c04c",
+    "src/manga_hd_transfer/modes/direct_patch/content_audit.py": "87d78b5eaff2629f604f94bfcbeb22b04c99262fccd071cfdf9889320a68264e",
+    "src/manga_hd_transfer/modes/direct_patch/definition.py": "88566b8a84a093b1657489df4e233da4d24192c4e7b15da74dd33d64e436dfb2",
+    "src/manga_hd_transfer/modes/direct_patch/execution_stage.py": "0a3e6c6a012d93bc7717123309a7a9fc3919119634b4bd3d53da3e0ac536128c",
+    "src/manga_hd_transfer/modes/direct_patch/geometry_ops.py": "09e0f2986b2e6fa184897963c567202a6bdab4bc699f13f4aad7dce229c2bb8c",
+    "src/manga_hd_transfer/modes/direct_patch/inpainting_ops.py": "0ff05d40421bdce753a058efcb8ccf1370c4626ff25db5bec8dcf4e7440dbc09",
+    "src/manga_hd_transfer/modes/direct_patch/masking_ops.py": "dec845a4bc63a2260be4cb69d09dbc248b63cf5d6c2d132359b9af8c3fa94148",
+    "src/manga_hd_transfer/modes/direct_patch/overlay.py": "dd0236c6e0f8c5544a7d77f6d4d22a9f1f93c60f17a8aef7563b53fb2e6f9899",
+    "src/manga_hd_transfer/modes/direct_patch/photo_text_ops.py": "c3f130de3452d2ad1e67b839d3ea85da9063e0c354527028af33fdac282dc350",
+    "src/manga_hd_transfer/modes/direct_patch/pixel_stage.py": "3c9ca15e5ea6484aa6d5d0c0d843c8e176224dd4e0d96e2e5302c52059fe33f7",
+    "src/manga_hd_transfer/modes/direct_patch/quality_ops.py": "63e3c59f00d52b3de270f45fa448822336f3f4e473110246f99dbfbf08e8a605",
+    "src/manga_hd_transfer/modes/direct_patch/raster_policy.py": "2c914a08dfea848b3bcbbc6833b36936a844e890404aa1f00af5cfeaf638fed5",
+    "src/manga_hd_transfer/modes/direct_patch/raster_primitives.py": "d4ee1241d7c0c7b7bb37f791a0b1a1dc17026ad3dda6b6b0776216e397d270c4",
+    "src/manga_hd_transfer/modes/direct_patch/relocated_text.py": "f5b90d8cd9b6c7b754da3771fad39bd6884f880070e761cd78ffc767f48defef",
+    "src/manga_hd_transfer/modes/direct_patch/selection_policy.py": "f5d80ce6678269c683ffc82bbcbdcc11439403d1c245033dffd654bcd7f51580",
+    "src/manga_hd_transfer/modes/direct_patch/source_clarity.py": "c907dd13f5bf14df18426f76391083fa2a205342179ee7f6130f82fc4da721eb",
+    "src/manga_hd_transfer/modes/direct_patch/text_transfer.py": "0696a099d2141dc801c558562747fbc27b6ee8aacbf3505d214a8873ecadb569",
+    "src/manga_hd_transfer/modes/direct_patch/transfer_models.py": "c73b2a630ba02e5bc020e5ded25a390e91cf24b43b7e0768b65301e7a1fe43e0",
+    "src/manga_hd_transfer/modes/direct_patch/transfer_ops.py": "02151ce330a12bac71015e90f9fbbbff003f866e90eff76ac20963003b26ff3a",
+    "src/manga_hd_transfer/modes/direct_patch/warp_ops.py": "88c85b99590c510068bdb34907250d8d45527f7a4298326e18f515a9a68b7707"
+  }
+}

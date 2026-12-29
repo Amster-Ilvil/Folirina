@@ -8,7 +8,7 @@ import numpy as np
 from .roundtrip_stroke_geometry import oriented_extent, opposing_channel_mask, representative_ink, preserve_open_channels
 
 from .roundtrip_ink_fill import (glyph_white_outline, glyph_inner_white_outline,
-                                validated_white_outline_px)
+                                complete_glyph_outline, validated_white_outline_px)
 
 FIELDS = frozenset({'face', 'outline', 'counter', 'sides', 'contrast', 'before_dark_contrast'})
 SIDES = ('auto','outer','inner','both')
@@ -104,6 +104,19 @@ def ring_mask(glyph, permit, radius, *, inner=False, outer=True, topology=None, 
         stroke=np.zeros(glyph.shape,np.float32)
     if not inner or not radius:
         return stroke
+    if outer:
+        # Inner+outer means a rim on every side of every stroke.  The
+        # exterior/inner split missed semi-enclosed inter-stroke
+        # channels and narrow counters, breaking the rim along strokes;
+        # the complete dilation band covers them (deep counter centres
+        # stay open).  This is the shared implementation for the
+        # automatic pipeline and the repair tools (live layout /
+        # direct-white / white-layer all funnel through ring_mask).
+        np.maximum(stroke,complete_glyph_outline(glyph,permit,radius,
+                                                 topology=topology),out=stroke)
+        if inner_glyph is not None:
+            np.maximum(stroke,complete_glyph_outline(inner_glyph,permit,radius,
+                                                     topology=inner_topology),out=stroke)
     # Geometry for the outer rim follows weak antialiased coverage, while
     # internal counters use actual solid strokes. Dark JPEG fringe may span
     # a one-pixel slit: treating it as stroke erases its inner topology.
@@ -150,7 +163,7 @@ def ring_mask(glyph, permit, radius, *, inner=False, outer=True, topology=None, 
         local=np.where(hole,d,0).astype(np.float32)
         ridge=hole&(local>=cv.dilate(local,np.ones((3,3),np.uint8))-1e-4)
         width=min(radius,depth-.60)
-        weight=np.clip(width+.5-d,0,1)
+        weight=np.clip(width+1.-d,0,1)
         if fine_counters and depth<=2.1:
             weight=np.maximum(weight,np.where(d<=1.01,.92,0))
         np.maximum(stroke[box],np.where(allowed&~ridge,weight,0),out=stroke[box])
@@ -264,7 +277,7 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
     ring=ring_mask(glyph,permit,cap,inner=inner,outer=outer,
                    topology=topology,adaptive=True,inner_glyph=strong,inner_topology=strong)
     # A sub-pixel AA ramp avoids staircase edges at the component boundary.
-    weight=np.clip(local+.82-dist,0,1).astype(np.float32)
+    weight=np.clip(local+1.-dist,0,1).astype(np.float32)
     out=np.minimum(ring,weight)
     # A busy underlying halftone should not show through the antialias of
     # the actual selected lettering or through one-pixel enclosed separators.
@@ -452,7 +465,7 @@ def outlined_face_inner_stroke(alpha, rgb, face, permit, *, width=None):
             # Preserve an open center whenever there is room. Even a 1px
             # slit receives a fully visible separator; dark ink is untouched.
             effective=min(float(target),max(1.,depth-1.))
-            weight=np.clip(effective+.75-dist,0,1)
+            weight=np.clip(effective+1.-dist,0,1)
             if target>=2:
                 weight=np.maximum(weight,np.where(dist<=1.01,1.,0.))
             if depth>=2:

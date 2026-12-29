@@ -17,14 +17,14 @@ class ExportPage(QWidget):
         content=QHBoxLayout(); content.setSpacing(12); root.addLayout(content,1)
         left=Card("输出选项", "选择输出目录和需要保留的诊断/编辑文件。")
         self.out=PathRow("输出目录","选择目录"); left.layout.addWidget(self.out)
-        compact_hint=QLabel("默认使用精简工作区：保留恢复/人工补漏必需文件；Debug、逐气泡 Mask、ORA/PSD 改为按需输出。")
+        compact_hint=QLabel("精简导出默认不新建冗余诊断文件；已有 ORA/PSD、MTU 清字底图和人工编辑文件均保留。整项目无损瘦身在「工作区」操作。")
         compact_hint.setObjectName("hint"); compact_hint.setWordWrap(True); left.layout.addWidget(compact_hint)
         self.debug=QCheckBox("保存配准 / 结构 / 蒙版 Debug 图（占空间）")
         self.component_masks=QCheckBox("保存逐气泡 / 逐文本单元 Mask（诊断用）")
         self.layers=QCheckBox("输出 OpenRaster / PSD 可编辑图层（占空间）")
         left.layout.addWidget(self.debug); left.layout.addWidget(self.component_masks); left.layout.addWidget(self.layers)
-        self.cleanup=QPushButton("清理 pages 冗余诊断文件…"); self.cleanup.setObjectName("softPrimary")
-        self.cleanup.setToolTip("删除可重新生成的 Debug 图、自动 editable.ora/.psd、inpainted.png、逐气泡/逐单元 Mask；不会删除 final、原图、中文图层、Review 或人工补漏文件。")
+        self.cleanup=QPushButton("仅清理页面 Debug 诊断图…"); self.cleanup.setObjectName("softPrimary")
+        self.cleanup.setToolTip("仅清理引擎生成的 Debug 图；保留 ORA/PSD、清字底图、逐组件 Mask、MTU 编辑数据、人工补漏和完整结果。")
         left.layout.addWidget(self.cleanup)
         self.run=QPushButton("开始整册处理"); self.run.setObjectName("primary"); left.layout.addWidget(self.run); left.layout.addStretch(1)
         content.addWidget(left,4)
@@ -58,7 +58,7 @@ class ExportPage(QWidget):
             return
         if not confirm_action(
             self, "清理冗余文件",
-            "将删除 pages 中可重新生成的 Debug、自动 ORA/PSD、inpainted 和逐组件 Mask。不会删除 final、原始页、Review/人工补漏结果。继续吗？",
+            "仅清理已生成项目页面中的 Debug 诊断图。ORA/PSD、MTU 清字底图、逐组件 Mask、人工补漏及成品一律保留。继续吗？",
             confirm_text="清理",
         ):
             return
@@ -66,7 +66,7 @@ class ExportPage(QWidget):
             QMessageBox.information(self, "任务状态已变化", "确认期间已有其它写任务启动；本次清理已取消。")
             return
         try:
-            stats=cleanup_output_workspace(out, aggressive_component_masks=True)
+            stats=cleanup_output_workspace(out, aggressive_component_masks=False)
             freed=float(stats.get("bytes_freed",0))/(1024**3)
             QMessageBox.information(self,"清理完成",f"扫描 {stats.get('pages_scanned',0)} 页，删除 {stats.get('files_removed',0)} 个文件，释放约 {freed:.2f} GB。")
         except Exception as exc:

@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from PySide6.QtCore import Qt, QTimer, Signal, QRectF, QUrl
-from PySide6.QtGui import QPixmap, QPainter, QColor, QImageReader, QImage, QDesktopServices
+from PySide6.QtGui import QPixmap, QPainter, QColor, QImageReader, QImage, QDesktopServices, QPen, QBrush
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit, QPushButton,
     QVBoxLayout, QGraphicsScene, QGraphicsView, QSizePolicy, QButtonGroup, QCheckBox,
@@ -135,6 +135,15 @@ class MaskPaintView(QGraphicsView):
     stroke_finished = Signal()
     pan_changed = Signal(bool)
 
+    @property
+    def brush_size(self):
+        return getattr(self, "_brush_size", 24)
+
+    @brush_size.setter
+    def brush_size(self, value):
+        self._brush_size = max(1, int(value))
+        self._update_brush_cursor()
+
     def __init__(self, image_path: str | Path, mask: Any, parent=None, *, reference_mask: Any | None = None, reference_original_mask: Any | None = None):
         super().__init__(parent)
         import cv2 as _cv2
@@ -171,11 +180,19 @@ class MaskPaintView(QGraphicsView):
             if ref0.shape != (h, w):
                 raise ValueError("原始 OCR/自动检测参考蒙版尺寸与目标图片不一致")
             self.reference_original_mask = (ref0 > 0).astype(_np.uint8) * 255
+        self._brush_cursor = None; self._brush_hover = None
+        self.brush_cursor_enabled = True
         self.brush_size = 24
         self.paint_mode = "add"
         self.edit_layer = "manual"
         self._painting = False; self._erase = False; self._last = None
         self._panning = False; self._pan_last = None; self._pan_mode = False
+        # The brush must be visible as soon as the tool window opens:
+        # hover tracking drives the brush ring and the cross cursor is the
+        # initial state, not something a pan toggle has to establish first.
+        self.setMouseTracking(True); self.viewport().setMouseTracking(True)
+        self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setToolTip("点击鼠标中键切换鼠标模式，再用左键拖动画面；再次点击中键返回涂抹。")
         self._auto_fit = True; self._fit_pending = False
         self._zoom_controller = GraphicsZoomController(
@@ -187,11 +204,48 @@ class MaskPaintView(QGraphicsView):
         # v2.3.64: page-sized RGBA/QPixmap rebuilds on every mouse move were the
         # main source of brush stutter. Keep a sparse 512px tile overlay instead;
         # a stroke only rebuilds the few tiles it actually touches.
-        self._overlay_tile_size = 512
+        self._overlay_tile_size = 256
         self._overlay_tiles = {}
+        # Incremental preview crop (dirty-rect compositing, as in
+        # BallonsTranslator/IOPaint brush canvases): stroke previews update
+        # only the touched crop instead of rebuilding a page-sized pixmap.
+        self._preview_item = self._scene.addPixmap(QPixmap())
+        self._preview_item.setZValue(1)
+        self._preview_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self.last_dirty_bbox = None
         self._scene.setSceneRect(0, 0, w, h)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._refresh_overlay(); self.fit_to_window()
+
+    def _hide_brush_cursor(self):
+        if getattr(self, "_brush_cursor", None) is not None:
+            self._brush_cursor.setVisible(False)
+
+    def _update_brush_cursor(self, scene_pos=None):
+        """Show the brush ring at the pointer; diameter tracks brush_size."""
+        if scene_pos is not None:
+            self._brush_hover = scene_pos
+        if not getattr(self, "brush_cursor_enabled", True) or getattr(self, "_pan_mode", False) or self._brush_hover is None:
+            self._hide_brush_cursor(); return
+        r = max(0.5, float(self.brush_size) / 2.0)
+        if self._brush_cursor is None:
+            pen = QPen(QColor(32, 125, 241), 1.5); pen.setCosmetic(True)
+            self._brush_cursor = self._scene.addEllipse(-r, -r, 2 * r, 2 * r, pen, QBrush(Qt.BrushStyle.NoBrush))
+            self._brush_cursor.setZValue(15)
+            self._brush_cursor.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        else:
+            self._brush_cursor.setRect(-r, -r, 2 * r, 2 * r)
+        self._brush_cursor.setPos(self._brush_hover)
+        self._brush_cursor.setVisible(True)
+
+    def enterEvent(self, event):
+        self._update_brush_cursor(self.mapToScene(event.position().toPoint()))
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._brush_hover = None
+        self._hide_brush_cursor()
+        super().leaveEvent(event)
 
     def set_pan_mode(self, enabled: bool):
         enabled = bool(enabled)
@@ -205,11 +259,13 @@ class MaskPaintView(QGraphicsView):
             self._last = None
             self.stroke_finished.emit()
         self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if enabled else Qt.CursorShape.CrossCursor)
+        self._update_brush_cursor()
         self.pan_changed.emit(enabled)
 
     def set_paint_mode(self, mode: str):
         self.paint_mode = "erase" if str(mode) == "erase" else "add"
         self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else Qt.CursorShape.CrossCursor)
+        self._update_brush_cursor()
 
     def set_edit_layer(self, layer: str):
         self.edit_layer = "reference" if str(layer) == "reference" else "manual"
@@ -234,7 +290,28 @@ class MaskPaintView(QGraphicsView):
             return
         rgb=self._cv2.cvtColor(arr,self._cv2.COLOR_BGR2RGB); h,w=rgb.shape[:2]
         q=QImage(rgb.data,w,h,int(rgb.strides[0]),QImage.Format.Format_RGB888).copy()
+        self.clear_preview_crop()
         self._base_item.setPixmap(QPixmap.fromImage(q))
+
+    def set_preview_crop(self, image_bgr, bbox):
+        """Show a BGR crop at ``bbox`` over the base image (dirty rect)."""
+        arr = self._np.asarray(image_bgr, dtype=self._np.uint8)
+        if arr.ndim != 3 or arr.shape[2] != 3 or not bbox or len(bbox) != 4:
+            return False
+        x0, y0, x1, y1 = [int(v) for v in bbox]
+        if arr.shape[1] != x1 - x0 or arr.shape[0] != y1 - y0:
+            return False
+        rgb = self._cv2.cvtColor(arr, self._cv2.COLOR_BGR2RGB)
+        q = QImage(rgb.data, rgb.shape[1], rgb.shape[0], int(rgb.strides[0]),
+                   QImage.Format.Format_RGB888).copy()
+        self._preview_item.setPixmap(QPixmap.fromImage(q))
+        self._preview_item.setPos(x0, y0)
+        self._preview_item.setVisible(True)
+        return True
+
+    def clear_preview_crop(self):
+        self._preview_item.setPixmap(QPixmap())
+        self._preview_item.setVisible(False)
 
     def fit_to_rect(self, bbox, *, margin_ratio: float = 0.18):
         if not bbox or len(bbox)!=4:
@@ -349,9 +426,12 @@ class MaskPaintView(QGraphicsView):
         self._painting = True
         self._erase = (event.button() == Qt.MouseButton.RightButton) or (event.button() == Qt.MouseButton.LeftButton and self.paint_mode == "erase")
         pos = self.mapToScene(event.position().toPoint()); self._last = (int(pos.x()), int(pos.y()))
+        self._update_brush_cursor(pos)
         self._paint_to(self._last); event.accept()
 
     def mouseMoveEvent(self, event):
+        if not self._pan_mode:
+            self._update_brush_cursor(self.mapToScene(event.position().toPoint()))
         if self._panning and self._pan_last is not None:
             if not (event.buttons() & Qt.MouseButton.LeftButton):
                 # A release can be delivered outside the viewport by the
@@ -379,6 +459,7 @@ class MaskPaintView(QGraphicsView):
         active = self.active_mask(); previous=self._last
         self._cv2.line(active, previous, now, int(val), max(1, int(self.brush_size)), lineType=self._cv2.LINE_AA)
         dirty=self._stroke_dirty_bbox(previous,now); self._clip_paint_mask(dirty)
+        self.last_dirty_bbox = dirty
         self._last = now; self._refresh_overlay(dirty); self.mask_changed.emit(); event.accept()
 
     def mouseReleaseEvent(self, event):
@@ -405,6 +486,7 @@ class MaskPaintView(QGraphicsView):
             active = self.active_mask()
             self._cv2.circle(active, (x, y), max(1, int(self.brush_size // 2)), 0 if self._erase else 255, -1, lineType=self._cv2.LINE_AA)
             dirty=self._stroke_dirty_bbox((x,y));self._clip_paint_mask(dirty)
+            self.last_dirty_bbox = dirty
             self._refresh_overlay(dirty); self.mask_changed.emit()
 
     def _clip_paint_mask(self,dirty):
@@ -795,6 +877,8 @@ class RegionSelectView(QGraphicsView):
     brush_stroke_started = Signal(object)
     brush_stroke_segment = Signal(object)
     brush_stroke_finished = Signal()
+    move_scale_geometry = Signal(object)       # live purple-frame box
+    move_scale_finished = Signal(object)       # drag released with final box
 
     def __init__(self, image_path: str | Path, *, editable: bool, parent=None):
         super().__init__(parent)
@@ -807,7 +891,9 @@ class RegionSelectView(QGraphicsView):
         image = reader.read()
         if image.isNull():
             raise ValueError(f"无法读取图片：{Path(image_path).name}")
-        self._pix = QPixmap.fromImage(image); self._scene.addPixmap(self._pix)
+        self._pix = QPixmap.fromImage(image); self._base_item=self._scene.addPixmap(self._pix)
+        self._preview_item=self._scene.addPixmap(QPixmap()); self._preview_item.setZValue(3)
+        self._preview_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self._overlay_item=self._scene.addPixmap(QPixmap()); self._overlay_item.setZValue(4)
         self._scene.setSceneRect(0, 0, self._pix.width(), self._pix.height())
         self._start=None; self._points=[]; self._selection_spec={}; self._selection_mask=np.zeros((self._pix.height(),self._pix.width()),np.uint8); self._selection_bbox=[]
@@ -821,8 +907,14 @@ class RegionSelectView(QGraphicsView):
             on_manual_zoom=lambda: setattr(self, "_auto_fit", False),
         )
         self._interaction_mode="selection"; self._brush_size=40; self._brush_last=None; self._brush_right=False
+        self._brush_cursor=None; self._brush_hover=None
+        # Move/scale frame (extraction-page purple box): drag inside to move,
+        # drag a corner to scale uniformly about the centre.
+        self._ms_box=[]; self._ms_drag=None; self._ms_origin=[]; self._ms_press=None
+        self._ms_frame=None; self._ms_handles=[]
         self.setToolTip("点击鼠标中键切换鼠标模式，再用左键拖动画面；再次点击中键返回选框或画笔。")
-        self.setDragMode(QGraphicsView.DragMode.NoDrag); self.setInteractive(True); self.setMouseTracking(True)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag); self.setInteractive(True); self.setMouseTracking(True); self.viewport().setMouseTracking(True)
+        self.viewport().setCursor(Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding); self.fit_to_window()
 
@@ -854,12 +946,55 @@ class RegionSelectView(QGraphicsView):
     def set_interaction_mode(self,mode:str):
         was_brushing=self._brush_last is not None
         key=str(mode or "selection").strip().lower()
-        self._interaction_mode="brush" if key=="brush" else "selection"
-        self._brush_last=None; self._brush_right=False
+        self._interaction_mode=key if key in {"brush","move_scale"} else "selection"
+        self._brush_last=None; self._brush_right=False; self._ms_drag=None; self._ms_press=None
         self._panning=False; self._pan_last=None; self._pan_button=None; self._start=None
         self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor))
+        self._update_brush_cursor(); self._refresh_move_scale_frame()
         if was_brushing:
             self.brush_stroke_finished.emit()
+
+    # -- move/scale frame -------------------------------------------------
+    def set_move_scale_box(self,box):
+        self._ms_box=[int(v) for v in box] if box and len(box)==4 else []
+        self._refresh_move_scale_frame()
+
+    def move_scale_box(self)->list[int]: return list(self._ms_box)
+
+    def _refresh_move_scale_frame(self):
+        visible=bool(self._editable and self._interaction_mode=="move_scale" and len(self._ms_box)==4 and not self._pan_mode)
+        if self._ms_frame is None:
+            if not visible: return
+            pen=QPen(QColor(139,61,255),2); pen.setCosmetic(True)
+            self._ms_frame=self._scene.addRect(0,0,1,1,pen,QBrush(Qt.BrushStyle.NoBrush))
+            self._ms_frame.setZValue(14); self._ms_frame.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            for _ in range(4):
+                handle=self._scene.addRect(0,0,1,1,pen,QBrush(QColor(255,255,255)))
+                handle.setZValue(15); handle.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+                self._ms_handles.append(handle)
+        self._ms_frame.setVisible(visible)
+        for handle in self._ms_handles: handle.setVisible(visible)
+        if not visible: return
+        x0,y0,x1,y1=[float(v) for v in self._ms_box]
+        self._ms_frame.setRect(x0,y0,x1-x0,y1-y0)
+        half=max(3.0,7.0/max(0.1,float(self.transform().m11())))
+        for handle,(hx,hy) in zip(self._ms_handles,((x0,y0),(x1,y0),(x0,y1),(x1,y1))):
+            handle.setRect(hx-half,hy-half,2*half,2*half)
+
+    def _move_scale_hit(self,x:float,y:float):
+        if len(self._ms_box)!=4: return None
+        x0,y0,x1,y1=map(float,self._ms_box)
+        tol=max(4.0,12.0/max(0.1,float(self.transform().m11())))
+        for name,(hx,hy) in (("tl",(x0,y0)),("tr",(x1,y0)),("bl",(x0,y1)),("br",(x1,y1))):
+            if abs(x-hx)<=tol and abs(y-hy)<=tol: return name
+        if x0<=x<=x1 and y0<=y<=y1: return "move"
+        return None
+
+    def _move_scale_cursor(self,hit):
+        cursors={"tl":Qt.CursorShape.SizeFDiagCursor,"br":Qt.CursorShape.SizeFDiagCursor,
+                 "tr":Qt.CursorShape.SizeBDiagCursor,"bl":Qt.CursorShape.SizeBDiagCursor,
+                 "move":Qt.CursorShape.SizeAllCursor}
+        self.viewport().setCursor(cursors.get(hit,Qt.CursorShape.CrossCursor))
 
     def focusOutEvent(self,event):
         self._panning=False; self._pan_last=None; self._pan_button=None
@@ -870,7 +1005,39 @@ class RegionSelectView(QGraphicsView):
         super().focusOutEvent(event)
 
     def interaction_mode(self)->str: return str(self._interaction_mode)
-    def set_brush_size(self,value:int): self._brush_size=max(2,min(320,int(value)))
+    def set_brush_size(self,value:int):
+        self._brush_size=max(2,min(320,int(value)))
+        self._update_brush_cursor()
+
+    def _hide_brush_cursor(self):
+        if getattr(self,"_brush_cursor",None) is not None:
+            self._brush_cursor.setVisible(False)
+
+    def _update_brush_cursor(self,scene_pos=None):
+        """Brush ring in brush mode, visible on hover before any stroke."""
+        if scene_pos is not None:
+            self._brush_hover=scene_pos
+        if not self._editable or self._interaction_mode!="brush" or self._pan_mode or self._brush_hover is None:
+            self._hide_brush_cursor(); return
+        r=max(0.5,float(self._brush_size)/2.0)
+        if self._brush_cursor is None:
+            pen=QPen(QColor(32,125,241),1.5); pen.setCosmetic(True)
+            self._brush_cursor=self._scene.addEllipse(-r,-r,2*r,2*r,pen,QBrush(Qt.BrushStyle.NoBrush))
+            self._brush_cursor.setZValue(15)
+            self._brush_cursor.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        else:
+            self._brush_cursor.setRect(-r,-r,2*r,2*r)
+        self._brush_cursor.setPos(self._brush_hover)
+        self._brush_cursor.setVisible(True)
+
+    def enterEvent(self,event):
+        self._update_brush_cursor(self.mapToScene(event.position().toPoint()))
+        super().enterEvent(event)
+
+    def leaveEvent(self,event):
+        self._brush_hover=None
+        self._hide_brush_cursor()
+        super().leaveEvent(event)
 
     def set_selection_mode(self,mode:str):
         mode=str(mode or "rect").strip().lower(); self._selection_mode=mode if mode in {"rect","ellipse","freehand","smart"} else "rect"
@@ -930,10 +1097,8 @@ class RegionSelectView(QGraphicsView):
         pix=QPixmap.fromImage(image)
         if pix.width()!=self._pix.width() or pix.height()!=self._pix.height(): return False
         self._pix=pix
-        # The first scene item is the base image; keep selection overlay intact.
-        items=[item for item in self._scene.items() if item is not self._overlay_item]
-        if items:
-            base=min(items,key=lambda item:item.zValue()); base.setPixmap(pix)
+        self.clear_preview_crop()
+        self._base_item.setPixmap(pix)
         return True
 
     def replace_display_array(self,image_bgr:np.ndarray):
@@ -951,10 +1116,26 @@ class RegionSelectView(QGraphicsView):
             rgb=cv2.cvtColor(arr,cv2.COLOR_BGRA2RGBA); fmt=QImage.Format.Format_RGBA8888
         q=QImage(rgb.data,rgb.shape[1],rgb.shape[0],int(rgb.strides[0]),fmt).copy()
         pix=QPixmap.fromImage(q); self._pix=pix
-        items=[item for item in self._scene.items() if item is not self._overlay_item]
-        if items:
-            base=min(items,key=lambda item:item.zValue()); base.setPixmap(pix)
+        self.clear_preview_crop()
+        self._base_item.setPixmap(pix)
         return True
+
+    def set_preview_crop(self,image_bgr,bbox):
+        """Show a BGR crop at ``bbox`` over the base (dirty-rect preview)."""
+        arr=np.asarray(image_bgr,dtype=np.uint8)
+        if arr.ndim!=3 or arr.shape[2]!=3 or not bbox or len(bbox)!=4: return False
+        x0,y0,x1,y1=[int(v) for v in bbox]
+        if arr.shape[1]!=x1-x0 or arr.shape[0]!=y1-y0: return False
+        rgb=cv2.cvtColor(arr,cv2.COLOR_BGR2RGB)
+        q=QImage(rgb.data,rgb.shape[1],rgb.shape[0],int(rgb.strides[0]),QImage.Format.Format_RGB888).copy()
+        self._preview_item.setPixmap(QPixmap.fromImage(q))
+        self._preview_item.setPos(x0,y0); self._preview_item.setVisible(True)
+        return True
+
+    def clear_preview_crop(self):
+        item=getattr(self,"_preview_item",None)
+        if item is not None:
+            item.setPixmap(QPixmap()); item.setVisible(False)
 
     def set_selection_overlay_visible(self,visible:bool):
         self._overlay_item.setVisible(bool(visible))
@@ -1050,6 +1231,7 @@ class RegionSelectView(QGraphicsView):
             if self._brush_last is not None:
                 self._brush_last=None; self._brush_right=False; self.brush_stroke_finished.emit()
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor))
+            self._update_brush_cursor()
             event.accept(); return
         if self._pan_mode:
             if event.button()==Qt.MouseButton.LeftButton:
@@ -1061,6 +1243,14 @@ class RegionSelectView(QGraphicsView):
             self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor); event.accept(); return
         if not self._editable:
             super().mousePressEvent(event); return
+        if self._interaction_mode=="move_scale":
+            if event.button()!=Qt.MouseButton.LeftButton:
+                super().mousePressEvent(event); return
+            p=self.mapToScene(event.position().toPoint()); hit=self._move_scale_hit(p.x(),p.y())
+            if hit is not None:
+                self._ms_drag=hit; self._ms_origin=list(self._ms_box); self._ms_press=(p.x(),p.y())
+                self._move_scale_cursor(hit)
+            event.accept(); return
         if self._interaction_mode=="brush":
             if event.button() not in (Qt.MouseButton.LeftButton,Qt.MouseButton.RightButton):
                 super().mousePressEvent(event); return
@@ -1081,6 +1271,8 @@ class RegionSelectView(QGraphicsView):
         event.accept()
 
     def mouseMoveEvent(self,event):
+        if not self._pan_mode:
+            self._update_brush_cursor(self.mapToScene(event.position().toPoint()))
         # A release outside the window, focus change or native tooltip can
         # swallow mouseReleaseEvent. Never keep a stale pan/brush gesture alive
         # once the physical button has been released.
@@ -1095,6 +1287,30 @@ class RegionSelectView(QGraphicsView):
             now=event.position().toPoint(); delta=now-self._pan_last; self._pan_last=now; self.horizontalScrollBar().setValue(self.horizontalScrollBar().value()-delta.x()); self.verticalScrollBar().setValue(self.verticalScrollBar().value()-delta.y()); event.accept(); return
         if not self._editable:
             super().mouseMoveEvent(event); return
+        if self._interaction_mode=="move_scale":
+            p=self.mapToScene(event.position().toPoint())
+            if self._ms_drag is None:
+                if not self._pan_mode: self._move_scale_cursor(self._move_scale_hit(p.x(),p.y()))
+                super().mouseMoveEvent(event); return
+            if not (buttons & Qt.MouseButton.LeftButton):
+                self._ms_drag=None; self._ms_press=None; event.accept(); return
+            from .region_move_scale import corner_scale_factor
+            x0,y0,x1,y1=self._ms_origin; px,py=self._ms_press
+            if self._ms_drag=="move":
+                dx,dy=round(p.x()-px),round(p.y()-py); ww,hh=x1-x0,y1-y0
+                nx=max(0,min(self._pix.width()-ww,x0+dx)); ny=max(0,min(self._pix.height()-hh,y0+dy))
+                box=[nx,ny,nx+ww,ny+hh]
+            else:
+                factor=corner_scale_factor(self._ms_origin,self._ms_drag,self._ms_press,(p.x(),p.y()))
+                cx,cy=(x0+x1)/2,(y0+y1)/2
+                box=[round(cx+(x0-cx)*factor),round(cy+(y0-cy)*factor),
+                     round(cx+(x1-cx)*factor),round(cy+(y1-cy)*factor)]
+                bw,bh=box[2]-box[0],box[3]-box[1]
+                box[0]=max(0,min(self._pix.width()-bw,box[0])); box[1]=max(0,min(self._pix.height()-bh,box[1]))
+                box[2],box[3]=box[0]+bw,box[1]+bh
+            if box!=self._ms_box:
+                self._ms_box=box; self._refresh_move_scale_frame(); self.move_scale_geometry.emit(list(box))
+            event.accept(); return
         if self._interaction_mode=="brush":
             if self._brush_last is None:
                 super().mouseMoveEvent(event); return
@@ -1125,6 +1341,9 @@ class RegionSelectView(QGraphicsView):
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor if self._pan_mode else (Qt.CursorShape.CrossCursor if self._editable else Qt.CursorShape.ArrowCursor)); event.accept(); return
         if event.button()==Qt.MouseButton.MiddleButton:
             event.accept(); return
+        if self._editable and self._interaction_mode=="move_scale" and self._ms_drag is not None and event.button()==Qt.MouseButton.LeftButton:
+            self._ms_drag=None; self._ms_press=None; self._ms_origin=[]
+            self.move_scale_finished.emit(list(self._ms_box)); event.accept(); return
         if self._editable and self._interaction_mode=="brush" and self._brush_last is not None and event.button() in (Qt.MouseButton.LeftButton,Qt.MouseButton.RightButton):
             self._brush_last=None; self._brush_right=False; self.brush_stroke_finished.emit(); event.accept(); return
         if self._editable and self._start is not None and event.button()==Qt.MouseButton.LeftButton:
@@ -1138,6 +1357,21 @@ class RegionSelectView(QGraphicsView):
             self.selection_finished.emit(self.selection_spec())
             event.accept(); return
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self,event):
+        if self._editable and self._interaction_mode=="move_scale" and len(self._ms_box)==4:
+            arrows={Qt.Key.Key_Left:(-1,0),Qt.Key.Key_Right:(1,0),Qt.Key.Key_Up:(0,-1),Qt.Key.Key_Down:(0,1)}
+            if event.key() in arrows:
+                step=10 if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else 1
+                dx,dy=[v*step for v in arrows[event.key()]]
+                x0,y0,x1,y1=self._ms_box; ww,hh=x1-x0,y1-y0
+                nx=max(0,min(self._pix.width()-ww,x0+dx)); ny=max(0,min(self._pix.height()-hh,y0+dy))
+                box=[nx,ny,nx+ww,ny+hh]
+                if box!=self._ms_box:
+                    self._ms_box=box; self._refresh_move_scale_frame()
+                    self.move_scale_geometry.emit(list(box)); self.move_scale_finished.emit(list(box))
+                event.accept(); return
+        super().keyPressEvent(event)
 
 
 class _InlineOCRTextEdit(QPlainTextEdit):

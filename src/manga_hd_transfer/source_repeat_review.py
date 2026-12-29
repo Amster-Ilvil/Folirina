@@ -2,7 +2,7 @@
 All templates are explicit same-edition native SOURCE crops; only suggestions.
 """
 from __future__ import annotations
-import hashlib,json
+import hashlib,json,math
 from pathlib import Path
 import cv2
 import numpy as np
@@ -42,10 +42,18 @@ def load(path):
     d=json.loads(p.read_text(encoding='utf-8'));_validate(d);return d
 
 def _validate(d):
-    if d.get('schema')!=SCHEMA or not 3<=len(d.get('sample_ids',[]))<=32 or len(set(d['sample_ids']))!=len(d['sample_ids']):raise ValueError('模板无效')
-    t=np.asarray(d['template'],np.float32)
+    # Every malformed template is a ValueError, never AttributeError/KeyError.
+    if not isinstance(d,dict):raise ValueError('模板无效')
+    ids=d.get('sample_ids')
+    if d.get('schema')!=SCHEMA or not isinstance(ids,list) or not 3<=len(ids)<=32 or len({str(x) for x in ids})!=len(ids):raise ValueError('模板无效')
+    shape=d.get('native_shape')
+    if not isinstance(shape,(list,tuple)) or len(shape)!=2 or any(isinstance(x,bool) or not isinstance(x,(int,float)) or int(x)!=x or x<=0 for x in shape):raise ValueError('模板无效')
+    d['native_shape']=[int(shape[0]),int(shape[1])]
+    try:
+        t=np.asarray(d['template'],np.float32);w=int(d['match_width'])
+    except (KeyError,TypeError,ValueError,OverflowError):raise ValueError('模板特征无效') from None
     if t.ndim!=2 or not 8<=t.shape[0]<=192 or not 16<=t.shape[1]<=512 or not np.isfinite(t).all() or np.max(np.abs(t))>20.001:raise ValueError('模板特征无效')
-    w=int(d['match_width']);s=np.abs(t)>2
+    s=np.abs(t)>2
     if not 16<=w<=t.shape[1]:raise ValueError('模板匹配宽度无效')
     s[:,w:]=False
     if s.sum()<80:raise ValueError('模板支持不足')
@@ -57,7 +65,9 @@ def suggest(source,template, *, threshold=.55):
     t,m=_validate(template);f=_feature(source);h,w=f.shape;th,tw=t.shape
     if list(f.shape)!=template['native_shape']:return {'status':'size_mismatch','candidate':None}
     if not .55<=threshold<=1:raise ValueError('匹配阈值不得低于0.55')
-    band=min(h,max(th+8,round(h*.09)));start=h-band
+    # train() accepts any box with y>=75% of page height (bottom margin can
+    # be far smaller than the old search band), so search that whole range.
+    start=math.ceil(h*.75);band=h-start
     if band<th or w<tw:return {'status':'size_mismatch','candidate':None}
     r=cv2.matchTemplate(f[start:],t,cv2.TM_CCORR_NORMED,mask=m);r=np.nan_to_num(r,nan=-1,posinf=-1,neginf=-1)
     _,best,_,(x,y)=cv2.minMaxLoc(r);r[max(0,y-5):y+6,max(0,x-8):x+9]=-1

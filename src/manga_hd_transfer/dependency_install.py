@@ -34,8 +34,6 @@ class DependencyInstallResult:
 
 
 DEPENDENCY_LABELS: dict[str, str] = {
-    "paddle": "PaddleOCR",
-    "paddle_doc": "Paddle 文档解析（VL / Structure）",
     "lightglue": "LightGlue",
     "loftr": "LoFTR",
     "mangalens": "MangaLens",
@@ -43,17 +41,10 @@ DEPENDENCY_LABELS: dict[str, str] = {
     "rtdetr_v2": "RT-DETR-v2",
     "sam2": "SAM 2.1",
     "koharu_layout": "Koharu Layout RF-DETR Seg 2XL",
-    "manga_ocr": "Manga OCR",
-    "baberu_ocr": "Baberu OCR",
-    "ocr48px": "48px AR OCR",
-    "hayai_ocr": "Hayai OCR 2.3 · v2.5-nova",
-    "ndlocr_lite": "NDLOCR-Lite 1.2.3",
     "torch_sr": "MPS 局部超分",
 }
 
 DEPENDENCY_MODULES: dict[str, tuple[str, ...]] = {
-    "paddle": ("paddle", "paddleocr"),
-    "paddle_doc": ("paddle", "paddleocr", "paddlex"),
     "lightglue": ("torch", "torchvision", "kornia", "lightglue"),
     "loftr": ("torch", "kornia"),
     "mangalens": ("torch", "torchvision", "ultralytics"),
@@ -61,11 +52,6 @@ DEPENDENCY_MODULES: dict[str, tuple[str, ...]] = {
     "rtdetr_v2": ("torch", "torchvision", "transformers", "safetensors"),
     "sam2": ("torch", "torchvision", "sam2"),
     "koharu_layout": ("torch", "torchvision", "rfdetr", "safetensors"),
-    "manga_ocr": ("torch", "torchvision", "transformers", "safetensors"),
-    "baberu_ocr": ("onnxruntime", "numpy", "PIL"),
-    "ocr48px": ("torch", "einops", "numpy", "PIL"),
-    "hayai_ocr": ("torch", "hayai_ocr", "numpy", "PIL"),
-    "ndlocr_lite": ("onnxruntime", "numpy", "PIL"),
     "torch_sr": ("torch", "spandrel"),
 }
 
@@ -185,36 +171,18 @@ def missing_dependency_modules(key: str) -> tuple[str, ...]:
     venv, so absence from the GUI interpreter is not a missing dependency.
     """
     key = str(key)
-    if key == "paddle":
-        try:
-            from .paddle_runtime import runtime_status
-            return () if runtime_status().ready else ("paddle-isolated-runtime",)
-        except Exception:
-            return ("paddle-isolated-runtime",)
-    if key == "paddle_doc":
-        try:
-            from .paddle_doc_runtime import runtime_status
-            return () if runtime_status().ready else ("paddle-doc-isolated-runtime",)
-        except Exception:
-            return ("paddle-doc-isolated-runtime",)
     if key in {"lightglue", "loftr"}:
         try:
             from .deep_registration_runtime import runtime_status
             return () if runtime_status().ready else ("deep-registration-isolated-runtime",)
         except Exception:
             return ("deep-registration-isolated-runtime",)
-    if key in {"mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout", "manga_ocr", "baberu_ocr", "ocr48px", "hayai_ocr"}:
+    if key in {"mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout"}:
         try:
             from .vision_runtime import runtime_status
             return () if runtime_status(key).ready else ("vision-isolated-runtime",)
         except Exception:
             return ("vision-isolated-runtime",)
-    if key == "ndlocr_lite":
-        try:
-            from .ndlocr_lite_runtime import runtime_status
-            return () if runtime_status().ready else ("ndlocr-lite-isolated-runtime",)
-        except Exception:
-            return ("ndlocr-lite-isolated-runtime",)
     modules = DEPENDENCY_MODULES.get(key, ())
     return tuple(name for name in modules if not _has_module(name))
 
@@ -263,40 +231,6 @@ def _ensure_torch(*, progress: ProgressFn | None = None, minimum: str | None = N
     _emit(progress, "安装 PyTorch 运行时（macOS 将使用官方 pip wheel / MPS 路径）…")
     _pip_install_with_mirror(args, progress=progress)
 
-
-def install_paddle_ocr_dependencies(progress: ProgressFn | None = None) -> DependencyInstallResult:
-    """Create/repair an isolated PaddleOCR runtime.
-
-    This mirrors Novel Formatter's working architecture: PaddlePaddle is not
-    forced into the GUI's Python.  A compatible Python 3.9-3.13 interpreter is
-    located, a dedicated venv is created, and Paddle/PaddleOCR are installed
-    there.  On modern macOS this also guarantees an arm64 interpreter instead
-    of a Rosetta x86_64 Python for which Paddle publishes no wheel.
-    """
-    from .paddle_runtime import ensure_runtime
-    _emit(progress, f"GUI Python：{sys.executable}")
-    _emit(progress, "PP-OCR 将使用独立 Python 运行环境，不修改 GUI Python。")
-    status = ensure_runtime(progress)
-    return DependencyInstallResult(
-        "paddle",
-        "PP-OCR 独立运行环境已安装并验证。" + (" " + status.detail if status.detail else ""),
-        False,
-        ("paddle-isolated-runtime",),
-    )
-
-
-
-def install_paddle_doc_dependencies(progress: ProgressFn | None = None) -> DependencyInstallResult:
-    from .paddle_doc_runtime import ensure_runtime
-    _emit(progress, f"GUI Python：{sys.executable}")
-    _emit(progress, "PaddleOCR-VL / PP-StructureV3 使用独立文档解析 venv，不修改普通 PP-OCR 运行环境。")
-    status = ensure_runtime(progress)
-    return DependencyInstallResult(
-        "paddle_doc",
-        "Paddle 文档解析独立运行环境已安装并验证。" + (" " + status.detail if status.detail else ""),
-        False,
-        ("paddle-doc-isolated-runtime",),
-    )
 
 def _install_deep_registration_runtime(key: str, progress: ProgressFn | None) -> DependencyInstallResult:
     from .deep_registration_runtime import ensure_runtime
@@ -352,34 +286,6 @@ def _install_koharu_layout(progress: ProgressFn | None) -> DependencyInstallResu
     return _install_vision_runtime("koharu_layout", progress)
 
 
-def _install_manga_ocr(progress: ProgressFn | None) -> DependencyInstallResult:
-    return _install_vision_runtime("manga_ocr", progress)
-
-
-def _install_baberu_ocr(progress: ProgressFn | None) -> DependencyInstallResult:
-    return _install_vision_runtime("baberu_ocr", progress)
-
-
-def _install_hayai_ocr(progress: ProgressFn | None) -> DependencyInstallResult:
-    return _install_vision_runtime("hayai_ocr", progress)
-
-
-def _install_ndlocr_lite(progress: ProgressFn | None) -> DependencyInstallResult:
-    from .ndlocr_lite_runtime import ensure_runtime
-    _emit(progress, f"GUI Python：{sys.executable}")
-    status = ensure_runtime(progress)
-    return DependencyInstallResult(
-        "ndlocr_lite",
-        "NDLOCR-Lite 独立运行环境已安装并验证。 " + status.detail,
-        False,
-        ("ndlocr-lite-isolated-runtime",),
-    )
-
-
-def _install_ocr48px(progress: ProgressFn | None) -> DependencyInstallResult:
-    return _install_vision_runtime("ocr48px", progress)
-
-
 def _install_torch_sr(progress: ProgressFn | None) -> DependencyInstallResult:
     _ensure_torch(progress=progress)
     if not _has_module("spandrel"):
@@ -393,8 +299,6 @@ def install_model_dependencies(key: str, progress: ProgressFn | None = None) -> 
     key = str(key)
     _emit(progress, f"目标：{DEPENDENCY_LABELS.get(key, key)} · Python：{sys.executable}")
     dispatch = {
-        "paddle": install_paddle_ocr_dependencies,
-        "paddle_doc": install_paddle_doc_dependencies,
         "lightglue": _install_lightglue,
         "loftr": _install_loftr,
         "mangalens": _install_mangalens,
@@ -402,11 +306,6 @@ def install_model_dependencies(key: str, progress: ProgressFn | None = None) -> 
         "rtdetr_v2": _install_rtdetr,
         "sam2": _install_sam2,
         "koharu_layout": _install_koharu_layout,
-        "manga_ocr": _install_manga_ocr,
-        "baberu_ocr": _install_baberu_ocr,
-        "ocr48px": _install_ocr48px,
-        "hayai_ocr": _install_hayai_ocr,
-        "ndlocr_lite": _install_ndlocr_lite,
         "torch_sr": _install_torch_sr,
     }
     fn = dispatch.get(key)
@@ -417,7 +316,7 @@ def install_model_dependencies(key: str, progress: ProgressFn | None = None) -> 
 
 def install_all_model_dependencies(progress: ProgressFn | None = None) -> DependencyInstallResult:
     """Install missing dependencies for all downloadable built-in models."""
-    keys = ("paddle", "lightglue", "loftr", "mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout", "manga_ocr", "baberu_ocr", "ocr48px", "hayai_ocr", "ndlocr_lite")
+    keys = ("lightglue", "loftr", "mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout")
     completed: list[str] = []
     for i, key in enumerate(keys, 1):
         label = DEPENDENCY_LABELS[key]
@@ -431,15 +330,12 @@ def install_all_model_dependencies(progress: ProgressFn | None = None) -> Depend
     # Every Torch-based model is verified inside an isolated Python 3.10-3.13
     # environment. Never import Torch/Ultralytics/Transformers/SAM2 into the GUI
     # Python 3.14 merely to validate installation.
-    from .paddle_runtime import runtime_status as paddle_runtime_status
     from .deep_registration_runtime import runtime_status as deep_registration_status
     from .vision_runtime import runtime_status as vision_runtime_status
-    paddle = paddle_runtime_status(); deep = deep_registration_status()
-    if not paddle.ready:
-        raise RuntimeError("PP-OCR 独立运行环境验证失败：" + paddle.detail)
+    deep = deep_registration_status()
     if not deep.ready:
         raise RuntimeError("LightGlue / LoFTR 独立运行环境验证失败：" + deep.detail)
-    for key in ("mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout", "manga_ocr", "baberu_ocr", "ocr48px", "hayai_ocr"):
+    for key in ("mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout"):
         status = vision_runtime_status(key)
         if not status.ready:
             raise RuntimeError(f"{DEPENDENCY_LABELS[key]} 独立视觉运行环境验证失败：" + status.detail)
@@ -447,5 +343,5 @@ def install_all_model_dependencies(progress: ProgressFn | None = None) -> Depend
         "all",
         "全部内置模型运行依赖已安装并验证；PP-OCR 与全部 Torch 模型均使用独立兼容 Python venv，GUI Python 3.14 不再加载这些 AI 运行库。",
         False,
-        ("paddle-isolated-runtime", "deep-registration-isolated-runtime", "vision-isolated-runtime"),
+        ("deep-registration-isolated-runtime", "vision-isolated-runtime"),
     )

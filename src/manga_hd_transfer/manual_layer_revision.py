@@ -68,7 +68,13 @@ def local_check(before,after,selection):
 
 
 def layer_rgba(action):
-    layer=action['editable_layer'];x,y,u,v=map(int,action['box']);enc=layer['rgba_png']
+    layer=action.get('editable_layer') if isinstance(action,dict) else None
+    if not isinstance(layer,dict):
+        raise ValueError('文字层记录缺失或格式错误')
+    style=layer.get('style')
+    if not isinstance(style,dict) or 'text' not in style:
+        raise ValueError('文字层 style 缺少 text，记录不完整')
+    x,y,u,v=map(int,action['box']);enc=layer['rgba_png']
     if not isinstance(enc,str) or len(enc)>6_000_000 or (u-x)*(v-y)>1_000_000:raise ValueError('透明文字层数据过大')
     raw=base64.b64decode(enc,validate=True)
     if hashlib.sha256(raw).hexdigest()!=layer['rgba_sha256'] or raw[:8]!=b'\x89PNG\r\n\x1a\n' or len(raw)<33 or int.from_bytes(raw[16:20],'big')!=u-x or int.from_bytes(raw[20:24],'big')!=v-y:raise ValueError('透明文字层校验失败')

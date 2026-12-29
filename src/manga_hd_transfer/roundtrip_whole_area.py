@@ -107,7 +107,13 @@ def verify_export(src, data, export_file, manifest_file, *, allow_donor_only=Fal
         inner=erode(computed)|erode(coverage)
         if diff.sum() > max(0, .001*union.sum()) or np.any(diff&inner):
             raise ValueError('透明导出轮廓与原清单不符，不能执行整块回贴。')
-    if not coverage.any() or not np.array_equal(pixels[:, :, :3][coverage], src[coverage]):
+    # A fully cleaned plate (empty bubbles, no retained SFX) legitimately
+    # has zero detector regions and an empty stencil; the manifest/SHA
+    # checks above already prove the export contract.  Only a non-empty
+    # stencil must carry the original pixels.
+    if coverage.any() and not np.array_equal(pixels[:, :, :3][coverage], src[coverage]):
+        raise ValueError('透明导出图与原图像素不一致，不能执行整块回贴。')
+    if not coverage.any() and source_regions:
         raise ValueError('透明导出图与原图像素不一致，不能执行整块回贴。')
     return coverage, digest, hashlib.sha256(raw).hexdigest()
 

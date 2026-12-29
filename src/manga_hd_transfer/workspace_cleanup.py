@@ -26,7 +26,7 @@ def _review_queue_present(project: dict[str, Any]) -> bool:
     return False
 
 
-def cleanup_page_workspace(page_dir: str | Path, *, keep_review_preview: bool | None = None, keep_authority_alias: bool = False, aggressive_component_masks: bool = False) -> dict[str, int]:
+def cleanup_page_workspace(page_dir: str | Path, *, keep_review_preview: bool | None = True, keep_authority_alias: bool = True, aggressive_component_masks: bool = False) -> dict[str, int]:
     """Remove reproducible diagnostics while preserving every manual-edit contract.
 
     This is deliberately conservative: originals, final/result-state files,
@@ -46,10 +46,13 @@ def cleanup_page_workspace(page_dir: str | Path, *, keep_review_preview: bool | 
         keep_review_preview = _review_queue_present(project)
 
     files: list[Path] = []
-    files.extend(root.glob('debug_*.png'))
-    files.extend([root / 'inpainted.png', root / 'editable.ora', root / 'editable.psd'])
-    if not keep_review_preview:
-        files.append(root / 'review_preview.png')
+    if project_path.is_file() and project:
+        files.extend(root.glob('debug_*.png'))
+    # Never discard existing inpainting bases or artist-editable ORA/PSD files.
+    # They may have been changed after auto-generation and are not provably
+    # reproducible.  MTU review needs these artefacts for text re-rendering.
+    # review_preview.png may contain accepted MTU/manual edits; preserve it.
+    # A no-review-queue flag is not evidence that its bytes are reproducible.
 
     # source_authority_original is commonly byte-identical to source_original.
     # Delete only when equality is proven; secondary-source workflows retain it.
@@ -115,7 +118,9 @@ def cleanup_output_workspace(output_dir: str | Path, *, aggressive_component_mas
     else:
         candidates = [p for p in pages.iterdir() if p.is_dir() and ((p / 'project.json').exists() or (p / 'target_original.png').exists())]
     for page in candidates:
-        row = cleanup_page_workspace(page, aggressive_component_masks=aggressive_component_masks)
+        row = cleanup_page_workspace(page, keep_review_preview=True,
+                                     keep_authority_alias=True,
+                                     aggressive_component_masks=aggressive_component_masks)
         total['pages_scanned'] += 1
         for key in ('files_removed', 'dirs_removed', 'bytes_freed'):
             total[key] += int(row.get(key, 0))

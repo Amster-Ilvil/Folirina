@@ -31,7 +31,6 @@ from .region_selection import project_selection_spec
 from .manual_effect import map_target_bbox_to_source, registration_homography
 from .region_alignment import aligned_source_roi as _aligned_source_roi
 from .studio_review_views import RegionSelectView, RevealMaskDialog, ManualTextMaskPreviewDialog
-from .studio_ocr_editor import _ocr_mode_modules
 from .schema_compat import as_dict_rows, as_list
 
 QComboBox = StableComboBox
@@ -94,7 +93,7 @@ class RegionCompositeDialog(QDialog):
         ("挖孔揭示", "region_hole_reveal", "框住中日文字并留一点底纹，边缘羽化只混合匹配的背景。"),
         ("透明文字", "region_transparent", "只在中文版字形及描边处打透明洞；背景修补请单独使用 LaMa。"),
         ("白底气泡", "region_white_bubble", "框选白底气泡：先把完整气泡内区清成纯白，再显示配准后的中文笔画；保留气泡边框。"),
-        ("OCR / 排字", "region_ocr", "只 OCR 当前选区；可修改中文、方向、字号、断句和排版后再应用。"),
+        ("手动排字", "region_ocr", "在当前选区输入或粘贴中文，再调整方向、字号、断句和排版后应用。"),
         ("跨底保字", "region_review_cross_tone", "框一次，分别核对中文保留和日文清除；加减笔可修正，不移动或重排原字。"),
         ("窄孔 + LaMa", "region_review_hole_lama", "独立选择中日文字，窄孔透出中文并清除旧字。"),
         ("极性清底 / 字形", "region_review_glyph_polar", "白底吸附、独立清底、字芯点选和 SOURCE 排除。"),
@@ -138,7 +137,7 @@ class RegionCompositeDialog(QDialog):
         # UI was creating stale QThreads at 60Hz even while a drag invalidated
         # their output; coalesce into a few 30fps previews and flush at release.
         self._preview_timer.setInterval(36); self._preview_timer.timeout.connect(self._flush_brush_preview)
-        self.setWindowTitle("区域复合工具 · 选区系统 / Direct / 蒙版 / 挖孔 / 透明 / OCR")
+        self.setWindowTitle("区域复合工具 · 选区系统 / Direct / 蒙版 / 挖孔 / 透明 / 排字")
         # v2.3.43: the old bottom-toolbar layout could advertise a safe dialog
         # size but still grow beyond the real macOS content area because child
         # size hints were wider/taller than the requested window.  Keep the
@@ -218,6 +217,11 @@ class RegionCompositeDialog(QDialog):
         # boundary, and the submitted (cropped) patch disagrees with preview.
         self._brush_halo=20
         self._brush_interaction=False
+        self._move_state=None; self._move_sync=False
+        # Coalesce drag geometry into ~60fps preview renders; the frame
+        # itself still follows the pointer on every event.
+        self._move_render_timer=QTimer(self); self._move_render_timer.setSingleShot(True)
+        self._move_render_timer.setInterval(16); self._move_render_timer.timeout.connect(self._move_render)
 
         # Right inspector.  This replaces both the oversized top selection bar
         # and the oversized bottom processing panel from v2.3.42.  At normal
@@ -257,13 +261,6 @@ class RegionCompositeDialog(QDialog):
         tool_panel=QFrame(); tool_panel.setObjectName("selectionPanel")
         tp=QVBoxLayout(tool_panel); tp.setContentsMargins(8,7,8,7); tp.setSpacing(5)
         tools_head=QLabel("② 区域处理工具"); tools_head.setObjectName("sectionTitle"); tp.addWidget(tools_head)
-        self.verified_assets_btn=QPushButton("载入透明导出和回传图")
-        self.verified_preview_btn=QPushButton("一键预览回贴")
-        self.verified_preview_btn.setObjectName("softPrimary")
-        self.verified_assets_btn.clicked.connect(self._choose_verified_reveal)
-        self.verified_preview_btn.clicked.connect(self._preview_verified_reveal)
-        tp.addWidget(self.verified_assets_btn)
-        tp.addWidget(self.verified_preview_btn)
         tools_widget=QWidget(); tg=QGridLayout(tools_widget); tg.setContentsMargins(0,0,0,0); tg.setHorizontalSpacing(5); tg.setVerticalSpacing(5)
         self.tool_group=QButtonGroup(self); self.tool_group.setExclusive(True); self.tool_buttons=[]
         for i,(label,key,_hint) in enumerate(self._TOOLS):
@@ -288,10 +285,10 @@ class RegionCompositeDialog(QDialog):
 
         self.ocr_box=QFrame(); self.ocr_box.setObjectName("card")
         op=QVBoxLayout(self.ocr_box); op.setContentsMargins(7,6,7,6); op.setSpacing(5)
-        ocrrow=QHBoxLayout(); self.ocr_btn=QPushButton("识别当前选区"); self.ocr_btn.setObjectName("softPrimary")
-        self.ocr_status=QLabel("可先识别，再直接修改中文"); self.ocr_status.setObjectName("quiet"); self.ocr_status.setWordWrap(True); self.ocr_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
+        ocrrow=QHBoxLayout(); self.ocr_btn=QPushButton("识别当前选区"); self.ocr_btn.setObjectName("softPrimary"); self.ocr_btn.setVisible(False)
+        self.ocr_status=QLabel("可直接输入当前区域中文"); self.ocr_status.setObjectName("quiet"); self.ocr_status.setWordWrap(True); self.ocr_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         ocrrow.addWidget(self.ocr_btn); ocrrow.addWidget(self.ocr_status,1); op.addLayout(ocrrow)
-        self.ocr_text=QPlainTextEdit(); self.ocr_text.setMaximumHeight(74); self.ocr_text.setPlaceholderText("区域 OCR 中文结果；可手工修改后再应用。"); op.addWidget(self.ocr_text)
+        self.ocr_text=QPlainTextEdit(); self.ocr_text.setMaximumHeight(74); self.ocr_text.setPlaceholderText("当前区域中文；可手工输入后再应用。"); op.addWidget(self.ocr_text)
         og=QGridLayout(); og.setHorizontalSpacing(5); og.setVerticalSpacing(4)
         self.ocr_orientation=QComboBox(); self.ocr_orientation.addItem("竖排","vertical"); self.ocr_orientation.addItem("横排","horizontal"); self.ocr_orientation.addItem("自动","auto"); self.ocr_orientation.setCurrentIndex(0)
         self.ocr_font_size=QSpinBox(); self.ocr_font_size.setRange(0,160); self.ocr_font_size.setSpecialValueText("自动"); self.ocr_font_size.setSuffix(" px")
@@ -339,7 +336,32 @@ class RegionCompositeDialog(QDialog):
         self.cancel_repair_preview_btn.hide(); bp.addWidget(self.cancel_repair_preview_btn)
         self.brush_status=QLabel("透明揭示、挖孔揭示和 LaMa 背景修补各自独立；先选工具，再在中间画布操作")
         self.brush_status.setObjectName("hint"); self.brush_status.setWordWrap(True); self.brush_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); bp.addWidget(self.brush_status)
-        ip.addWidget(brush_panel); ip.addStretch(1)
+        ip.addWidget(brush_panel)
+
+        move_panel=QFrame(); move_panel.setObjectName("selectionPanel")
+        mp=QVBoxLayout(move_panel); mp.setContentsMargins(8,7,8,7); mp.setSpacing(5)
+        move_head=QLabel("④ 移动／缩放区域"); move_head.setObjectName("sectionTitle"); mp.addWidget(move_head)
+        move_help=QLabel("先框选已贴好的字形/补丁区域，再进入移动：拖紫框移动，拖四角等比缩放，方向键微调（Shift ×10）。原位置自动恢复背景。")
+        move_help.setObjectName("quiet"); move_help.setWordWrap(True); move_help.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); mp.addWidget(move_help)
+        self.move_toggle_btn=QPushButton("移动／缩放当前选区…"); self.move_toggle_btn.setCheckable(True)
+        self.move_toggle_btn.setObjectName("softPrimary"); self.move_toggle_btn.setMinimumHeight(30)
+        mp.addWidget(self.move_toggle_btn)
+        mg=QGridLayout(); mg.setHorizontalSpacing(5); mg.setVerticalSpacing(4)
+        self.move_x=QSpinBox(); self.move_x.setRange(-4000,4000); self.move_x.setSuffix(" px")
+        self.move_y=QSpinBox(); self.move_y.setRange(-4000,4000); self.move_y.setSuffix(" px")
+        self.move_scale=QSpinBox(); self.move_scale.setRange(50,160); self.move_scale.setValue(100); self.move_scale.setSingleStep(5); self.move_scale.setSuffix(" %")
+        mg.addWidget(QLabel("X 偏移"),0,0); mg.addWidget(self.move_x,0,1)
+        mg.addWidget(QLabel("Y 偏移"),1,0); mg.addWidget(self.move_y,1,1)
+        mg.addWidget(QLabel("大小"),2,0); mg.addWidget(self.move_scale,2,1)
+        mg.setColumnStretch(1,1); mp.addLayout(mg)
+        move_actions=QGridLayout(); move_actions.setHorizontalSpacing(5); move_actions.setVerticalSpacing(5)
+        self.move_apply_btn=QPushButton("应用移动／缩放"); self.move_apply_btn.setObjectName("primary"); self.move_apply_btn.setMinimumHeight(32)
+        self.move_reset_btn=QPushButton("恢复原位"); self.move_reset_btn.setMinimumHeight(32)
+        move_actions.addWidget(self.move_apply_btn,0,0); move_actions.addWidget(self.move_reset_btn,0,1)
+        move_actions.setColumnStretch(0,1); move_actions.setColumnStretch(1,1); mp.addLayout(move_actions)
+        self.move_status=QLabel("未进入移动模式")
+        self.move_status.setObjectName("hint"); self.move_status.setWordWrap(True); self.move_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); mp.addWidget(self.move_status)
+        ip.addWidget(move_panel); ip.addStretch(1)
         inspector_scroll.setWidget(inspector_host)
 
         body_grid.addWidget(refs,0,0); body_grid.addWidget(current_card,0,1); body_grid.addWidget(inspector_scroll,0,2)
@@ -357,7 +379,7 @@ class RegionCompositeDialog(QDialog):
         self.selection_status.setObjectName("hint"); self.selection_status.setWordWrap(True); self.selection_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         self.undo_hint=QLabel("涂抹可在本窗口逐笔撤销/重做；提交后仍可在工作台撤销最近区域动作"); self.undo_hint.setObjectName("quiet"); self.undo_hint.setWordWrap(True); self.undo_hint.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred)
         sv.addWidget(self.selection_status); sv.addWidget(self.undo_hint); footer.addWidget(status_box,1)
-        self.apply_btn=QPushButton("应用当前工具到选区"); self.apply_btn.setObjectName("primary"); self.apply_btn.setMinimumHeight(36); self.apply_btn.setMinimumWidth(178); self.apply_btn.setMaximumWidth(240)
+        self.apply_btn=QPushButton("应用当前工具到选区"); self.apply_btn.setObjectName("primary"); self.apply_btn.setMinimumHeight(36); self.apply_btn.setMinimumWidth(178); self.apply_btn.setMaximumWidth(260)
         close=QPushButton("完成"); close.setMinimumHeight(36); close.setMinimumWidth(82); close.setMaximumWidth(120)
         footer.addWidget(self.apply_btn,0); footer.addWidget(close,0); root.addWidget(footer_panel,0)
         # Embedded editors must never start another dialog event loop to leave.
@@ -390,6 +412,14 @@ class RegionCompositeDialog(QDialog):
         self.brush_undo_btn.clicked.connect(self._brush_undo); self.brush_redo_btn.clicked.connect(self._brush_redo); self.brush_clear_btn.clicked.connect(self._brush_clear)
         self.ocr_text.textChanged.connect(self._ocr_text_changed)
         self.ocr_btn.clicked.connect(self._recognize_ocr); self.apply_btn.clicked.connect(self._apply_tool); close.clicked.connect(self.accept)
+        self.move_toggle_btn.toggled.connect(self._move_toggle)
+        self.move_apply_btn.clicked.connect(self._move_apply)
+        self.move_reset_btn.clicked.connect(self._move_reset)
+        for spin in (self.move_x,self.move_y,self.move_scale):
+            spin.valueChanged.connect(self._move_numeric_changed)
+        self.target_view.move_scale_geometry.connect(self._move_geometry_changed)
+        self.target_view.move_scale_finished.connect(self._move_geometry_changed)
+        self._update_move_controls()
         self.target_view.set_selection_mode("rect"); self.target_view.set_interaction_mode("selection"); self.target_view.set_snap_enabled(False); self.target_view.set_snap_distance(10); self.target_view.set_brush_size(42)
         self._update_brush_controls(); self._tool_changed(); self._update_region_action_state(); QTimer.singleShot(0,self._finish_region_layout)
 
@@ -499,13 +529,14 @@ class RegionCompositeDialog(QDialog):
 
     def _update_region_action_state(self):
         if not hasattr(self,"apply_btn"): return
-        if hasattr(self,'verified_preview_btn'):
-            self.verified_assets_btn.setEnabled(not self._link_state.applying)
-            self.verified_preview_btn.setEnabled(bool(self._verified_paths) and bool(self.target_view.box())
-                                                and not self._link_state.applying)
         if self._pending_repair_preview is not None:
             self.apply_btn.setText("确认回贴" if self._pending_repair_preview[0].get("_verified_guard") is not None else "应用修复预览")
             self.apply_btn.setEnabled(not self._link_state.applying)
+            return
+        if getattr(self,"_move_state",None) is not None:
+            changed=self._move_state["offset"]!=[0,0] or self._move_state["scale"]!=100
+            self.apply_btn.setText("应用移动／缩放" if changed else "拖紫框移动 / 拖四角缩放")
+            self.apply_btn.setEnabled(changed and not self._link_state.applying)
             return
         valid_selection=len(self.target_view.box())==4 and bool(selection_signature(self.target_view.selection_spec()))
         pending=self._pending_brush_pixels()
@@ -520,9 +551,17 @@ class RegionCompositeDialog(QDialog):
         if self._link_state.active_family=="brush":
             self.apply_btn.setText("提交当前涂抹揭示" if pending else "先在画布涂抹")
         else:
-            self.apply_btn.setText(("打开跨底保字" if self._tool_key()=="region_review_cross_tone" else "应用当前工具到选区") if valid_selection else "先建立选区")
+            open_labels={
+                "region_review_cross_tone":"打开跨底保字",
+                "region_review_hole_lama":"打开窄孔 + LaMa",
+                "region_review_glyph_polar":"打开极性清底",
+                "region_review_spot":"打开残笔点修",
+                "region_review_ink":"打开中文字形迁移",
+            }
+            self.apply_btn.setText((open_labels.get(self._tool_key(),"应用当前工具到选区")) if valid_selection else "先建立选区")
 
     def _shape_changed(self,*_):
+        if self._move_state is not None: self._move_exit(restore=True)
         self._activate_selection_interaction(restore_region_tool=True)
         mode=self._checked_property(self.shape_group,"selectionMode","rect")
         self.target_view.set_selection_mode(mode)
@@ -541,6 +580,7 @@ class RegionCompositeDialog(QDialog):
     def _tool_key(self)->str: return self._checked_property(self.tool_group,"regionTool","region_precise_mask")
 
     def _tool_changed(self,*_):
+        if getattr(self,"_move_state",None) is not None: self._move_exit(restore=True)
         self._deactivate_lama_repair()
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         key=self._tool_key(); self._link_state.activate_region(key)
@@ -553,6 +593,10 @@ class RegionCompositeDialog(QDialog):
         if key=="region_hole_reveal" and self.feather.value()==0: self.feather.setValue(1)
         self._trace_region("region_tool_activated",{"tool":key,"selection_bbox":self.target_view.box()})
         self._update_region_action_state()
+        checked=self.tool_group.checkedButton()
+        target=self.ocr_box if is_ocr else checked
+        if target is not None:
+            QTimer.singleShot(0, lambda widget=target: self._region_inspector.ensureWidgetVisible(widget, 8, 12))
 
     def _uncheck_brush_buttons(self):
         if not hasattr(self,"brush_group"): return
@@ -583,6 +627,7 @@ class RegionCompositeDialog(QDialog):
         return self._checked_property(self.brush_group,"brushRevealMode","transparent")
 
     def _brush_mode_changed(self,*_):
+        if self._move_state is not None: self._move_exit(restore=True)
         self._deactivate_lama_repair()
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         key=self._brush_mode_key(); self._link_state.activate_brush(key)
@@ -600,6 +645,7 @@ class RegionCompositeDialog(QDialog):
         self.selection_status.setText(f"涂抹模式 · {names.get(key,key)} · {safety.get(key,'')} · 右键恢复，中键平移")
         self._trace_region("region_brush_activated",{"brush_mode":key,"selection_bbox":self.target_view.box()})
         self._update_brush_controls(); self._update_region_action_state()
+        QTimer.singleShot(0, lambda: self._region_inspector.ensureWidgetVisible(self.brush_size, 8, 12))
 
     def _brush_size_changed(self,value:int):
         self.target_view.set_brush_size(int(value)); self.brush_size_label.setText(f"{int(value)} px")
@@ -1383,7 +1429,7 @@ class RegionCompositeDialog(QDialog):
                     self._pending_repair_preview=None;self.cancel_repair_preview_btn.hide();self._clear_brush_preview_items()
                 else:self._reset_brush_session(final_path)
                 self._applied+=1
-                label="人工复核已提交" if row.get("brush_reveal_kind")=="review_tool" else "纯色涂抹已提交" if row.get("brush_reveal_kind")=="solid" else "去字背景修补已提交" if row.get("background_repair") else "涂抹揭示已提交"
+                label="移动／缩放已提交" if row.get("mode")=="region_move_scale" else "人工复核已提交" if row.get("brush_reveal_kind")=="review_tool" else "纯色涂抹已提交" if row.get("brush_reveal_kind")=="solid" else "去字背景修补已提交" if row.get("background_repair") else "涂抹揭示已提交"
                 self.selection_status.setText(f"{label} · 已叠加 {self._applied} 步")
                 self._trace_region("region_brush_commit_succeeded",{"target_bbox":snapshot["box"],"applied_count":self._applied})
                 succeeded.append(True)
@@ -1408,8 +1454,15 @@ class RegionCompositeDialog(QDialog):
             return
         spec,box,_=self._selection_snapshot()
         if len(box)!=4:
-            self.selection_status.setText("请先在当前结果框选需要清底的范围，再打开纯色涂抹。")
-            return
+            # No selection: enter directly with the whole page as scope.
+            # Manual brush strokes are explicit evidence and exact glyph
+            # protection still applies; automatic white cleanup keeps its
+            # own bubble-scope gate inside the dialog.
+            h,w=self.target_view.image_shape()
+            if h<=0 or w<=0:
+                self.selection_status.setText("当前页没有可涂抹的成品图。")
+                return
+            spec={"kind":"rect","bbox":[0,0,int(w),int(h)],"diagnostics":{"whole_page":True}}
         self._open_integrated_review("region_solid_paint",spec)
 
     def _apply_brush_session(self):
@@ -1479,7 +1532,8 @@ class RegionCompositeDialog(QDialog):
                     self.ocr_status.setText(f"{label}仍在运行，请稍候完成后再关闭。")
                 self.selection_status.setText(f"{label}仍在运行，完成后即可返回。")
                 return False
-        if (self._pending_brush_pixels()>0 or self._pending_lama_pixels()>0 or self._ocr_dirty or self._pending_repair_preview is not None) and not self._discard_confirmed:
+        move_pending=self._move_state is not None and (self._move_state["offset"]!=[0,0] or self._move_state["scale"]!=100)
+        if (move_pending or self._pending_brush_pixels()>0 or self._pending_lama_pixels()>0 or self._ocr_dirty or self._pending_repair_preview is not None) and not self._discard_confirmed:
             self._leave_notice.show()
             self.selection_status.setText("编辑未提交：请提交，或在下方选择放弃。")
             return False
@@ -1517,71 +1571,7 @@ class RegionCompositeDialog(QDialog):
         if self._closing: event.accept()
         else: event.ignore()
     def _recognize_ocr(self):
-        box=self.target_view.box()
-        if len(box)!=4:
-            notify(self, "请先选择 OCR 区域。", "warning"); return
-        worker=getattr(self,"_ocr_worker",None)
-        if worker is not None and worker.isRunning():
-            self.ocr_status.setText("区域 OCR 正在处理中，请稍候…")
-            return
-        modules=_ocr_mode_modules(self._ocr_mode_key())
-        if modules[0] is None:
-            self.ocr_status.setText("当前模式没有可用的区域 OCR 后端。")
-            return
-        recognizer=modules[0].recognize_manual_ocr_block
-        request_sig=selection_signature(self.target_view.selection_spec())
-        self._ocr_request_signature=request_sig
-        project=copy.deepcopy(self.project); source_path=Path(self.source_path); target_path=Path(self.target_path)
-        bbox=[int(v) for v in box]; cfg=self.config.model_copy(deep=True)
-        self._ocr_busy=True; self.ocr_btn.setEnabled(False); self.ocr_btn.setText("识别中…")
-        self.ocr_status.setText("正在识别当前选区… 可继续查看，不会卡住界面")
-        self._update_region_action_state()
-        worker=PageActionWorker(
-            "区域复合 OCR",
-            lambda: recognizer(project,source_path,target_path,bbox,cfg,existing=None),
-            parent=self,
-        )
-        self._ocr_worker=worker
-
-        def done(payload):
-            row=dict(payload or {})
-            current_sig=selection_signature(self.target_view.selection_spec())
-            same_selection=bool(current_sig) and current_sig==request_sig
-            self._ocr_payload=row
-            if same_selection:
-                self._link_state.bind_ocr(self.target_view.selection_spec())
-            else:
-                self._link_state.clear_ocr()
-            self._ocr_programmatic_change=True
-            try:
-                self.ocr_text.setPlainText(str(row.get("render_text") or row.get("ocr_text") or ""))
-            finally:
-                self._ocr_programmatic_change=False
-            backend=str(row.get("source_backend") or "OCR")
-            serr=str(row.get("source_ocr_error") or "").strip()
-            text_value=str(row.get("render_text") or row.get("ocr_text") or "").strip()
-            self._ocr_dirty=bool(text_value)
-            if not same_selection:
-                self.ocr_status.setText("OCR 已完成，但选区已变化 · 文本已填入，请确认后重新识别")
-            elif serr:
-                self.ocr_status.setText(f"{backend} · SOURCE OCR 失败：{serr[:180]}")
-            elif not text_value:
-                self.ocr_status.setText("OCR 已执行，但 SOURCE ROI 没识别到文字；可调整选区或手动输入。")
-            else:
-                self.ocr_status.setText(f"{backend} · 识别完成 · 置信度 {float(row.get('confidence') or 0.0):.2f}")
-
-        def failed(message):
-            detail=str(message or "区域 OCR 未返回错误信息").strip()
-            self.ocr_status.setText("区域 OCR 失败："+detail.splitlines()[0][:220])
-
-        def finished():
-            self._ocr_busy=False
-            self._ocr_worker=None
-            self.ocr_btn.setEnabled(True); self.ocr_btn.setText("识别当前选区")
-            self._update_region_action_state()
-
-        worker.done.connect(done, Qt.ConnectionType.QueuedConnection); worker.failed.connect(failed, Qt.ConnectionType.QueuedConnection); worker.finished.connect(finished, Qt.ConnectionType.QueuedConnection); worker.finished.connect(worker.deleteLater)
-        worker.start()
+        self.ocr_status.setText("可直接输入或粘贴当前区域中文。")
 
     def _row(self, *, selection_spec:dict[str,Any]|None=None, selection_box:list[int]|None=None, tool_key:str|None=None)->dict[str,Any]:
         import uuid
@@ -1746,6 +1736,159 @@ class RegionCompositeDialog(QDialog):
             logger.exception("Specialized review commit failed: %s", key)
             if isValid(self): self._report_special_review_error(exc)
 
+    # -- move/scale placed region (extraction-page style) -----------------
+    def _update_move_controls(self):
+        if not hasattr(self,"move_toggle_btn"): return
+        active=self._move_state is not None
+        changed=bool(active and (self._move_state["offset"]!=[0,0] or self._move_state["scale"]!=100))
+        self.move_toggle_btn.setText("退出移动／缩放（放弃未应用调整）" if active else "移动／缩放当前选区…")
+        if self.move_toggle_btn.isChecked()!=active:
+            self.move_toggle_btn.blockSignals(True); self.move_toggle_btn.setChecked(active); self.move_toggle_btn.blockSignals(False)
+        for spin in (self.move_x,self.move_y,self.move_scale): spin.setEnabled(active)
+        self.move_apply_btn.setEnabled(changed and not self._link_state.applying)
+        self.move_reset_btn.setEnabled(changed)
+        if active:
+            self.move_status.setText(
+                f"拖紫框移动，拖四角等比缩放 · 偏移 {self._move_state['offset'][0]},{self._move_state['offset'][1]} px · 大小 {self._move_state['scale']}%"
+                + ("" if changed else " · 尚未调整"))
+        self._update_region_action_state()
+
+    def _move_toggle(self,checked:bool):
+        if checked: self._move_enter()
+        else: self._move_exit(restore=True)
+
+    def _move_enter(self):
+        if self._move_state is not None or self._link_state.applying:
+            self._update_move_controls(); return
+        if self._pending_repair_preview is not None: self._cancel_repair_preview()
+        if self._pending_lama_pixels():
+            self.selection_status.setText("请先提交或清空 LaMa 修补蒙版，再移动区域。")
+            self._update_move_controls(); return
+        if self._pending_brush_pixels():
+            self._commit_brush_session(interactive=False,after_commit=self._move_enter)
+            self._update_move_controls(); return
+        spec,box,sig=self._selection_snapshot()
+        if len(box)!=4 or not sig:
+            notify(self,"请先框选要移动/缩放的已贴区域。","warning")
+            self._update_move_controls(); return
+        self._deactivate_lama_repair(); self._brush_interaction=False; self._uncheck_brush_buttons()
+        from .region_move_scale import prepare_move_scale
+        try:
+            prepared=prepare_move_scale(self._brush_base,self.target_view.selection_mask(),box)
+        except Exception as exc:
+            notify(self,str(exc),"warning"); self._update_move_controls(); return
+        self._move_state={"box":list(box),"spec":spec,"mask":self.target_view.selection_mask(),
+                          "base":self._brush_base,"prepared":prepared,"offset":[0,0],"scale":100}
+        self._link_state.active_family="move_scale"
+        self.target_view.set_selection_overlay_visible(False)
+        self.target_view.set_interaction_mode("move_scale")
+        self.target_view.set_move_scale_box(box)
+        self.target_view.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._set_move_spins([0,0],100)
+        self.selection_status.setText("移动／缩放模式 · 拖紫框移动，拖四角等比缩放，确认后点「应用移动／缩放」")
+        self._trace_region("region_move_scale_entered",{"target_bbox":box})
+        self._update_move_controls(); self._update_region_action_state()
+
+    def _move_exit(self,*,restore:bool):
+        if self._move_state is None:
+            self._update_move_controls(); return
+        state=self._move_state; self._move_state=None
+        self._move_render_timer.stop()
+        if restore:
+            self.target_view.clear_preview_crop()
+            self.target_view.set_selection_spec(state["spec"],emit=False)
+        self.target_view.set_selection_overlay_visible(True)
+        self.target_view.set_move_scale_box([])
+        self.target_view.set_interaction_mode("selection")
+        self._link_state.active_family="region"
+        self.move_status.setText("未进入移动模式")
+        self._update_move_controls(); self._update_region_action_state()
+
+    def _set_move_spins(self,offset,scale):
+        self._move_sync=True
+        try:
+            self.move_x.setValue(int(offset[0])); self.move_y.setValue(int(offset[1])); self.move_scale.setValue(int(scale))
+        finally: self._move_sync=False
+
+    def _move_render(self):
+        """Live preview from the prepared lift; union-crop only."""
+        state=self._move_state
+        if state is None: return None
+        from .region_move_scale import render_move_scale, transformed_box
+        box=transformed_box(state["box"],state["offset"],state["scale"],state["base"].shape[:2])
+        self.target_view.set_move_scale_box(box)
+        if state["offset"]==[0,0] and state["scale"]==100:
+            self.target_view.clear_preview_crop()
+            self._update_move_controls(); return None
+        result=render_move_scale(state["prepared"],state["offset"],state["scale"])
+        state["offset"],state["scale"]=result["offset"],result["scale"]
+        self._set_move_spins(state["offset"],state["scale"])
+        self.target_view.set_move_scale_box(result["new_box"])
+        self.target_view.set_preview_crop(result["preview_crop"],result["patch_box"])
+        self._update_move_controls()
+        return result
+
+    def _move_schedule_render(self):
+        if not self._move_render_timer.isActive():
+            self._move_render_timer.start()
+
+    def _move_geometry_changed(self,box):
+        state=self._move_state
+        if state is None or len(box or [])!=4: return
+        from .region_move_scale import offset_scale_for_box
+        state["offset"],state["scale"]=offset_scale_for_box(state["box"],box)
+        self._set_move_spins(state["offset"],state["scale"])
+        self.target_view.set_move_scale_box(box)
+        self._update_move_controls()
+        self._move_schedule_render()
+
+    def _move_numeric_changed(self,*_):
+        if self._move_sync or self._move_state is None: return
+        self._move_state["offset"]=[int(self.move_x.value()),int(self.move_y.value())]
+        self._move_state["scale"]=int(self.move_scale.value())
+        self._update_move_controls()
+        self._move_schedule_render()
+
+    def _move_reset(self):
+        if self._move_state is None: return
+        self._move_state["offset"]=[0,0]; self._move_state["scale"]=100
+        self._set_move_spins([0,0],100); self._move_render()
+
+    def _move_apply(self):
+        state=self._move_state
+        if state is None or self._link_state.applying: return
+        if self._commit_handler is None:
+            QMessageBox.warning(self,"无法提交","当前区域编辑器没有连接复核提交器。"); return
+        try: result=self._move_render()
+        except Exception as exc:
+            notify(self,str(exc),"warning"); return
+        if result is None:
+            notify(self,"位置和大小没有变化。","warning"); return
+        import uuid
+        box=result["patch_box"]; authority=result["authority"]
+        row={"id":f"region-move-{uuid.uuid4().hex[:10]}","enabled":True,"mode":"region_move_scale",
+             "target_bbox":box,"reveal_patch_bbox":box,"reveal_mask_bbox":box,
+             "origin":"region_composite_editor","tool_kind":"region_move_scale","owner_transfer_mode":"",
+             "selection_spec":state["spec"],"source_bbox":state["box"],"moved_bbox":result["new_box"],
+             "move_offset":result["offset"],"move_scale_pct":result["scale"],
+             "brush_reveal_kind":"move_scale",**result["diagnostics"]}
+        snapshot={"box":box,"tr":authority,"ho":np.zeros_like(authority),"restore":np.zeros_like(authority),
+                  "_prepared_brush":(row,authority,result["patch"]),"_session_kind":"move_scale"}
+        new_box=list(result["new_box"])
+        def after():
+            self._move_state=None
+            self._move_render_timer.stop()
+            self.target_view.clear_preview_crop()
+            self.target_view.set_selection_overlay_visible(True)
+            self.target_view.set_move_scale_box([])
+            self.target_view.set_interaction_mode("selection")
+            self.target_view.set_box(new_box,emit=True)
+            self._link_state.active_family="region"
+            self.move_status.setText("未进入移动模式")
+            self._update_move_controls()
+        if not self._commit_brush_session(interactive=True,after_commit=after,snapshot=snapshot):
+            self._update_move_controls()
+
     def _apply_tool(self):
         if not isValid(self) or self._closing: return
         if self._special_review is not None:
@@ -1763,6 +1906,8 @@ class RegionCompositeDialog(QDialog):
         if self._lama_repair_active:
             self._repair_outlined_background()
             return
+        if self._move_state is not None:
+            self._move_apply(); return
         if self._brush_interaction:
             self._apply_brush_session(); return
         if getattr(self,"_commit_worker",None) is not None and self._commit_worker.isRunning():

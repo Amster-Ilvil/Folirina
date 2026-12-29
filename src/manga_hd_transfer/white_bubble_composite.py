@@ -42,6 +42,46 @@ def _kind(row: dict[str, Any]) -> str:
     return str(row.get("kind") or row.get("type") or "speech").strip().lower()
 
 
+def _large_dark_component_is_glyph(
+    roi: np.ndarray, labels: np.ndarray, label: int,
+    stat: np.ndarray, all_sizes: list[int], bubble: dict[str, Any],
+) -> bool:
+    """Distinguish one huge lettering glyph from artwork inside a balloon.
+
+    Size alone cannot do this: a display-size kanji/kana in a narrow vertical
+    balloon legitimately spans most of the balloon width (the confirmed
+    A sample bottom bubble's largest glyph is 147x140 / 4828px).  Lettering ink
+    is, however, near-pure neutral black laid down as strokes, so its bbox
+    fill ratio stays well below a solid shape's, and a speech balloon's text
+    comes with corroboration -- other substantial glyph components and/or
+    detector text blocks bound to the bubble.  Coloured or grey artwork,
+    screentone masses and solid black silhouettes fail the ink/fill tests; a
+    lone large black line-art component without text corroboration still
+    fails, so the artwork veto keeps its conservative default.
+    """
+    _x, _y, cw, ch, size = (int(v) for v in stat)
+    pixels = roi[labels == label]
+    if len(pixels) == 0 or cw <= 0 or ch <= 0:
+        return False
+    spread = np.ptp(pixels, axis=1)
+    median = np.median(pixels, axis=0)
+    neutral_fraction = float(np.mean(spread <= 20))
+    dark_core_fraction = float(np.mean(pixels.max(axis=1) <= 90))
+    fill_ratio = size / float(cw * ch)
+    if not (neutral_fraction >= 0.90
+            and float(np.ptp(median)) <= 12
+            and float(median.max()) <= 48
+            and dark_core_fraction >= 0.55
+            and fill_ratio <= 0.60):
+        return False
+    block_ids = bubble.get("block_ids")
+    if isinstance(block_ids, (list, tuple)) and len(block_ids) > 0:
+        return True
+    substantial = [s for i, s in enumerate(all_sizes, start=1)
+                   if i != label and s >= max(24, size * 0.03)]
+    return len(substantial) >= 2 and sum(substantial) >= 0.35 * size
+
+
 def white_bubble_interior(
     target: np.ndarray,
     bubble: Any,
@@ -74,9 +114,42 @@ def white_bubble_interior(
     paper = (pixels.min(axis=1) >= 240) & (np.ptp(pixels, axis=1) <= 10)
     ratio = float(np.mean(paper))
     median = np.median(pixels, axis=0)
+    # Lettering density must not veto the paper proof: a narrow balloon packed
+    # with display glyphs is only ~67% paper, yet everything that is not
+    # neutral-black ink is neutral white paper.  Accept that shape of evidence
+    # (paper dominates the non-ink pixels, ink is neutral near-black) while
+    # mid-tone/coloured content -- screentone masses, coloured artwork, grey
+    # paper -- still fails: it lands in the non-paper/non-ink remainder or
+    # makes the ink itself non-neutral / not near-black.
+    ink = pixels.min(axis=1) < 225
+    mid = ~paper & ~ink
+    paper_share_nonink = float(np.count_nonzero(paper)
+                               / max(1, np.count_nonzero(paper) + np.count_nonzero(mid)))
+    dense_lettering_proof = False
+    if ratio >= 0.55 and paper_share_nonink >= 0.95 and np.any(ink):
+        ink_pixels = pixels[ink].astype(np.int16)
+        dense_lettering_proof = bool(
+            float(np.mean(np.ptp(ink_pixels, axis=1) <= 20)) >= 0.90
+            and float(np.median(ink_pixels, axis=0).max()) <= 64
+            and float(np.mean(ink_pixels.max(axis=1) <= 90)) >= 0.50)
+        if dense_lettering_proof and ratio < 0.68:
+            # Black screentone dots are also neutral-black ink on white paper,
+            # but they arrive as hundreds of uniform small components; dense
+            # lettering is a bounded number of substantial glyph components.
+            bx, by, bw, bh = cv2.boundingRect(full)
+            dark_crop = ((target[by:by+bh, bx:bx+bw].min(axis=2) < 225)
+                         & (inner[by:by+bh, bx:bx+bw] > 0)).astype(np.uint8)
+            _n, _lab, dark_stats, _ = cv2.connectedComponentsWithStats(dark_crop, 8)
+            dark_sizes = [int(s) for s in dark_stats[1:, cv2.CC_STAT_AREA]]
+            substantial = [s for s in dark_sizes if s >= 24]
+            dense_lettering_proof = bool(
+                len(substantial) <= 80
+                and sum(substantial) >= 0.90 * max(1, sum(dark_sizes)))
     diag = {"target_bubble_id": str(bubble.get("id") or ""), "white_ratio": ratio,
-            "paper_median_bgr": median.tolist(), "inset_px": radius}
-    if ratio < 0.68 or float(median.min()) < 248 or float(np.ptp(median)) > 4:
+            "paper_median_bgr": median.tolist(), "inset_px": radius,
+            "paper_share_nonink": round(paper_share_nonink, 4)}
+    if (ratio < 0.68 and not dense_lettering_proof) \
+            or float(median.min()) < 248 or float(np.ptp(median)) > 4:
         return None, {**diag, "reason": "not_flat_neutral_white"}
     # Sparse screentones also have a white median. Prove that the paper is
     # enclosed by an actual TARGET rim, rather than trusting a detector polygon
@@ -102,11 +175,21 @@ def white_bubble_interior(
     # A panel can itself be closed. Large connected artwork inside it still
     # cannot be erased as lettering, even when most pixels are white paper.
     dark = ((roi.min(axis=2) < 225) & local_inner).astype(np.uint8)
-    _, _, components, _ = cv2.connectedComponentsWithStats(dark, 8)
-    for _, _, cw, ch, size in components[1:]:
+    _, dark_labels, components, _ = cv2.connectedComponentsWithStats(dark, 8)
+    all_sizes = [int(stat[cv2.CC_STAT_AREA]) for stat in components[1:]]
+    exempted_glyphs = 0
+    for label, stat in enumerate(components[1:], start=1):
+        _, _, cw, ch, size = (int(v) for v in stat)
         if (size > max(64, area * .05) and min(cw, ch) > min(w, h) * .20
                 and (cw > w * .45 or ch > h * .45)):
-            return None, {**diag, "reason": "artwork_inside_white_region", "artwork_pixels": int(size)}
+            if _large_dark_component_is_glyph(roi, dark_labels, label, stat, all_sizes, bubble):
+                exempted_glyphs += 1
+                continue
+            return None, {**diag, "reason": "artwork_inside_white_region", "artwork_pixels": int(size),
+                          "artwork_bbox": [cw, ch],
+                          "artwork_fill_ratio": round(size / float(max(1, cw * ch)), 3)}
+    if exempted_glyphs:
+        diag = {**diag, "large_glyph_components_exempted": exempted_glyphs}
     return inner, {**diag, "reason": "verified_white_bubble"}
 
 
@@ -319,11 +402,24 @@ def _choose_target_bubble(
                 containment = 1.0
         else:
             contained = cv2.bitwise_and(selection, inner)
-            containment = cv2.countNonZero(contained) / float(selection_area)
+            overlap = cv2.countNonZero(contained)
+            containment = overlap / float(selection_area)
+            coverage = overlap / float(max(1, inner_area))
             # A hand-drawn box may include a little of the balloon outline, but
             # most of it must lie inside exactly one detected speech bubble.
-            if containment < 0.62:
+            # Burst/spiky balloons break that ratio even for a tight box (the
+            # polygon fills barely half its bbox), so a box that covers nearly
+            # the whole bubble also chooses it, provided the box is not vastly
+            # larger than the bubble.  The explicit white-bubble tool, where
+            # the user has already asserted "this is the balloon", tolerates a
+            # looser box than the white-first policy of the other region tools.
+            explicit = str(row.get("mode") or "").strip().lower() == "region_white_bubble"
+            max_ratio = 4.0 if explicit else 2.6
+            if containment < 0.62 and not (
+                    coverage >= 0.90 and selection_area <= max_ratio * inner_area):
                 continue
+            containment = max(containment,
+                              coverage * float(np.sqrt(inner_area / float(selection_area))))
         score = 0.72 * containment + 0.28 * confidence
         candidates.append((score, containment, bubble, full, inner))
     if not candidates:
@@ -387,6 +483,45 @@ def _match_source_bubble(
     return best[1], best[2], float(best[0])
 
 
+def _registered_source_ink_proof(
+    aligned_source: np.ndarray, target_inner: np.ndarray,
+) -> tuple[bool, float]:
+    """Prove Chinese lettering inside the TARGET balloon from the raster.
+
+    SOURCE bubble detection can return nothing at all for a page, and a burst
+    balloon's Chinese glyphs may overflow the Japanese outline so no closed
+    SOURCE container matches it.  Registration already places the SOURCE page
+    on the TARGET page; if the verified TARGET interior, read in the aligned
+    SOURCE, is almost entirely neutral paper plus neutral-black ink in a few
+    substantial components, that is the corresponding Chinese lettering --
+    not artwork, which would leave mid-tone/coloured pixels unaccounted for.
+    The TARGET polygon remains the write boundary either way.
+    """
+    inner = target_inner > 0
+    inner_pixels = int(np.count_nonzero(inner))
+    if inner_pixels < 64:
+        return False, 0.0
+    pixels = aligned_source[inner].astype(np.int16)
+    gray = cv2.cvtColor(aligned_source, cv2.COLOR_BGR2GRAY)[inner].astype(np.int16)
+    spread = np.ptp(pixels, axis=1)
+    paper = (pixels.min(axis=1) >= 225) & (spread <= 16)
+    ink = (gray <= 198) & (spread <= 24)
+    accounted = float(np.mean(paper | ink))
+    ink_pixels = int(np.count_nonzero(ink))
+    median = np.median(pixels, axis=0)
+    if not (accounted >= 0.92
+            and float(np.mean(paper)) >= 0.25
+            and max(64, inner_pixels * 0.02) <= ink_pixels <= inner_pixels * 0.65
+            and float(np.ptp(median)) <= 10):
+        return False, accounted
+    ink_mask = np.zeros(inner.shape, np.uint8)
+    ink_mask[inner] = ink.astype(np.uint8)
+    _count, _labels, stats, _ = cv2.connectedComponentsWithStats(ink_mask, 8)
+    substantial = [int(s) for s in stats[1:, cv2.CC_STAT_AREA] if s >= 24]
+    proven = len(substantial) >= 2 or (substantial and substantial[0] >= 256)
+    return bool(proven), accounted
+
+
 def apply_white_bubble_blank_first(
     current: np.ndarray,
     target: np.ndarray,
@@ -421,11 +556,17 @@ def apply_white_bubble_blank_first(
     white_ratio = float(white_diag["white_ratio"])
 
     source_container_fallback = False
+    source_registered_ink_fallback = False
     try:
         source_bubble, source_projected, match_score = _match_source_bubble(
             project, target_bubble, target_full, source.shape[:2], target.shape[:2], row
         )
     except ValueError:
+        if str(row.get("source_bubble_id") or "").strip() \
+                and row.get("manual_source_bubble_polygon") is None:
+            # The caller named a specific SOURCE bubble; never substitute a
+            # raster proof for a pairing they explicitly requested.
+            raise
         # SOURCE detectors occasionally miss a short translation or ellipsis.
         # Prove its closed white container from the registered raster instead
         # of treating missing detector metadata as missing Chinese content.
@@ -440,11 +581,24 @@ def apply_white_bubble_blank_first(
         union = cv2.countNonZero(cv2.bitwise_or(plan.domain, target_full))
         match_score = intersection / float(max(1, union))
         fallback_minimum = 0.68 if manual_geometry_override else 0.50
-        if plan.diagnostics.get("reason") != "target_white_container_holes" or match_score < fallback_minimum:
-            raise ValueError("SOURCE 检测及闭合白底轮廓均未确认对应中文气泡，未修改")
-        source_bubble = {"id": "registered-white-source:" + str(target_bubble.get("id") or "")}
-        source_projected = plan.domain
-        source_container_fallback = True
+        if plan.diagnostics.get("reason") == "target_white_container_holes" \
+                and match_score >= fallback_minimum:
+            source_bubble = {"id": "registered-white-source:" + str(target_bubble.get("id") or "")}
+            source_projected = plan.domain
+            source_container_fallback = True
+        else:
+            # Burst balloons: Chinese glyphs overflow the Japanese outline, so
+            # no closed SOURCE container exists to match.  Fall back to proving
+            # neutral paper + neutral-black lettering inside the TARGET
+            # interior in the registered SOURCE; writes stay inside the
+            # TARGET polygon regardless.
+            proven, accounted = _registered_source_ink_proof(aligned_page, target_inner)
+            if not proven:
+                raise ValueError("SOURCE 检测及闭合白底轮廓均未确认对应中文气泡，未修改")
+            source_bubble = {"id": "registered-ink-source:" + str(target_bubble.get("id") or "")}
+            source_projected = target_full.copy()
+            match_score = accounted
+            source_registered_ink_fallback = True
     x, y, bw, bh = cv2.boundingRect(target_inner)
     x1, y1 = min(w, x + bw), min(h, y + bh)
     roi = (x, y, x1, y1)
@@ -531,6 +685,7 @@ def apply_white_bubble_blank_first(
         "source_bubble_id": str(source_bubble.get("id") or ""),
         "source_target_polygon_match_score": float(match_score),
         "source_closed_white_container_fallback": source_container_fallback,
+        "source_registered_ink_fallback": source_registered_ink_fallback,
         "target_white_ratio": white_ratio,
         "inset_px": inset,
         "source_ink_inset_px": source_inset,

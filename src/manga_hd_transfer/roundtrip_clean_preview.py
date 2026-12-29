@@ -257,6 +257,25 @@ def prepare(src, returned, registered, data, edits, root, *, selected_only=False
             if requested:
                 prepared['restored_original_ids']=requested
                 prepared['restored_original_pixels']=0
+        # Direct mode used to ship guards={} so every per-region repair
+        # tool was blocked.  Authorize repair inside each pasted
+        # region's box (expanded a little for residual strokes); the
+        # repair writes the derived clean plate under the lettering.
+        if not prepared.get('guards'):
+            guards={}
+            hh,ww=prepared['cleaned'].shape[:2]
+            active_ids=set(prepared.get('direct_ids',[]))
+            for region in data['regions']:
+                if region['id'] not in active_ids:continue
+                x,y,u,v=(int(t) for t in region['bbox_xyxy'])
+                x,y=max(0,x-16),max(0,y-16); u,v=min(ww,u+16),min(hh,v+16)
+                if u>x and v>y:
+                    guards[region['id']]=(np.s_[y:v,x:u],np.ones((v-y,u-x),bool))
+            for alias,owner in (prepared.get('caption_owners') or {}).items():
+                if owner in guards and alias not in guards:
+                    guards[alias]=guards[owner]
+            prepared['guards']=guards
+            prepared['expand_guards']=guards
         state=dict(source=src,return_path=returned,root=root,registered=registered,files=files,
                    reviews=edits,prepared=prepared,selected_only=False,undo=[],direct=True,analysis_layout_files=layout_files,
                    translation_brush=brush_record,result_brush=result_brush,
@@ -360,7 +379,14 @@ def repair(state, key, shape, method, color=None, *, stopped=lambda:False, clip=
     before=previous['cleaned'][window].copy()
     prior_mask=previous['fix_mask'][window].copy()
     brush_info=None
-    if method=='solid':
+    if method=='backing':
+        # SFX silhouette backing by hand: opaque white under the glyph,
+        # clearing residual old strokes inside the painted area.
+        prepared['cleaned'][window][mask]=255
+    elif method=='restore_original':
+        # One-click back to the original pixels inside the painted area.
+        prepared['cleaned'][window][mask]=read(state['source'])[window][mask]
+    elif method=='solid':
         if (not isinstance(color,(list,tuple)) or len(color)!=3
             or any(type(c) is not int or not 0<=c<=255 for c in color)):
             raise ValueError('请选择有效的填充颜色。')

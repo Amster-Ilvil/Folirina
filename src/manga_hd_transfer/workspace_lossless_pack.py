@@ -172,7 +172,7 @@ def _audit(root: Path, *, deep: bool = False) -> dict:
             img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
             if img is None or (target_shape and img.shape[:2] != target_shape):
                 issues.append(f"{path.relative_to(root)}:invalid or mismatched image")
-        for name in ("project.json", "qa.json", "run_receipt.json"):
+        for name in ("project.json", "qa.json", "run_receipt.json", "mtu_replace.json"):
             path = page / name
             if path.is_file():
                 try: json.loads(path.read_text(encoding="utf-8"))
