@@ -513,6 +513,11 @@ class ProjectPage(QWidget):
         mode.layout.addWidget(self.mode)
         self.mode_summary = QLabel(""); self.mode_summary.setObjectName("hint"); self.mode_summary.setWordWrap(True); self.mode_summary.setMaximumHeight(42)
         mode.layout.addWidget(self.mode_summary)
+        self.mr_sfx_check = QCheckBox("替换拟声词（Koharu EFFECT）")
+        self.mr_sfx_check.setToolTip("勾选：拟声词与气泡文字一起替换（默认）。取消：保留日文拟声词不替换，气泡文字正常替换。")
+        self.mr_sfx_check.setChecked(bool(getattr(_cfg.direct_patch, "mr_replace_sfx", True)))
+        self.mr_sfx_check.toggled.connect(lambda _v: self._sync_config())
+        mode.layout.addWidget(self.mr_sfx_check)
         self.mtu_section = QFrame()
         mtu_layout = QVBoxLayout(self.mtu_section)
         mtu_layout.setContentsMargins(0, 0, 0, 0)
@@ -1224,6 +1229,8 @@ class ProjectPage(QWidget):
         # it does not occupy the screen unless explicitly opened.
         if hasattr(self, "semantic_section"):
             self.semantic_section.setVisible(mode not in {TEXT_LAYER_REPLACE, "mr_compat_direct"})
+        if hasattr(self, "mr_sfx_check"):
+            self.mr_sfx_check.setVisible(mode == "mr_compat_direct")
 
         if hasattr(self, "run_page"):
             text_layer = mode == TEXT_LAYER_REPLACE
@@ -1507,6 +1514,8 @@ class ProjectPage(QWidget):
             # config schema or breaking external CLI projects.
             cfg.transfer.mode = "direct_patch" if mode=="mr_compat_direct" else mode
             cfg.direct_patch.mr_compat_direct = mode=="mr_compat_direct"
+            if hasattr(self, "mr_sfx_check"):
+                cfg.direct_patch.mr_replace_sfx = bool(self.mr_sfx_check.isChecked())
         self._save_mode_specific_ui(mode)
         # Merely exposing the experimental selector never opts Auto into this route.
         # Auto still needs allow_in_auto=true and require_explicit_mode=false.
@@ -1985,7 +1994,7 @@ class ProjectPage(QWidget):
         # way through the restore (which would overwrite saved backend/mode values
         # with whichever widgets happened to be initialized first).
         tcfg = s.config.transparent_bubble_reveal
-        restore_widgets = [self.transparent_backend, self.transparent_clear_mode, self.transparent_protect_border, self.transparent_suppress_page_furniture, self.transparent_verify_text_presence, self.transparent_restore_source_evidence, self.transparent_expand, self.transparent_feather, self.semantic_enabled, self.semantic_backend, self.semantic_strategy, self.semantic_apply_reveal, self.semantic_save_overlay, self.mode, self.mtu_font]
+        restore_widgets = [self.mr_sfx_check, self.transparent_backend, self.transparent_clear_mode, self.transparent_protect_border, self.transparent_suppress_page_furniture, self.transparent_verify_text_presence, self.transparent_restore_source_evidence, self.transparent_expand, self.transparent_feather, self.semantic_enabled, self.semantic_backend, self.semantic_strategy, self.semantic_apply_reveal, self.semantic_save_overlay, self.mode, self.mtu_font]
         for widget in restore_widgets: widget.blockSignals(True)
         try:
             t_idx = self.transparent_backend.findData(str(tcfg.bubble_backend))
@@ -2003,6 +2012,7 @@ class ProjectPage(QWidget):
             si = self.semantic_strategy.findData(str(getattr(scfg, "strategy", "auto"))); self.semantic_strategy.setCurrentIndex(si if si >= 0 else 0)
             self.semantic_apply_reveal.setChecked(bool(getattr(scfg, "apply_to_reveal", True)))
             self.semantic_save_overlay.setChecked(bool(getattr(scfg, "save_overlay", False)))
+            self.mr_sfx_check.setChecked(bool(getattr(s.config.direct_patch, "mr_replace_sfx", True)))
             stored_mode = s.studio_transfer_route or ("mr_compat_direct" if s.config.transfer.mode=="direct_patch" and s.config.direct_patch.mr_compat_direct else str(s.config.transfer.mode or "direct_patch"))
             self.mtu_dir.setText("")
             self._ensure_legacy_mode_item(stored_mode)

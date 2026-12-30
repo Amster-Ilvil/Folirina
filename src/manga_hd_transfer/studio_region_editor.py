@@ -103,11 +103,11 @@ class RegionCompositeDialog(QDialog):
 
     def __init__(self, page_dir: str|Path, source_path: str|Path, target_path: str|Path,
                  display_path: str|Path, project: dict[str,Any], config: PipelineConfig,
-                 parent=None, *, commit_handler=None, commit_finalize_handler=None, trace_handler=None):
+                 parent=None, *, commit_handler=None, commit_finalize_handler=None, trace_handler=None, undo_handler=None):
         super().__init__(parent)
         self.page_dir=Path(page_dir); self.source_path=Path(source_path); self.target_path=Path(target_path)
         self.display_path=Path(display_path); self.project=dict(project or {}); self.config=config.model_copy(deep=True)
-        self._commit_handler=commit_handler; self._commit_finalize_handler=commit_finalize_handler; self._trace_handler=trace_handler; self._applied=0; self._ocr_payload={}
+        self._commit_handler=commit_handler; self._commit_finalize_handler=commit_finalize_handler; self._trace_handler=trace_handler; self._undo_handler=undo_handler; self._applied=0; self._ocr_payload={}
         # One explicit linkage state coordinates the two visual tool groups.
         # Selection is orthogonal and persists across action-mode switches; OCR
         # authority is tied to the exact selection that produced it.
@@ -218,10 +218,23 @@ class RegionCompositeDialog(QDialog):
         self._brush_halo=20
         self._brush_interaction=False
         self._move_state=None; self._move_sync=False
+        # Move/scale is opt-in: only when this switch is on does a
+        # selection show the purple frame and become draggable.
+        # Default off so plain box selection never hijacks other tools.
+        self._move_enabled=False
+        # Box of a just-committed move/scale.  The selection follows the moved
+        # content so it can be moved again, but the footer tool button must
+        # not re-run a transfer tool on that followed selection: it would
+        # re-transfer source glyphs at the shifted coordinates and overwrite
+        # the committed move.  Cleared by any manual selection/tool change.
+        self._move_committed_box=None
         # Coalesce drag geometry into ~60fps preview renders; the frame
         # itself still follows the pointer on every event.
         self._move_render_timer=QTimer(self); self._move_render_timer.setSingleShot(True)
         self._move_render_timer.setInterval(16); self._move_render_timer.timeout.connect(self._move_render)
+        # Confirm-to-apply: drag/scale/numeric/arrow changes are preview
+        # only.  Nothing commits until the user clicks 确认应用移动.
+        self._move_undoable=0; self._move_last_origin_box=None
 
         # Right inspector.  This replaces both the oversized top selection bar
         # and the oversized bottom processing panel from v2.3.42.  At normal
@@ -341,9 +354,9 @@ class RegionCompositeDialog(QDialog):
         move_panel=QFrame(); move_panel.setObjectName("selectionPanel")
         mp=QVBoxLayout(move_panel); mp.setContentsMargins(8,7,8,7); mp.setSpacing(5)
         move_head=QLabel("④ 移动／缩放区域"); move_head.setObjectName("sectionTitle"); mp.addWidget(move_head)
-        move_help=QLabel("先框选已贴好的字形/补丁区域，再进入移动：拖紫框移动，拖四角等比缩放，方向键微调（Shift ×10）。原位置自动恢复背景。")
+        move_help=QLabel("开启后框选才显示紫框：框内拖动移动，拖四角等比缩放，均为预览，必须点「确认应用移动」才提交；未确认可点「取消移动」恢复原位，已确认可用「撤销已确认移动」或工作台撤销。框外拖动重新框选。关闭隐藏紫框退出移动。方向键微调（Shift ×10）。")
         move_help.setObjectName("quiet"); move_help.setWordWrap(True); move_help.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); mp.addWidget(move_help)
-        self.move_toggle_btn=QPushButton("移动／缩放当前选区…"); self.move_toggle_btn.setCheckable(True)
+        self.move_toggle_btn=QPushButton("移动／缩放：关（点击开启）"); self.move_toggle_btn.setCheckable(True)
         self.move_toggle_btn.setObjectName("softPrimary"); self.move_toggle_btn.setMinimumHeight(30)
         mp.addWidget(self.move_toggle_btn)
         mg=QGridLayout(); mg.setHorizontalSpacing(5); mg.setVerticalSpacing(4)
@@ -355,11 +368,13 @@ class RegionCompositeDialog(QDialog):
         mg.addWidget(QLabel("大小"),2,0); mg.addWidget(self.move_scale,2,1)
         mg.setColumnStretch(1,1); mp.addLayout(mg)
         move_actions=QGridLayout(); move_actions.setHorizontalSpacing(5); move_actions.setVerticalSpacing(5)
-        self.move_apply_btn=QPushButton("应用移动／缩放"); self.move_apply_btn.setObjectName("primary"); self.move_apply_btn.setMinimumHeight(32)
-        self.move_reset_btn=QPushButton("恢复原位"); self.move_reset_btn.setMinimumHeight(32)
+        self.move_apply_btn=QPushButton("确认应用移动"); self.move_apply_btn.setObjectName("primary"); self.move_apply_btn.setMinimumHeight(32)
+        self.move_reset_btn=QPushButton("取消移动"); self.move_reset_btn.setMinimumHeight(32)
+        self.move_undo_btn=QPushButton("撤销已确认移动"); self.move_undo_btn.setMinimumHeight(32)
         move_actions.addWidget(self.move_apply_btn,0,0); move_actions.addWidget(self.move_reset_btn,0,1)
+        move_actions.addWidget(self.move_undo_btn,1,0,1,2)
         move_actions.setColumnStretch(0,1); move_actions.setColumnStretch(1,1); mp.addLayout(move_actions)
-        self.move_status=QLabel("未进入移动模式")
+        self.move_status=QLabel("移动已关闭 · 开启后框选显示紫框")
         self.move_status.setObjectName("hint"); self.move_status.setWordWrap(True); self.move_status.setSizePolicy(QSizePolicy.Policy.Ignored,QSizePolicy.Policy.Preferred); mp.addWidget(self.move_status)
         ip.addWidget(move_panel); ip.addStretch(1)
         inspector_scroll.setWidget(inspector_host)
@@ -401,6 +416,7 @@ class RegionCompositeDialog(QDialog):
         self.clear_selection_btn.clicked.connect(self._clear_selection)
         self.target_view.selection_changed.connect(self._selection_changed)
         self.target_view.selection_finished.connect(self._lama_selection_finished)
+        self.target_view.selection_finished.connect(self._selection_finished_easy_move)
         self.target_view.brush_stroke_started.connect(self._brush_stroke_started)
         self.target_view.brush_stroke_segment.connect(self._brush_stroke_segment)
         self.target_view.brush_stroke_finished.connect(self._brush_stroke_finished)
@@ -415,10 +431,11 @@ class RegionCompositeDialog(QDialog):
         self.move_toggle_btn.toggled.connect(self._move_toggle)
         self.move_apply_btn.clicked.connect(self._move_apply)
         self.move_reset_btn.clicked.connect(self._move_reset)
+        self.move_undo_btn.clicked.connect(self._move_undo_committed)
         for spin in (self.move_x,self.move_y,self.move_scale):
             spin.valueChanged.connect(self._move_numeric_changed)
         self.target_view.move_scale_geometry.connect(self._move_geometry_changed)
-        self.target_view.move_scale_finished.connect(self._move_geometry_changed)
+        self.target_view.move_scale_finished.connect(self._move_drag_finished)
         self._update_move_controls()
         self.target_view.set_selection_mode("rect"); self.target_view.set_interaction_mode("selection"); self.target_view.set_snap_enabled(False); self.target_view.set_snap_distance(10); self.target_view.set_brush_size(42)
         self._update_brush_controls(); self._tool_changed(); self._update_region_action_state(); QTimer.singleShot(0,self._finish_region_layout)
@@ -535,8 +552,23 @@ class RegionCompositeDialog(QDialog):
             return
         if getattr(self,"_move_state",None) is not None:
             changed=self._move_state["offset"]!=[0,0] or self._move_state["scale"]!=100
-            self.apply_btn.setText("应用移动／缩放" if changed else "拖紫框移动 / 拖四角缩放")
-            self.apply_btn.setEnabled(changed and not self._link_state.applying)
+            if changed:
+                self.apply_btn.setText("确认应用移动")
+                self.apply_btn.setEnabled(not self._link_state.applying)
+                return
+            if (getattr(self,"_move_committed_box",None) is not None
+                    and list(self.target_view.box())==list(self._move_committed_box)):
+                self.apply_btn.setText("移动已提交 · 无需再应用")
+                self.apply_btn.setEnabled(False)
+                return
+            # Not moved yet: footer still applies the chosen region tool.
+            valid_selection=len(self.target_view.box())==4
+            self.apply_btn.setText("应用当前工具到选区" if valid_selection else "先建立选区")
+            self.apply_btn.setEnabled(valid_selection and not self._link_state.applying)
+            return
+        if getattr(self,"_move_committed_box",None) is not None and list(self.target_view.box())==list(self._move_committed_box):
+            self.apply_btn.setText("移动已提交 · 无需再应用")
+            self.apply_btn.setEnabled(False)
             return
         valid_selection=len(self.target_view.box())==4 and bool(selection_signature(self.target_view.selection_spec()))
         pending=self._pending_brush_pixels()
@@ -561,7 +593,7 @@ class RegionCompositeDialog(QDialog):
             self.apply_btn.setText((open_labels.get(self._tool_key(),"应用当前工具到选区")) if valid_selection else "先建立选区")
 
     def _shape_changed(self,*_):
-        if self._move_state is not None: self._move_exit(restore=True)
+        self._move_disable()
         self._activate_selection_interaction(restore_region_tool=True)
         mode=self._checked_property(self.shape_group,"selectionMode","rect")
         self.target_view.set_selection_mode(mode)
@@ -580,7 +612,10 @@ class RegionCompositeDialog(QDialog):
     def _tool_key(self)->str: return self._checked_property(self.tool_group,"regionTool","region_precise_mask")
 
     def _tool_changed(self,*_):
-        if getattr(self,"_move_state",None) is not None: self._move_exit(restore=True)
+        # Explicitly switching tools is intent to run that tool; release the
+        # committed-move guard.  (Merely clicking apply does not.)
+        self._move_committed_box=None
+        self._move_disable()
         self._deactivate_lama_repair()
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         key=self._tool_key(); self._link_state.activate_region(key)
@@ -627,7 +662,8 @@ class RegionCompositeDialog(QDialog):
         return self._checked_property(self.brush_group,"brushRevealMode","transparent")
 
     def _brush_mode_changed(self,*_):
-        if self._move_state is not None: self._move_exit(restore=True)
+        self._move_committed_box=None
+        self._move_disable()
         self._deactivate_lama_repair()
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
         key=self._brush_mode_key(); self._link_state.activate_brush(key)
@@ -1494,6 +1530,8 @@ class RegionCompositeDialog(QDialog):
         if self._pending_repair_preview is not None:
             self._cancel_repair_preview()
         box=list(bbox or [])
+        if getattr(self,"_move_committed_box",None) is not None and box!=list(self._move_committed_box):
+            self._move_committed_box=None
         if len(box)!=4:
             stale=self._link_state.bind_selection({})
             if stale: self._invalidate_ocr_binding()
@@ -1740,24 +1778,51 @@ class RegionCompositeDialog(QDialog):
     def _update_move_controls(self):
         if not hasattr(self,"move_toggle_btn"): return
         active=self._move_state is not None
+        enabled=bool(getattr(self,"_move_enabled",False))
         changed=bool(active and (self._move_state["offset"]!=[0,0] or self._move_state["scale"]!=100))
-        self.move_toggle_btn.setText("退出移动／缩放（放弃未应用调整）" if active else "移动／缩放当前选区…")
-        if self.move_toggle_btn.isChecked()!=active:
-            self.move_toggle_btn.blockSignals(True); self.move_toggle_btn.setChecked(active); self.move_toggle_btn.blockSignals(False)
+        self.move_toggle_btn.setText("移动／缩放：开 · 确认后应用（点击关闭）" if enabled else "移动／缩放：关（点击开启）")
+        if self.move_toggle_btn.isChecked()!=enabled:
+            self.move_toggle_btn.blockSignals(True); self.move_toggle_btn.setChecked(enabled); self.move_toggle_btn.blockSignals(False)
         for spin in (self.move_x,self.move_y,self.move_scale): spin.setEnabled(active)
         self.move_apply_btn.setEnabled(changed and not self._link_state.applying)
         self.move_reset_btn.setEnabled(changed)
+        self.move_undo_btn.setEnabled(bool(getattr(self,"_move_undoable",0)) and not changed and not self._link_state.applying)
         if active:
             self.move_status.setText(
                 f"拖紫框移动，拖四角等比缩放 · 偏移 {self._move_state['offset'][0]},{self._move_state['offset'][1]} px · 大小 {self._move_state['scale']}%"
-                + ("" if changed else " · 尚未调整"))
+                + (" · 预览未应用，点「确认应用移动」提交，或「取消移动」恢复" if changed else " · 直接拖动预览，确认后才应用"))
+        elif enabled:
+            self.move_status.setText("移动已开启 · 框选字形后显示紫框")
+        else:
+            self.move_status.setText("移动已关闭 · 开启后框选显示紫框")
         self._update_region_action_state()
 
     def _move_toggle(self,checked:bool):
-        if checked: self._move_enter()
-        else: self._move_exit(restore=True)
+        self._move_enabled=bool(checked)
+        if checked:
+            # Show the frame immediately when a selection already
+            # exists; otherwise the next box selection shows it.
+            spec,box,sig=self._selection_snapshot()
+            if len(box)==4 and sig and box[2]-box[0]>=8 and box[3]-box[1]>=8:
+                self._move_enter()
+            else:
+                self.selection_status.setText("移动已开启 · 框选字形后显示紫框，拖动预览、确认后应用")
+                self._update_move_controls()
+        else:
+            self._move_exit(restore=True)
+
+    def _move_disable(self):
+        """Switch move off entirely (tool/shape/brush change): hide the
+        frame and leave move mode so it cannot interfere."""
+        self._move_enabled=False
+        if getattr(self,"_move_state",None) is not None:
+            self._move_exit(restore=True)
+        elif hasattr(self,"move_toggle_btn"):
+            self._update_move_controls()
 
     def _move_enter(self):
+        if not getattr(self,"_move_enabled",False):
+            self._update_move_controls(); return
         if self._move_state is not None or self._link_state.applying:
             self._update_move_controls(); return
         if self._pending_repair_preview is not None: self._cancel_repair_preview()
@@ -1772,20 +1837,18 @@ class RegionCompositeDialog(QDialog):
             notify(self,"请先框选要移动/缩放的已贴区域。","warning")
             self._update_move_controls(); return
         self._deactivate_lama_repair(); self._brush_interaction=False; self._uncheck_brush_buttons()
-        from .region_move_scale import prepare_move_scale
-        try:
-            prepared=prepare_move_scale(self._brush_base,self.target_view.selection_mask(),box)
-        except Exception as exc:
-            notify(self,str(exc),"warning"); self._update_move_controls(); return
+        self._move_committed_box=None
+        # Lazy lift: preparing on every selection would tax other tools;
+        # the foreground lift runs on first actual drag/nudge.
         self._move_state={"box":list(box),"spec":spec,"mask":self.target_view.selection_mask(),
-                          "base":self._brush_base,"prepared":prepared,"offset":[0,0],"scale":100}
+                          "base":self._brush_base,"prepared":None,"offset":[0,0],"scale":100}
         self._link_state.active_family="move_scale"
         self.target_view.set_selection_overlay_visible(False)
         self.target_view.set_interaction_mode("move_scale")
         self.target_view.set_move_scale_box(box)
         self.target_view.setFocus(Qt.FocusReason.OtherFocusReason)
         self._set_move_spins([0,0],100)
-        self.selection_status.setText("移动／缩放模式 · 拖紫框移动，拖四角等比缩放，确认后点「应用移动／缩放」")
+        self.selection_status.setText("拖紫框移动 / 拖四角缩放（预览），点「确认应用移动」才提交；框外拖动重新框选")
         self._trace_region("region_move_scale_entered",{"target_bbox":box})
         self._update_move_controls(); self._update_region_action_state()
 
@@ -1801,8 +1864,40 @@ class RegionCompositeDialog(QDialog):
         self.target_view.set_move_scale_box([])
         self.target_view.set_interaction_mode("selection")
         self._link_state.active_family="region"
-        self.move_status.setText("未进入移动模式")
         self._update_move_controls(); self._update_region_action_state()
+
+    def _selection_finished_easy_move(self,spec):
+        """框选松手即进入可拖状态 (extraction-page style), but only
+        when the move switch is on; off means plain selection."""
+        if not getattr(self,"_move_enabled",False):
+            return
+        if self._link_state.applying or self._lama_repair_active or self._brush_interaction:
+            return
+        if self._special_review is not None or self._pending_repair_preview is not None:
+            return
+        box=list((spec or {}).get("bbox") or [])
+        if len(box)!=4 or box[2]-box[0]<8 or box[3]-box[1]<8:
+            return
+        if self._move_state is not None:
+            st=self._move_state
+            if st["offset"]!=[0,0] or st["scale"]!=100:
+                # Unconfirmed preview: never silently discard it by re-boxing.
+                from .region_move_scale import transformed_box
+                self.target_view.set_selection_spec(st["spec"],emit=False)
+                self.target_view.set_selection_overlay_visible(False)
+                self.target_view.set_interaction_mode("move_scale")
+                self.target_view.set_move_scale_box(
+                    transformed_box(st["box"],st["offset"],st["scale"],st["base"].shape[:2]))
+                self.selection_status.setText("有未确认的移动预览：请先点「确认应用移动」或「取消移动」，再重新框选。")
+                self._update_move_controls(); return
+            # Dragging outside the frame re-selected: drop the old frame.
+            self._move_state=None; self._move_render_timer.stop()
+            self.target_view.clear_preview_crop()
+        self._move_enter()
+
+    def _move_drag_finished(self,box):
+        # Preview only: releasing the drag never commits.
+        self._move_geometry_changed(box)
 
     def _set_move_spins(self,offset,scale):
         self._move_sync=True
@@ -1820,6 +1915,15 @@ class RegionCompositeDialog(QDialog):
         if state["offset"]==[0,0] and state["scale"]==100:
             self.target_view.clear_preview_crop()
             self._update_move_controls(); return None
+        if state["prepared"] is None:
+            from .region_move_scale import load_replacement_data, prepare_move_scale
+            if not hasattr(self,"_move_replacement_cache"):
+                self._move_replacement_cache=load_replacement_data(self.page_dir,state["base"].shape[:2])
+            state["prepared"]=prepare_move_scale(state["base"],state["mask"],state["box"],replacement=self._move_replacement_cache)
+            src=state["prepared"]["diagnostics"].get("move_source")
+            self.selection_status.setText(
+                "移动使用替换数据（MR蒙版/Koharu实例/日文原图）" if str(src).startswith("replacement")
+                else "无替换数据，移动使用扁平图前景提取（效果有限）")
         result=render_move_scale(state["prepared"],state["offset"],state["scale"])
         state["offset"],state["scale"]=result["offset"],result["scale"]
         self._set_move_spins(state["offset"],state["scale"])
@@ -1847,12 +1951,50 @@ class RegionCompositeDialog(QDialog):
         self._move_state["offset"]=[int(self.move_x.value()),int(self.move_y.value())]
         self._move_state["scale"]=int(self.move_scale.value())
         self._update_move_controls()
-        self._move_schedule_render()
+        self._move_schedule_render()  # preview only, confirm to apply
 
     def _move_reset(self):
+        """Cancel an unconfirmed move: discard preview, restore origin."""
         if self._move_state is None: return
         self._move_state["offset"]=[0,0]; self._move_state["scale"]=100
         self._set_move_spins([0,0],100); self._move_render()
+        self.selection_status.setText("已取消移动预览，恢复原位，未提交任何改动")
+        self._trace_region("region_move_scale_cancelled",{})
+        self._update_move_controls()
+
+    def _move_undo_committed(self):
+        """Undo the last confirmed move via the review-history handler
+        (same undo as the workbench 撤销最近区域动作)."""
+        if not getattr(self,"_move_undoable",0) or self._link_state.applying: return
+        state=self._move_state
+        if state is not None and (state["offset"]!=[0,0] or state["scale"]!=100):
+            self.selection_status.setText("有未确认的移动预览：请先确认应用或取消移动，再撤销已确认移动。")
+            return
+        if self._undo_handler is None:
+            self.selection_status.setText("当前编辑器未连接撤销处理；请关闭后在工作台用「撤销最近区域」撤销。")
+            return
+        try: final_path=self._undo_handler()
+        except Exception as exc:
+            notify(self,f"撤销移动失败：{exc}","warning"); return
+        if not final_path:
+            self.selection_status.setText("没有可撤销的已确认移动。"); self._move_undoable=0
+            self._update_move_controls(); return
+        self._move_undoable=max(0,self._move_undoable-1)
+        self._applied=max(0,self._applied-1)
+        refreshed=cv2.imread(str(final_path),cv2.IMREAD_COLOR)
+        if refreshed is not None and refreshed.shape==self._brush_base.shape:
+            self._brush_base=refreshed; self._brush_source_tile_cache.clear()
+        self.target_view.replace_display_image(final_path)
+        self.target_view.clear_preview_crop()
+        self._move_committed_box=None
+        origin=getattr(self,"_move_last_origin_box",None)
+        self._move_state=None; self._move_render_timer.stop()
+        if origin and len(origin)==4:
+            self.target_view.set_box(list(origin),emit=True)
+            if getattr(self,"_move_enabled",False): self._move_enter()
+        self.selection_status.setText("已撤销已确认移动，像素已恢复到移动前")
+        self._trace_region("region_move_scale_undone",{})
+        self._update_move_controls(); self._update_region_action_state()
 
     def _move_apply(self):
         state=self._move_state
@@ -1863,7 +2005,7 @@ class RegionCompositeDialog(QDialog):
         except Exception as exc:
             notify(self,str(exc),"warning"); return
         if result is None:
-            notify(self,"位置和大小没有变化。","warning"); return
+            return
         import uuid
         box=result["patch_box"]; authority=result["authority"]
         row={"id":f"region-move-{uuid.uuid4().hex[:10]}","enabled":True,"mode":"region_move_scale",
@@ -1874,17 +2016,18 @@ class RegionCompositeDialog(QDialog):
              "brush_reveal_kind":"move_scale",**result["diagnostics"]}
         snapshot={"box":box,"tr":authority,"ho":np.zeros_like(authority),"restore":np.zeros_like(authority),
                   "_prepared_brush":(row,authority,result["patch"]),"_session_kind":"move_scale"}
-        new_box=list(result["new_box"])
+        new_box=list(result["new_box"]); self._move_last_origin_box=list(state["box"])
         def after():
+            # Stay in move mode on the followed frame: drag again directly,
+            # drag outside to re-select, toggle off / switch tool to leave.
             self._move_state=None
             self._move_render_timer.stop()
             self.target_view.clear_preview_crop()
-            self.target_view.set_selection_overlay_visible(True)
-            self.target_view.set_move_scale_box([])
-            self.target_view.set_interaction_mode("selection")
             self.target_view.set_box(new_box,emit=True)
-            self._link_state.active_family="region"
-            self.move_status.setText("未进入移动模式")
+            self._move_committed_box=list(new_box)
+            self._move_enter()
+            self._move_committed_box=list(new_box)
+            self._move_undoable+=1; self.selection_status.setText("移动已确认应用 · 可继续拖紫框，或点「撤销已确认移动」撤销")
             self._update_move_controls()
         if not self._commit_brush_session(interactive=True,after_commit=after,snapshot=snapshot):
             self._update_move_controls()
@@ -1907,7 +2050,15 @@ class RegionCompositeDialog(QDialog):
             self._repair_outlined_background()
             return
         if self._move_state is not None:
-            self._move_apply(); return
+            if self._move_state["offset"]!=[0,0] or self._move_state["scale"]!=100:
+                self._move_apply(); return
+            self._move_exit(restore=True)  # fall through to the chosen tool
+        if getattr(self,"_move_committed_box",None) is not None and list(self.target_view.box())==list(self._move_committed_box):
+            # Defense in depth: never re-run a transfer tool over a just
+            # committed move at its followed selection.
+            self.selection_status.setText("移动已提交，无需再应用当前工具；重新框选或切换工具可继续处理。")
+            self._update_region_action_state()
+            return
         if self._brush_interaction:
             self._apply_brush_session(); return
         if getattr(self,"_commit_worker",None) is not None and self._commit_worker.isRunning():

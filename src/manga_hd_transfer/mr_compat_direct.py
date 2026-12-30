@@ -10,7 +10,9 @@ import numpy as np
 from .mr_compat_align import _DEFAULT_ALIGN_OPTS, _apply_top_sharpen, _clean_oob_pixels, _post_align_top
 from .mr_compat_compose import MASK_COVERAGE_PLAIN_BUBBLE, UPSTREAM_COMMIT, _LAST_COMPOSE_STATS, _detect_oob_border, changed_lettering_prior, compose
 from .mr_ctd_prior import open_local_ctd, predict_prob_map
-from .mr_compat_lettering import complete_matching_lettering, expand_open_lettering, repair_background_conflicts
+from .mr_compat_lettering import (
+    complete_matching_lettering, expand_open_lettering, preserve_open_colored_sfx, repair_background_conflicts,
+)
 
 COMMIT = UPSTREAM_COMMIT
 MODEL_SIZE = 1152
@@ -132,7 +134,7 @@ def detect(session, image):
 
 
 def render(base, top, model_path, *, coverage=None, stopped=lambda: False, session=None, prior=None,
-           native_top=None, options=None, donor_out=None, matrix=None):
+           native_top=None, options=None, donor_out=None, matrix=None, replace_sfx=True):
     """Replace lettering on ``base`` with pixels from the translated page.
 
     ``top`` is the donor already registered onto ``base``. When ``native_top``
@@ -217,8 +219,33 @@ def render(base, top, model_path, *, coverage=None, stopped=lambda: False, sessi
             gc.collect()
     if stopped():
         raise ValueError("已停止")
+    # SFX switch off: Koharu EFFECT regions (both pages) become an
+    # exclusion zone.  They must not seed compose/lettering, and no
+    # later stage may write inside them, so the Japanese sound
+    # effects survive pixel-exact while TEXT/bubbles still replace.
+    # TEXT masks are protected from the zone so bubble text that
+    # overlaps an effect is never cut.
+    sfx_zone = None; sfx_counts = (0, 0)
+    if not replace_sfx:
+        from .mr_compat_compose import EFFECT as _EFFECT, TEXT as _TEXT, grow as _grow
+        zone = np.zeros(base.shape[:2], bool)
+        for grp in (raw, translated):
+            for m in grp[_EFFECT]:
+                zone |= np.asarray(m, dtype=bool)
+        text_zone = np.zeros(base.shape[:2], bool)
+        for grp in (raw, translated):
+            for m in grp[_TEXT]:
+                text_zone |= np.asarray(m, dtype=bool)
+        sfx_zone = _grow(zone, 3) & ~_grow(text_zone, 2)
+        raw = [list(g) for g in raw]; translated = [list(g) for g in translated]
+        sfx_counts = (len(raw[_EFFECT]), len(translated[_EFFECT]))
+        raw[_EFFECT] = []; translated[_EFFECT] = []
+        if prior_mask is not None:
+            prior_mask = np.where(sfx_zone, np.uint8(0), prior_mask)
     if prior_mask is None:
         prior_mask = changed_lettering_prior(base, refined, raw, translated)
+        if sfx_zone is not None:
+            prior_mask = np.where(sfx_zone, np.uint8(0), prior_mask)
     mask, txt = compose(base, refined, raw, translated, prior_mask, valid_bounds=in_bounds, mask_expand=opts["mask_expand"],
                         mask_coverage=opts["mask_coverage"])
     compose_stats = dict(_LAST_COMPOSE_STATS)
@@ -231,10 +258,26 @@ def render(base, top, model_path, *, coverage=None, stopped=lambda: False, sessi
     composed = cover
     cover, plate_audit = expand_open_lettering(base, refined, raw, translated, cover, in_bounds)
     cover, match_audit = complete_matching_lettering(base, refined, raw, translated, cover, in_bounds)
+    if sfx_zone is not None:
+        cover = cover & ~sfx_zone
     out, cover, repair_audit = repair_background_conflicts(
         base, refined, raw, translated, cover, limit, priors=priors, recovered=cover & ~composed,
         whole_bubbles=opts["mask_coverage"] == MASK_COVERAGE_PLAIN_BUBBLE, stroke_prior=prior_mask,
     )
+    if sfx_zone is not None:
+        # Final guarantee, whatever earlier stages decided.
+        cover = cover & ~sfx_zone
+        out = out.copy(); out[sfx_zone] = base[sfx_zone]
+        txt = np.where(sfx_zone, np.uint8(0), txt)
+    # Open coloured sound effects stay on the Japanese page. A CTD stroke
+    # prior marks their fills, and a white donor fill then paints over the
+    # Japanese colour. Bubble rooms are excluded, so dialogue replacement
+    # is unchanged.
+    cover, out, sfx_keep_audit = preserve_open_colored_sfx(
+        base, refined, raw, translated, cover, out,
+    )
+    if sfx_keep_audit["open_sfx_preserved_pixels"]:
+        txt = np.where(cover, txt, np.uint8(0))
     mask = cover.astype(np.uint8) * 255
     on = cover
     assert np.array_equal(out[~on], base[~on])
@@ -250,6 +293,9 @@ def render(base, top, model_path, *, coverage=None, stopped=lambda: False, sessi
         "model": "local_koharu",
         "model_path": str(model_path),
         "full_replace": True,
+        "replace_sfx": bool(replace_sfx),
+        "sfx_zone_pixels": int(np.count_nonzero(sfx_zone)) if sfx_zone is not None else 0,
+        "sfx_effect_counts": list(sfx_counts),
         "raw_counts": [len(x) for x in raw],
         "donor_counts": [len(x) for x in translated],
         "mask_pixels": int(on.sum()),
@@ -258,6 +304,7 @@ def render(base, top, model_path, *, coverage=None, stopped=lambda: False, sessi
         **plate_audit,
         **match_audit,
         **repair_audit,
+        **sfx_keep_audit,
         **prior_audit,
         "compose_stats": compose_stats,
         "align_options": opts,

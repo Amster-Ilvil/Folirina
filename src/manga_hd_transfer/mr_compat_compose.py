@@ -907,7 +907,16 @@ def _apply_active_rooms(ws, rooms, room_parents, ev, prior, r, mask_coverage=MAS
             continue
         sl = _bbox_slices(p_bbox, r, h, w)
         core_s, parent_s = roi_in_window(core, None, sl), roi_in_window(parent, p_bbox, sl)
-        rc_s = core_s & ((ev.diff[sl] > 18) | ((ev.base_gray[sl] < 225) & (ev.top_gray[sl] > 200)) | ((ev.top_gray[sl] < 225) & (ev.base_gray[sl] > 200)))
+        base_s, top_s = ev.base_gray[sl], ev.top_gray[sl]
+        low_s, high_s = np.minimum(base_s, top_s), np.maximum(base_s, top_s)
+        rc_s = core_s & ((ev.diff[sl] > 18) | ((low_s < 225) & (high_s > 200)))
+        # 灰纸排除（吸收 manga-remake-ui d3af01d）：双亮度测试在灰纸上重叠，
+        # 均匀纸面漂移不算变更，要求扣除房间中位漂移后的真实局部变化。
+        gray_s = core_s & (low_s > 200) & (low_s < MASK_THRESH['paper_med_min'])
+        if gray_s.any():
+            delta_s = base_s.astype(np.int16) - top_s
+            drift = np.median(delta_s[core_s])
+            rc_s[gray_s] = (ev.diff[sl][gray_s] > 18) & (np.abs(delta_s[gray_s] - drift) > MASK_THRESH['paper_tol'])
         rim_s = grow(parent_s, r) & (~core_s) & (prior[sl] >= 128) & ((ev.diff[sl] > 35) | ev.strong[sl])
         rim_grow = grow(rim_s, r) if rim_s.any() else rim_s
         ws.non_plain_cover[sl] |= (grow(rc_s, max(2, r // 2 + 1)) & core_s) | rim_grow

@@ -33,7 +33,7 @@ def run(config,pair,root,final_path,mark,source,target,registration,pair_check,c
     emit_progress(35,'mr_compat_direct','MR 完整替换 · 本机 Koharu 检测与原像素直覆')
     rgb=lambda a:cv2.cvtColor(a,cv2.COLOR_BGR2RGB)
     donor={}
-    result,mask,txt,audit=mr.render(rgb(target),rgb(aligned),model,coverage=coverage,stopped=lambda:bool(cancel_cb and cancel_cb()),native_top=rgb(source),donor_out=donor,matrix=m)
+    result,mask,txt,audit=mr.render(rgb(target),rgb(aligned),model,coverage=coverage,stopped=lambda:bool(cancel_cb and cancel_cb()),native_top=rgb(source),donor_out=donor,matrix=m,replace_sfx=bool(getattr(config.direct_patch,'mr_replace_sfx',True)))
     aligned=rgb(donor['aligned'])
     check_cancel(cancel_cb,'mr_compat_direct')
     root=Path(root);final=root/'final.png';book=Path(final_path) if final_path is not None else final

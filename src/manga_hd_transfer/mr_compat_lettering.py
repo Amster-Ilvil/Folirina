@@ -311,7 +311,8 @@ def _inside(mask, region):
 
 def _conflict_zone(base_gray, donor_gray, raw, translated):
     zone = np.zeros(base_gray.shape, bool)
-    for cluster in _clusters(_lettering_masks(raw), _lettering_masks(translated)):
+    plain, _other = _bubble_rooms(raw, translated, base_gray, donor_gray)
+    for cluster in _clusters(_lettering_masks(raw), _lettering_masks(translated), plain=plain):
         if not cluster["base"] or not cluster["donor"]:
             continue
         a = _union(cluster["base"], base_gray.shape)
@@ -365,7 +366,7 @@ def complete_matching_lettering(base, donor, raw, translated, cover, coverage=No
         blocked = blocked | grow(plain, 6)
         seeds = []
         protrusions = []
-        for cluster in _clusters(_lettering_masks(raw), _lettering_masks(translated)):
+        for cluster in _clusters(_lettering_masks(raw), _lettering_masks(translated), plain=plain):
             union = _union(cluster["base"] + cluster["donor"], (h, w))
             if not _is_active(union, cover):
                 continue
@@ -548,7 +549,14 @@ def _lettering_masks(groups):
     return masks
 
 
-def _clusters(base_masks, donor_masks, distance=28):
+def _clusters(base_masks, donor_masks, distance=28, plain=None):
+    """Group nearby lettering. Plain-bubble text stays out of open SFX clusters.
+
+    A speech bubble and a sound effect a few pixels apart are different
+    objects. Merging them makes the colour/gray repair treat the bubble as
+    open lettering, clear only the detector strokes, and leave the rest of
+    the Japanese behind.
+    """
     items = [("base", mask) for mask in base_masks] + [("donor", mask) for mask in donor_masks]
     parent = list(range(len(items)))
 
@@ -558,9 +566,19 @@ def _clusters(base_masks, donor_masks, distance=28):
             index = parent[index]
         return index
 
+    inside = None
+    if plain is not None:
+        plain = np.asarray(plain, dtype=bool)
+        inside = []
+        for _, mask in items:
+            area = int(np.count_nonzero(mask))
+            inside.append(area > 0 and int(np.count_nonzero(mask & plain)) >= 0.5 * area)
+
     grown = [grow(mask, distance) for _, mask in items]
     for i in range(len(items)):
         for j in range(i + 1, len(items)):
+            if inside is not None and inside[i] != inside[j]:
+                continue
             if np.any(grown[i] & items[j][1]) or np.any(grown[j] & items[i][1]):
                 parent[find(i)] = find(j)
     grouped = {}
@@ -807,7 +825,7 @@ def repair_background_conflicts(base, donor, raw, translated, cover, coverage=No
     held_rooms = np.zeros(shape, bool)
     repaired = np.zeros(shape, bool)
     repairs = 0
-    for cluster in _clusters(base_masks, donor_masks):
+    for cluster in _clusters(base_masks, donor_masks, plain=plain):
         if not cluster["base"] or not cluster["donor"]:
             continue
         base_union = _union(cluster["base"], shape)
@@ -900,3 +918,37 @@ def repair_background_conflicts(base, donor, raw, translated, cover, coverage=No
     final_cover = overlay | written
     return out, final_cover, {"background_conflict_repairs": repairs, "conflict_pixels": int(written.sum()),
                               "stray_mask_pixels": stray, "tone_matched_blocks": matched}
+
+
+def preserve_open_colored_sfx(base, donor, raw, translated, cover, out):
+    """Keep Japanese open sound effects whose fill is a flat colour.
+
+    Speech-bubble replacement stays inside the bubble rooms. Outside those
+    rooms a coloured fill is an open sound effect. The Japanese page keeps
+    that fill and the dark outline attached to it, even when the donor page
+    drew the same mark as a white plate.
+    """
+    base = np.asarray(base)
+    cover = np.asarray(cover, dtype=bool)
+    out = np.asarray(out)
+    base_gray = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY)
+    donor_gray = cv2.cvtColor(donor, cv2.COLOR_RGB2GRAY)
+    plain, _other = _bubble_rooms(raw, translated, base_gray, donor_gray)
+    chroma_span = base.max(axis=2).astype(np.int16) - base.min(axis=2).astype(np.int16)
+    colored = (chroma_span >= 36) & (base.max(axis=2) >= 70) & ~grow(plain, 2)
+    keep = np.zeros(cover.shape, bool)
+    if colored.any():
+        outline = grow(colored, 4) & (base_gray < 96) & ~grow(plain, 1)
+        keep = (colored | outline) & ~plain
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(keep.astype(np.uint8), connectivity=8)
+        cleaned = np.zeros(cover.shape, bool)
+        for index in range(1, count):
+            if int(stats[index, cv2.CC_STAT_AREA]) >= 24:
+                cleaned |= labels == index
+        keep = cleaned
+    preserved = int(np.count_nonzero(keep & cover))
+    if preserved:
+        cover = cover & ~keep
+        out = out.copy()
+        out[keep] = base[keep]
+    return cover, out, {"open_sfx_preserved_pixels": preserved}
