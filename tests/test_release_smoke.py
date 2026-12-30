@@ -23,8 +23,8 @@ def test_package_and_project_version_agree():
     assert __version__.startswith("3.")
 
 
-def test_six_active_modes_are_unique_and_available():
-    assert len(ACTIVE_MODE_ORDER) == len(set(ACTIVE_MODE_ORDER)) == 6
+def test_active_modes_are_unique_and_available():
+    assert len(ACTIVE_MODE_ORDER) == len(set(ACTIVE_MODE_ORDER)) == 4
     assert "auto" not in ACTIVE_MODE_ORDER
     assert "auto" in LEGACY_MODE_ORDER
     assert [key for _, key in active_mode_ui_items()] == list(ACTIVE_MODE_ORDER)
