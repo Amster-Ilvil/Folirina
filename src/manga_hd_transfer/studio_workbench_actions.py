@@ -645,8 +645,17 @@ class WorkbenchActionsMixin:
             return self._finalize_manual_effect_commit(page_dir,row,result,refresh_ui=False)
         def _trace(stage,payload):
             self._trace_manual_gui_flow(page_dir,stage,payload)
+        def _undo():
+            # Same review-history undo as 撤销最近区域动作, callable from
+            # inside the region editor for a confirmed move.
+            step=apply_review_history_step(page_dir,"undo",self.window.state.config.model_copy(deep=True))
+            if step is None: return None
+            final=step.final_reviewed
+            self.window.state.last_result_path=str(final); self._sync_reviewed_book_final(final)
+            self._trace_manual_gui_flow(page_dir,"region_action_undo",{})
+            return final
         try:
-            dlg=RegionCompositeDialog(page_dir,source_path,target_path,display_path,project,self.window.state.config,self.window,commit_handler=_commit,commit_finalize_handler=_finalize,trace_handler=_trace)
+            dlg=RegionCompositeDialog(page_dir,source_path,target_path,display_path,project,self.window.state.config,self.window,commit_handler=_commit,commit_finalize_handler=_finalize,trace_handler=_trace,undo_handler=_undo)
         except Exception as exc:
             self._trace_manual_gui_flow(page_dir,"region_composite_failed",{"reason":str(exc)})
             QMessageBox.critical(self,"无法打开区域复合工具",str(exc)); return

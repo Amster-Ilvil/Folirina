@@ -984,10 +984,32 @@ class RegionSelectView(QGraphicsView):
     def _move_scale_hit(self,x:float,y:float):
         if len(self._ms_box)!=4: return None
         x0,y0,x1,y1=map(float,self._ms_box)
-        tol=max(4.0,12.0/max(0.1,float(self.transform().m11())))
-        for name,(hx,hy) in (("tl",(x0,y0)),("tr",(x1,y0)),("bl",(x0,y1)),("br",(x1,y1))):
-            if abs(x-hx)<=tol and abs(y-hy)<=tol: return name
-        if x0<=x<=x1 and y0<=y<=y1: return "move"
+        # Scale only when the pointer is on a drawn corner handle.  A wide
+        # square around each corner turns an ordinary frame drag into a resize,
+        # especially on a small bubble.
+        view_scale=max(0.1,float(self.transform().m11()))
+        side=max(1.0,min(x1-x0,y1-y0))
+        handle=max(3.0,7.0/view_scale)
+        # Only the drawn corner scales.  A press inside the frame moves it,
+        # even on a small bubble where a wide corner zone used to resize.
+        tol=handle+1.0/view_scale
+        del side
+        corners=(("tl",(x0,y0)),("tr",(x1,y0)),("bl",(x0,y1)),("br",(x1,y1)))
+        best=None; best_d=None
+        for name,(hx,hy) in corners:
+            dist=(x-hx)*(x-hx)+(y-hy)*(y-hy)
+            if dist<=tol*tol and (best_d is None or dist<best_d):
+                best, best_d=name, dist
+        inside=x0<=x<=x1 and y0<=y<=y1
+        if best is not None:
+            return best
+        if inside: return "move"
+        # Grabbing the frame edge moves it.  The edge is not a resize handle.
+        edge=max(3.0, 6.0/view_scale)
+        if (x0-edge)<=x<=(x1+edge) and (y0-edge)<=y<=(y1+edge):
+            near_edge=(abs(x-x0)<=edge or abs(x-x1)<=edge or abs(y-y0)<=edge or abs(y-y1)<=edge)
+            if near_edge:
+                return "move"
         return None
 
     def _move_scale_cursor(self,hit):
@@ -1250,7 +1272,10 @@ class RegionSelectView(QGraphicsView):
             if hit is not None:
                 self._ms_drag=hit; self._ms_origin=list(self._ms_box); self._ms_press=(p.x(),p.y())
                 self._move_scale_cursor(hit)
-            event.accept(); return
+                event.accept(); return
+            # Press outside the frame: start a fresh selection drag, like
+            # clicking another text box on the extraction page.
+            self._interaction_mode="selection"; self._ms_box=[]; self._refresh_move_scale_frame()
         if self._interaction_mode=="brush":
             if event.button() not in (Qt.MouseButton.LeftButton,Qt.MouseButton.RightButton):
                 super().mousePressEvent(event); return

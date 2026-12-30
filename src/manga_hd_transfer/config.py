@@ -1296,6 +1296,10 @@ class DirectPatchConfig(PixelTransferConfigBase):
     mr_compat_direct: bool = True
     # Keep donor watermarks out and cover base watermarks with clean donor pixels.
     mr_watermark_filter: bool = True
+    # MR SFX （拟声词） replacement switch: True keeps the historical
+    # behaviour (Koharu EFFECT regions replaced like TEXT); False keeps
+    # the Japanese sound effects untouched, bubble text still replaced.
+    mr_replace_sfx: bool = True
     # Explicit review output only; never removes original QA.
     text_priority_recovery_enabled: bool = False
     strict_no_fallback: bool = True
