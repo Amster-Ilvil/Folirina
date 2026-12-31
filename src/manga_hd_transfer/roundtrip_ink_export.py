@@ -328,8 +328,9 @@ def extract_saved_result(src, donor, registered, meta, edits, result, result_sha
     from .roundtrip_layer_archive import load as load_layers
     from .roundtrip_white_layer import validated_paste_offset,validated_paste_scale
     src,donor,result,root=map(Path,(src,donor,result,root))
-    expected=workspace_path(root,Path('03_回贴成品')/f'{src.stem}-直接回贴.png')
-    if result.is_symlink() or result.resolve()!=expected:
+    expected={workspace_path(root,Path('03_回贴成品')/f'{src.stem}.png'),
+              workspace_path(root,Path('03_回贴成品')/f'{src.stem}-直接回贴.png')}  # legacy name
+    if result.is_symlink() or result.resolve() not in expected:
         raise ValueError('此路径不是当前页的直接回贴成品。')
     doc=workspace_sidecar(root,result)
     record=_document(doc);doc_sha=sha(doc)

@@ -313,80 +313,32 @@ def contrast_ring(glyph, permit, radius, *, inner=True, outer=True,
         preserve_open_channels(strong,glyph,out,seam,cap)
     return out
 
-def _tight_text_chamber(mask,closing=2):
-    """One connected character/restricted stroke group, with opaque holes.
-
-    Close only short gaps, then fill genuinely enclosed spaces. No rectangular
-    corners are invented around a tilted or irregular glyph.
-    """
-    if not mask.any():return mask.copy()
-    r=max(1,int(closing))
-    kernel=cv.getStructuringElement(cv.MORPH_ELLIPSE,(2*r+1,2*r+1))
-    # Work with padded geometry so morphology can't create border artefacts.
-    padded=np.pad(mask.astype(np.uint8),r+2)
-    closed=cv.morphologyEx(padded,cv.MORPH_CLOSE,kernel)
-    closed |= padded
-    closed=cv.dilate(closed,cv.getStructuringElement(cv.MORPH_ELLIPSE,(3,3)))
-    free=np.uint8(closed==0)
-    cv.floodFill(free,None,(0,0),2,flags=4)
-    out=(closed>0)|(free==1)
-    return out[r+2:-(r+2),r+2:-(r+2)]
-
-
-def _text_band_backing(mask,axis,maximum_gap):
-    """Tight row/column strips; bridges never extend below a short line."""
-    # Rows always projected along axis 1; transpose for vertical columns.
-    m=mask if axis==0 else mask.T
-    occupied=m.any(axis=1)
-    indices=np.flatnonzero(occupied)
-    if len(indices)==0:return None
-    cuts=np.flatnonzero(np.diff(indices)>2)+1
-    runs=np.split(indices,cuts)
-    if len(runs)<2:return None
-    strips=[]
-    out=np.zeros_like(m)
-    for run in runs:
-        a,b=int(run[0]),int(run[-1])+1
-        _,xs=np.nonzero(m[a:b])
-        if not len(xs):continue
-        l,u=int(xs.min()),int(xs.max())+1
-        out[a:b,l:u]=True
-        strips.append((a,b,l,u))
-    for (a,b,l,u),(c,d,v,w) in zip(strips,strips[1:]):
-        # Connect the actual facing portions only. In particular, the lower
-        # end of a longer vertical column does not paint under its neighbor.
-        x0,x1=max(l,v),min(u,w)
-        if x0<x1 and c-b<=maximum_gap:out[b:c,x0:x1]=True
-    # A candidate must actually connect its lettering, not merely fill a
-    # larger rectangle. Unrelated islands remain separate in the caller.
-    n,_=cv.connectedComponents(np.uint8(out),connectivity=8)
-    if n!=2:return None
-    return out if axis==0 else out.T
-
-
 def connected_text_backing(glyph, permit, radius, *, solid=None):
-    """Connected white underneath real text, never a page/frame rectangle.
+    """Connected white underneath real text, one line at a time.
 
     Strong foreground determines separate lettering clusters. Distant
-    punctuation/ink remains independent; weak matte cannot stretch a fill
-    across the artwork. Compact sound effects use a contour-shaped chamber.
-    For multi-letter text, local row/column spans connect across actual
-    overlapping lines, leaving the area under shorter lines transparent.
+    punctuation/ink remains independent; weak matte cannot stretch a
+    fill across the artwork.  Within a cluster the backing is built
+    per single vertical column (or horizontal row): glyphs connect
+    along their own column, while the gap between columns stays
+    transparent -- never one multi-column slab bridged sideways.
     The original glyph layer is always composed independently.
     """
     cap=validated_white_outline_px(radius)
     if not cap or not glyph.any():return np.zeros(glyph.shape,np.float32)
+    from .roundtrip_sfx_backing import connected_backing, estimate_em
     strong=representative_ink(glyph,solid)
     n,components,stats,_=cv.connectedComponentsWithStats(np.uint8(strong),connectivity=8)
     sizes=[max(int(w),int(h)) for x,y,w,h,area in stats[1:] if area>=12]
     typ=float(np.median(sizes)) if sizes else 8.
-    # Connect normal line spacing, not long arbitrary distances between
+    # Group normal line spacing, not long arbitrary distances between
     # isolated shapes. The cap is a maximum, not a demand to fill that area.
     proximity=max(3,min(12,int(round(.42*typ)),max(4,cap)))
     dil=cv.dilate(np.uint8(strong),cv.getStructuringElement(cv.MORPH_ELLIPSE,
                           (2*proximity+1,2*proximity+1)))>0
     count,groups,group_stats,_=cv.connectedComponentsWithStats(np.uint8(dil),connectivity=8)
     out=np.zeros(glyph.shape,bool)
+    expand=max(2,min(4,cap))
     for k,(gx,gy,gw,gh,_) in enumerate(group_stats[1:],1):
         win=np.s_[gy:gy+gh,gx:gx+gw]
         group=groups[win]==k
@@ -397,20 +349,8 @@ def connected_text_backing(glyph, permit, radius, *, solid=None):
         near=cv.dilate(np.uint8(reliable),cv.getStructuringElement(cv.MORPH_ELLIPSE,(5,5)))>0
         ink=glyph[win]&group&near
         ink|=reliable
-        yy,xx=np.nonzero(ink);x,y,u,v=int(xx.min()),int(yy.min()),int(xx.max())+1,int(yy.max())+1
-        sub=np.s_[y:v,x:u];m=ink[sub];ids=np.unique(components[win][reliable]);ids=ids[ids>0]
-        largest=max((max(int(stats[j,2]),int(stats[j,3])) for j in ids),default=max(m.shape))
-        # A single complex ideograph or an outlined SFX must follow actual
-        # contours, not its rectangular envelope. Multiple letters can form
-        # a continuous local block through proven neighboring text bands.
-        compact=len(ids)<=1 or max(m.shape)<=1.35*largest
-        candidates=[] if compact else [q for q in (
-            _text_band_backing(m,0,2*proximity),_text_band_backing(m,1,2*proximity)) if q is not None]
-        if candidates:
-            backing=min(candidates,key=lambda q:int(q.sum()))
-        else:
-            backing=_tight_text_chamber(m,max(2,min(4,cap)))
-        out[win][sub]|=backing
+        out[win]|=connected_backing(ink,None,None,
+                                    em=estimate_em(reliable),expand=expand)
     return (out&permit).astype(np.float32)
 
 

@@ -47,8 +47,8 @@ def _inputs(root, source, output):
     if output == source:
         raise ValueError('不能修改原图。')
     candidates = {
-        service.workspace_path(root, Path('03_回贴成品')/f'{source.stem}.png'): False,
-        service.workspace_path(root, Path('03_回贴成品')/f'{source.stem}-直接回贴.png'): True,
+        service.workspace_path(root, Path('03_回贴成品')/f'{source.stem}.png'): None,
+        service.workspace_path(root, Path('03_回贴成品')/f'{source.stem}-直接回贴.png'): True,  # legacy
     }
     if output not in candidates:
         raise ValueError('只能恢复当前页已回贴的结果图。')
@@ -59,6 +59,7 @@ def _inputs(root, source, output):
     # accepted as the same version.
     receipt_hash, record_hash = service.sha(receipt_path), service.sha(record_path)
     receipt, record = _document(receipt_path), _document(record_path)
+    if direct is None:direct=bool(receipt.get('skipped_region_checks'))
     key = 'direct_output' if direct else 'output'
     ref = record.get(f'{key}_rel')
     source_hash, digest = receipt.get('source_sha256'), receipt.get('output_sha256')

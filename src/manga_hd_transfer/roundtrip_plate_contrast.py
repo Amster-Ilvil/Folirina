@@ -20,7 +20,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 from .roundtrip_dark_white import render as dark_render
-from .roundtrip_lettering_defaults import opaque_white_faces
+from .roundtrip_lettering_defaults import _is_uniform_strip_chamber, opaque_white_faces
 
 
 def _gray(plate):
@@ -148,7 +148,7 @@ def _adaptive_white_ramp(gray, ink_mask, face_mask):
     return lo, max(lo + 16.0, hi)
 
 
-def _inner_stroke_cores(part, alpha, gray, permit):
+def _inner_stroke_cores(part, alpha, gray, permit, face=None):
     """White cores of strokes nested inside a cavity, not the cavity itself.
 
     A hollow counter is bright on the white donor because the paper shows
@@ -177,6 +177,15 @@ def _inner_stroke_cores(part, alpha, gray, permit):
         wrapped = float(np.mean((alpha[ring] >= .35) & (gray[ring] <= 110)))
         if wrapped < .45:
             continue
+        # A background pocket sealed between neighbouring glyphs is
+        # also a bright hole wrapped by dark keylines.  Only a chamber
+        # already verified as face, or a uniform strip sharing a thin
+        # divider wall with a verified face, is a nested stroke core;
+        # pockets sit a full keyline away from every face.
+        if face is not None and np.any(face):
+            overlap = float(np.count_nonzero(component & face)) / float(area)
+            if overlap < .5 and not _is_uniform_strip_chamber(component, face):
+                continue
         cores |= component & permit
     return cores
 
@@ -200,7 +209,7 @@ def _reinforce_hollow(sty, color, face, part, permit, alpha, donor, raw_rgb=None
     # own brightness, so antialias pixels are not snapped to opaque white.
     wall = (part | near) & (alpha >= .40) & (gray <= lo)
     body = chamber & reach & permit & ~wall & (gray > lo)
-    cores = _inner_stroke_cores(part, alpha, gray, permit)
+    cores = _inner_stroke_cores(part, alpha, gray, permit, face)
     if cores.any():
         band = cv.dilate(np.uint8(cores), np.ones((3, 3), np.uint8)) > 0
         holes = _enclosed_holes(part, alpha)
@@ -246,12 +255,25 @@ def _reinforce_hollow(sty, color, face, part, permit, alpha, donor, raw_rgb=None
     return filled
 
 
-def _enclosed_bright_cavity(part, alpha, gray):
+def _enclosed_bright_cavity(part, alpha, gray, face=None):
     """True when a component encloses a bright white stroke core (e.g. '一')."""
     holes = _enclosed_holes(part, alpha)
     if not holes.any():
         return None
     bright = holes & (gray >= 180)
+    if face is not None and np.any(face) and bright.any():
+        # Drop background pockets sealed between glyphs: keep only
+        # verified face chambers and uniform strips sharing a thin
+        # divider wall with one.
+        count, labels, stats, _ = cv.connectedComponentsWithStats(
+            np.uint8(bright), connectivity=8)
+        kept = np.zeros_like(bright)
+        for index, area in enumerate(stats[1:, cv.CC_STAT_AREA], 1):
+            component = labels == index
+            overlap = float(np.count_nonzero(component & face)) / max(1, int(area))
+            if overlap >= .5 or _is_uniform_strip_chamber(component, face):
+                kept |= component
+        bright = kept
     if int(bright.sum()) < 6:
         return None
     ink = int((part & (alpha >= .40)).sum())
@@ -497,7 +519,7 @@ def restyle_dark_plate(donor, raw_alpha, raw_rgb, plate, permit, sty, color, fac
         # (such as '一') encloses a bright white cavity. Reinforce that cavity
         # as white face instead of inverting it with dark_render.
         if layer_is_hollow:
-            cavity = _enclosed_bright_cavity(part, alpha, gray)
+            cavity = _enclosed_bright_cavity(part, alpha, gray, gated_face)
             if cavity is not None:
                 filled += _reinforce_hollow(sty, color, gated_face | cavity, part, permit, alpha, donor, raw_rgb=raw_rgb, protect=face)
                 hollow_ids.add(index)
