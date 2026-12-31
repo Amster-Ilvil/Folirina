@@ -478,9 +478,9 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             # A detector aperture does not decide its visual style. The
             # compact-stroke and paper guards reject frame art and matte.
             rim_region={'export_kind':'tight_reviewed','_unassigned_style':True}
-        automatic_candidate = bool(requested_width is None and rim_region is not None
-                                   and rim_region.get('export_kind') in ('tight_sfx','tight_text','tight_reviewed')
-                                   and 'outline' not in palette and palette.get('sides','auto')=='auto')
+        # No automatic white edge in repaste: rim/backing/halo only from
+        # an explicit width, palette or manual backing switch.
+        automatic_candidate = False
         auto_rim = 0
         rim_seed = None
         # Unassigned translated ink is also a real layer. Apply the same
@@ -548,12 +548,17 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
                                           rim_region.get('export_kind') if rim_region else None)
                 auto_rim=radius
         backing_face=complete_face if complete_face is not None else np.zeros_like(owned)
+        # A manual backing switch is an explicit repair instruction:
+        # it must work on any selected frame (bubble outline, reviewed
+        # or tight), not only on tight detector regions.  Automatic
+        # backing keeps the region gate so bubbles are not slabbed.
+        manual_backing=(edit.get('connected_backing') is True
+                        or edit.get('sfx_backing') is True)
         backing_ok=(backing_enabled(edit) and not dark_white and donor.shape[2]==3
-                    and (mode in ('auto','white','solid_white')
-                         or edit.get('sfx_backing') is True
-                         or edit.get('connected_backing') is True)
-                    and (region is None or (region.get('export_kind') in ('tight_sfx','tight_text')
-                                            and not region.get('export_outline'))))
+                    and (mode in ('auto','white','solid_white') or manual_backing)
+                    and (manual_backing or region is None
+                         or (region.get('export_kind') in ('tight_sfx','tight_text')
+                             and not region.get('export_outline'))))
         if backing_ok:
             permit_page=(~structural)&((core_owners==0)|(core_owners==index)|
                          ((core_owners==allocation[UNASSIGNED])&(source_alpha<.14)))
@@ -569,10 +574,11 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
                 if not backing_page.any():
                     backing_page=None; backing_ink_page=None
             else:
-                # Per-cluster evidence: hollow face, source keyline
-                # silhouette, or dark lettering on a dark plate gets
-                # one connected white backing; solid/coloured
-                # neighbours on light paper keep the thin rim only.
+                # Per-cluster evidence: hollow face or source keyline
+                # silhouette gets connected backing per single column;
+                # solid
+                # lettering (even on a dark plate) keeps the per-glyph
+                # thin rim only, never an inter-glyph white slab.
                 expand=edit.get('connected_backing_px')
                 backing_page,backing_ink_page=clustered_connected_backing(
                     ink_page,backing_face,base,permit_page,
@@ -931,10 +937,13 @@ def prepare(base, donor, regions, reviews, *, source=None, reused_pixels=0, prio
             halo_ink=(complete_face[local]&backing_local
                       if complete_face is not None else ink_page[local])
             if not halo_ink.any():halo_ink=ink_page[local]
-            halo_radius=radius if requested_width is not None else auto_outline_width(
-                halo_ink,base[local],region.get('export_kind') if region else None)
+            halo_radius=radius if requested_width is not None else 0
             if halo_radius:
-                band=glyph_white_outline(backing_local,~blocked,halo_radius)
+                from .roundtrip_sfx_backing import backing_halo_territory
+                band=glyph_white_outline(
+                    backing_local,
+                    ~blocked & backing_halo_territory(backing_local),
+                    halo_radius)
                 if band.any():
                     # Rim only where the plate is actually dark; fade it
                     # out over light paper/frills instead of a white slab.

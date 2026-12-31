@@ -166,6 +166,60 @@ def matching_container_local(contour, containers):
     return matching_container(contour, containers)
 
 
+def _is_uniform_strip_chamber(mask, accepted=None):
+    """True for a stroke chamber cut by a divider, False for a pocket.
+
+    A genuine narrow face chamber is the slice of a glyph stroke between
+    two roughly parallel walls (a keyline and a divider, or two
+    dividers), so its width along its long axis is near-constant, and
+    it shares that thin divider wall with an already accepted face
+    chamber of the same glyph.  The background pocket enclosed where
+    neighbouring glyph outlines touch is a wedge tapering to where the
+    outlines meet, and it sits *outside* both glyphs: the nearest
+    accepted face is a full keyline thickness away across the whole
+    shared border.  Brightness cannot separate the two on a white
+    donor sheet -- both are paper-white -- but width-profile
+    consistency (the SWT stroke-width witness) plus the shared-wall
+    distance can.  Conservative by design: this only gates a rescue
+    path, so a rejected chamber simply keeps the verdict of the main
+    per-chamber gates.
+    """
+    ys,xs=np.nonzero(mask)
+    if len(xs)<12:
+        return False
+    pts=np.column_stack([xs,ys]).astype(np.float64)
+    pts-=pts.mean(axis=0)
+    cov=np.cov(pts.T)
+    vals,vecs=np.linalg.eigh(cov)
+    long_axis=vecs[:,int(np.argmax(vals))]
+    proj=pts@long_axis
+    span=float(proj.max()-proj.min())
+    if span<6:
+        return False
+    # Width profile: pixel count per unit bin along the long axis.
+    bins=np.arange(proj.min(),proj.max()+1.0,1.0)
+    profile,_=np.histogram(proj,bins=bins)
+    profile=profile[profile>0].astype(np.float64)
+    if len(profile)<5:
+        return False
+    if profile.mean()<=0:
+        return False
+    # Elongation from the profile itself: length over mean width.
+    if len(profile)/profile.mean()<1.7:
+        return False
+    if float(profile.std()/profile.mean())>.30:
+        return False
+    if accepted is not None and np.any(accepted):
+        # Shared-wall witness: a quarter of the chamber rim must lie
+        # within a divider thickness of an accepted face.  A pocket
+        # outside the glyphs is a full keyline away everywhere.
+        dist=cv.distanceTransform(np.uint8(~accepted),cv.DIST_L2,5)
+        rim=mask&~(cv.erode(np.uint8(mask),np.ones((3,3),np.uint8))>0)
+        if rim.any() and float(np.quantile(dist[rim],.25))>.45*profile.mean()+1.:
+            return False
+    return True
+
+
 def opaque_white_faces(donor, blocked=None, *, containers=(), return_groups=False):
     """Recover the white face of outlined glyphs from the donor, not the plate.
 
@@ -193,6 +247,7 @@ def opaque_white_faces(donor, blocked=None, *, containers=(), return_groups=Fals
     h,w=gray.shape
     budget=max(300_000,4*h*w)
     accepted_foreground=set()
+    accepted_outers=set()
     ambiguous_paper=set()
     for i,outer in enumerate(contours):
         if tree[i,2]<0:continue
@@ -357,6 +412,60 @@ def opaque_white_faces(donor, blocked=None, *, containers=(), return_groups=Fals
                 inside &= ~counter
             result[roi]|=inside
             if groups is not None:groups[roi][inside]=i+1
+            accepted_foreground.add(int(candidate))
+            accepted_outers.add(int(i))
+    # Complete narrow face chambers of an already verified hollow glyph.
+    # Dense radicals (e.g. the right side of a white-faced glyph) split
+    # the face into thin horizontal/vertical chambers; the per-chamber
+    # wall/area gates above reject the narrowest ones, leaving grey
+    # transparent strips inside an otherwise white glyph.  A bright
+    # neutral chamber enclosed by the SAME outer keyline that already
+    # contributed accepted face is part of that face, whatever its
+    # width -- the same contour-nesting witness, applied per glyph.
+    # Chambers of outers with no accepted face (solid counters, paper)
+    # are never touched.  Nesting alone is not enough, though: where
+    # neighbouring glyph outlines touch, the background pocket between
+    # them is enclosed by the same outer keyline and is just as bright
+    # on the donor sheet.  Only a uniform-width strip chamber (a stroke
+    # slice between parallel walls) is completed; wedge-shaped pockets
+    # and counters stay transparent so the plate shows through.
+    for i,outer in enumerate(contours):
+        if i not in accepted_outers or tree[i,2]<0:
+            continue
+        x,y,bw,bh=cv.boundingRect(outer)
+        area=cv.contourArea(outer)
+        if area<40:
+            continue
+        roi=np.s_[y:y+bh,x:x+bw];shift=(-x,-y)
+        j=int(tree[i,2])
+        while j>=0:
+            candidate=j;j=int(tree[j,0])
+            if candidate in accepted_foreground:
+                continue
+            a=cv.contourArea(contours[candidate])
+            if a<3 or a>.30*area:
+                continue
+            if matching_container(contours[candidate],containers):
+                continue
+            inside=cv.drawContours(np.zeros((bh,bw),np.uint8),contours,candidate,1,cv.FILLED,offset=shift)>0
+            bright=inside&(gray[roi]>=185)&neutral[roi]
+            if bright.sum()<max(3,.55*a):
+                continue
+            if np.count_nonzero(bright&result[roi])>=.80*bright.sum():
+                continue
+            if not _is_uniform_strip_chamber(inside,result[roi]):
+                continue
+            # Keep real counters/dividers inside the chamber open.
+            child=tree[candidate,2]
+            while child>=0:
+                if cv.contourArea(contours[child])>=1:
+                    counter=cv.drawContours(np.zeros((bh,bw),np.uint8),contours,child,1,cv.FILLED,offset=shift)>0
+                    counter=cv.dilate(np.uint8(counter),np.ones((3,3),np.uint8))>0
+                    inside&=~counter
+                child=int(tree[child,0])
+            add=inside&(gray[roi]>=160)&neutral[roi]
+            result[roi]|=add
+            if groups is not None:groups[roi][add]=i+1
             accepted_foreground.add(int(candidate))
     # An independent rounded stroke can have a thick keyline relative to
     # its short dimension. It resembles a filled glyph counter in isolation.

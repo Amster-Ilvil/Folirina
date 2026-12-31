@@ -23,7 +23,7 @@ VERSION = 1
 
 
 def output_path(root, source):
-    return service.workspace_path(root, Path('03_回贴成品') / f'{Path(source).stem}-直接回贴.png')
+    return service.workspace_path(root, Path('03_回贴成品') / f'{Path(source).stem}.png')
 
 
 def _digest(path):

@@ -9,10 +9,11 @@ This module supplies the missing generic pieces, shared by the full-sheet,
 direct-white and layered roundtrip paths:
 
 * :func:`silhouette_backing` -- glyph silhouette = ink + verified white
-  face, closed with an elliptical kernel whose radius scales with the
-  glyph size (em), holes filled.  Closing bridges the open negative
-  space between neighbouring strokes of one glyph without expanding the
-  outer envelope the way a plain dilation (or a rectangle) would.
+  face, built per single text line (one vertical column / horizontal
+  row): anisotropic closing long along the line bridges successive
+  glyphs within the column, holes filled, and a transparent gutter is
+  enforced between neighbouring columns so backing never bridges
+  sideways into a multi-column slab.
 * :func:`residual_sfx_clear` -- old outlined SFX still present on the
   clean plate inside the detector box (closed dark loops with a bright
   chamber and bright halo ring, compact, not touching the search border)
@@ -50,13 +51,22 @@ import numpy as np
 
 
 def backing_enabled(edit=None):
-    if edit is not None and edit.get("sfx_backing") is False:
-        return False
-    return os.environ.get("FOLIRINA_SFX_BACKING", "1").strip() not in ("0", "false", "False")
+    """Silhouette/connected backing only on explicit user request.
+
+    Automatic white backing is disabled for extraction/repaste (it read
+    as an unwanted white halo around already white-faced glyphs); the
+    manual connected-backing / SFX-backing switches still enable it.
+    """
+    if edit is not None and (edit.get("sfx_backing") is True
+                             or edit.get("connected_backing") is True):
+        return True
+    return False
 
 
 def auto_outline_enabled():
-    return os.environ.get("FOLIRINA_AUTO_WHITE_OUTLINE", "1").strip() not in ("0", "false", "False")
+    # Automatic white rim disabled for extraction/repaste; explicit
+    # white_outline_px widths are resolved by the callers, not here.
+    return False
 
 
 def estimate_em(ink, region_box=None):
@@ -68,9 +78,10 @@ def estimate_em(ink, region_box=None):
     The ink may be a whole unassigned sheet layer holding several
     captions far apart; the layer bounding box is then page-sized and
     must not be mistaken for one glyph.  Estimate from the connected
-    components instead: the area-weighted upper quartile of component
-    extents tracks the full glyphs while ignoring radicals, dots and
-    speckle.  A single elongated cluster (one column/row) keeps the
+    components instead: the area-weighted median of component extents
+    tracks the full glyphs while ignoring radicals, dots, speckle and
+    one large keyline outline wrapping a whole column/block (whose
+    extent is the block, not a glyph).  A single elongated cluster (one column/row) keeps the
     extent rule.
     """
     ink = np.asarray(ink, bool)
@@ -86,7 +97,7 @@ def estimate_em(ink, region_box=None):
             acc = 0
             for extent, area in comps:
                 acc += area
-                if acc >= 0.75 * sum(a for _e, a in comps):
+                if acc >= 0.60 * sum(a for _e, a in comps):
                     return float(extent)
         ys, xs = np.nonzero(ink)
         w = int(xs.max() - xs.min() + 1)
@@ -150,6 +161,274 @@ def _fill_holes(mask):
     return mask | (ext[1:-1, 1:-1] == 1)
 
 
+def _component_lines(body, em, vertical):
+    """Group glyph components into single text lines (columns or rows).
+
+    Components join a line only when they are aligned on the cross axis
+    (a vertical column shares x, a horizontal row shares y) and are
+    neighbours along the line.  Adjacent columns/rows therefore never
+    join, however close they sit: connected backing is one column
+    standing on its own, never a multi-column slab bridged sideways.
+    This mirrors how lettering tools keep vertical columns / horizontal
+    lines as separate runs (BallonsTranslator vertical layout, Koharu
+    column-wise typesetting) instead of treating a caption as one blob.
+    Returns a list of component-index lists.
+    """
+    count, _labels, stats, cent = cv.connectedComponentsWithStats(
+        body.astype(np.uint8), connectivity=8)
+    if count <= 1:
+        return [], stats, cent
+    total = int(body.sum())
+    major = [i for i in range(1, count)
+             if stats[i, 4] >= max(10, 0.004 * total)]
+    if not major:
+        major = list(range(1, count))
+    parent = {i: i for i in major}
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for pos, i in enumerate(major):
+        xi, yi, wi, hi, _ai = (int(t) for t in stats[i])
+        for j in major[pos + 1:]:
+            xj, yj, wj, hj, _aj = (int(t) for t in stats[j])
+            gap_x = max(xj - (xi + wi), xi - (xj + wj), 0)
+            gap_y = max(yj - (yi + hi), yi - (yj + hj), 0)
+            if vertical:
+                aligned = (abs(cent[i][0] - cent[j][0]) <= 0.55 * em
+                           or min(xi + wi, xj + wj) - max(xi, xj)
+                           >= 0.35 * min(wi, wj))
+                neighbour = gap_y <= 1.30 * em
+            else:
+                aligned = (abs(cent[i][1] - cent[j][1]) <= 0.55 * em
+                           or min(yi + hi, yj + hj) - max(yi, yj)
+                           >= 0.35 * min(hi, hj))
+                neighbour = gap_x <= 1.30 * em
+            if aligned and neighbour:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[rj] = ri
+    groups = {}
+    for i in major:
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values()), stats, cent
+
+
+def _projection_split(body, em, vertical):
+    """Split touching columns/rows at a clear projection valley.
+
+    A source keyline can wrap several columns in one connected outline,
+    so component grouping sees a single blob.  The ink projection still
+    dips to (near) zero between columns while each column stays dense;
+    split there.  Only tall/wide multi-line blocks qualify, so a single
+    wide SFX glyph is never sliced through its own strokes.
+    """
+    ys, xs = np.nonzero(body)
+    if not len(xs):
+        return None
+    width = int(xs.max() - xs.min() + 1)
+    height = int(ys.max() - ys.min() + 1)
+    along, cross = (height, width) if vertical else (width, height)
+    if along < 1.9 * em or cross < 1.9 * em:
+        return None
+    profile = body.sum(axis=0 if vertical else 1).astype(np.float32)
+    occupied = profile[profile > 0]
+    if not len(occupied):
+        return None
+    threshold = max(2.0, 0.06 * float(np.percentile(occupied, 90)))
+    above = profile > threshold
+    runs = []
+    start = None
+    for idx, flag in enumerate(above):
+        if flag and start is None:
+            start = idx
+        elif not flag and start is not None:
+            runs.append([start, idx])
+            start = None
+    if start is not None:
+        runs.append([start, len(above)])
+    merged = []
+    for run in runs:
+        if merged and run[0] - merged[-1][1] <= 2:
+            merged[-1][1] = run[1]
+        else:
+            merged.append(list(run))
+    bands = [r for r in merged if 0.45 * em <= r[1] - r[0] <= 1.75 * em]
+    # Narrow runs are the keyline's own side walls / stray strokes;
+    # the wide runs are the columns.  Reject only when a wide run is
+    # itself multi-column wide or narrow runs carry real text width.
+    narrow = [r for r in merged if r not in bands]
+    if (len(bands) < 2
+            or any(r[1] - r[0] > 1.75 * em for r in merged)
+            or sum(r[1] - r[0] for r in narrow) > 0.6 * em):
+        return None
+    cuts = [(bands[k][1] + bands[k + 1][0]) // 2
+            for k in range(len(bands) - 1)]
+    if any(bands[k + 1][0] - bands[k][1] < 2 for k in range(len(bands) - 1)):
+        return None
+    lines = []
+    edges = [0, *cuts, body.shape[1] if vertical else body.shape[0]]
+    for lo, hi in zip(edges, edges[1:]):
+        line = np.zeros_like(body)
+        if vertical:
+            line[:, lo:hi] = body[:, lo:hi]
+        else:
+            line[lo:hi, :] = body[lo:hi, :]
+        if int(line.sum()) >= max(40, 0.08 * int(body.sum())):
+            lines.append(line)
+    return lines if len(lines) >= 2 else None
+
+
+def _line_masks(body, em):
+    """Single-line masks for one text cluster plus its orientation.
+
+    Vertical columns and horizontal rows are both tried; the reading
+    whose lines are more elongated (tall narrow columns vs wide short
+    rows) wins, ties preferring vertical CJK columns.  Each returned
+    mask is exactly one column/row -- backing built from these can
+    bridge glyphs along the line but never sideways into the next one.
+    """
+    body = np.asarray(body, bool)
+    if not body.any():
+        return [], True
+    count, labels = cv.connectedComponents(body.astype(np.uint8), connectivity=8)
+    candidates = []
+    for vertical in (True, False):
+        groups, stats, cent = _component_lines(body, em, vertical)
+        if not groups:
+            continue
+        score = 0.0
+        lines = []
+        major = set()
+        for group in groups:
+            line = np.isin(labels, group)
+            lines.append(line)
+            major.update(group)
+            ys, xs = np.nonzero(line)
+            w = int(xs.max() - xs.min() + 1)
+            h = int(ys.max() - ys.min() + 1)
+            along, cross = (h, w) if vertical else (w, h)
+            score += int(line.sum()) * np.log(
+                max(1.0, along / max(cross, 0.7 * em)))
+        # Speckle / punctuation fragments join their nearest line rather
+        # than founding a line of their own.
+        tiny = [i for i in range(1, count) if i not in major]
+        if tiny and lines:
+            dists = [cv.distanceTransform(np.uint8(~line), cv.DIST_L2, 5)
+                     for line in lines]
+            for i in tiny:
+                comp = labels == i
+                if not comp.any():
+                    continue
+                best = min(range(len(lines)),
+                           key=lambda k: float(np.min(dists[k][comp])))
+                lines[best] |= comp
+        candidates.append((score, vertical, lines))
+    if not candidates:
+        return [body], True
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    score, vertical, lines = candidates[0]
+    # Prefer vertical on a near tie (CJK manga columns), but only when
+    # the vertical reading is genuinely competitive.
+    for other_score, other_vertical, other_lines in candidates[1:]:
+        if other_vertical and other_score >= 0.9 * score:
+            score, vertical, lines = other_score, True, other_lines
+    # Touching columns (one keyline around several columns) group as a
+    # single blob; a projection valley still separates them.
+    if len(lines) == 1:
+        for try_vertical in (vertical, not vertical):
+            split = _projection_split(body, em, try_vertical)
+            if split:
+                return split, try_vertical
+    return lines, vertical
+
+
+def _line_territories(lines):
+    """Per-line territory with a transparent gutter between lines.
+
+    A backing pixel must be clearly nearer its own column/row than any
+    neighbouring one, so even a generous expansion cannot merge two
+    columns into one white sheet; the inter-column gap keeps showing
+    the plate.  Glyph pixels themselves (distance 0) always belong.
+    """
+    if len(lines) <= 1:
+        return [np.ones(lines[0].shape, bool)] if lines else []
+    dists = np.stack([
+        cv.distanceTransform(np.uint8(~line), cv.DIST_L2, cv.DIST_MASK_PRECISE)
+        for line in lines])
+    nearest = np.argmin(dists, axis=0)
+    ordered = np.sort(dists, axis=0)
+    territories = []
+    for i in range(len(lines)):
+        own = dists[i]
+        other = np.where(nearest == i, ordered[1], ordered[0])
+        territories.append((nearest == i) & ((own == 0) | (other - own >= 2.0)))
+    return territories
+
+
+def _silhouette_from_lines(body, lines, vertical, em, close_factor):
+    """Backing silhouette per single line, anisotropic closing.
+
+    The closing kernel is long along the line (bridging the gaps
+    between successive glyphs in the column/row) and short across it,
+    so it cannot reach sideways into the next column.  Compact groups
+    (one glyph / SFX) keep the plain elliptical closing.
+    """
+    territories = _line_territories(lines)
+    out = np.zeros_like(body)
+    cross_r = int(max(2, min(10, round(close_factor * em))))
+    along_r = int(max(cross_r, min(16, round(0.24 * em))))
+    for line, territory in zip(lines, territories):
+        if not line.any():
+            continue
+        ys, xs = np.nonzero(line)
+        along_extent = (int(ys.max() - ys.min() + 1) if vertical
+                        else int(xs.max() - xs.min() + 1))
+        body_n = int(line.sum())
+        candidate = _fill_holes(line)
+        cr, ar = cross_r, along_r
+        while True:
+            if along_extent < 1.5 * em:
+                kernel = cv.getStructuringElement(
+                    cv.MORPH_ELLIPSE, (2 * cr + 1, 2 * cr + 1))
+            elif vertical:
+                kernel = cv.getStructuringElement(
+                    cv.MORPH_ELLIPSE, (2 * cr + 1, 2 * ar + 1))
+            else:
+                kernel = cv.getStructuringElement(
+                    cv.MORPH_ELLIPSE, (2 * ar + 1, 2 * cr + 1))
+            closed = cv.morphologyEx(
+                line.astype(np.uint8), cv.MORPH_CLOSE, kernel) > 0
+            trial = _fill_holes(closed)
+            # Closing must not invent territory far from the glyph body,
+            # and never territory belonging to a neighbouring line.
+            reach = cv.dilate(line.astype(np.uint8), kernel) > 0
+            trial &= reach & territory
+            trial |= line
+            if int(trial.sum()) <= 2.6 * body_n or (cr <= 2 and ar <= 4):
+                candidate = trial
+                break
+            cr = max(2, cr - 2)
+            ar = max(4, ar - 4)
+        out |= candidate
+    return out
+
+
+def _window_of(mask, margin=28):
+    """Bounding window of a mask plus margin (page masks stay cheap)."""
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return np.s_[0:0, 0:0]
+    y0 = max(0, int(ys.min()) - margin)
+    y1 = min(mask.shape[0], int(ys.max()) + margin + 1)
+    x0 = max(0, int(xs.min()) - margin)
+    x1 = min(mask.shape[1], int(xs.max()) + margin + 1)
+    return np.s_[y0:y1, x0:x1]
+
+
 def hollow_evidence(ink, face):
     """True when a verified white face proves outlined/hollow lettering.
 
@@ -165,33 +444,33 @@ def silhouette_backing(ink, face, permit=None, *, em=None, close_factor=0.16):
     """Opaque backing silhouette for outlined lettering (bool mask).
 
     ``ink`` is the accepted glyph ink, ``face`` its verified enclosed
-    white chambers.  The union is closed with an elliptical kernel of
-    radius ~0.16 em (bridging open negative space between strokes of
-    the same glyph) and hole-filled.  If that would balloon into a slab
-    (area > 2.6x the glyph body) the radius shrinks until it does not.
-    The result never extends beyond a dilation of the glyph body by the
-    closing radius, and is intersected with ``permit`` when given.
+    white chambers.  Backing is built per single text line: each
+    vertical column (or horizontal row) gets its own silhouette,
+    closed along the line so successive glyphs connect, while the
+    gap between columns/rows stays transparent -- a multi-column
+    caption never becomes one sideways-bridged white slab.  If a
+    line's silhouette would balloon (area > 2.6x its glyph body) the
+    closing shrinks until it does not.  Intersected with ``permit``
+    when given.
     """
     ink = np.asarray(ink, bool)
     body = ink if face is None else (ink | np.asarray(face, bool))
     if not body.any():
         return np.zeros_like(body)
-    if em is None:
-        em = estimate_em(ink)
-    radius = int(max(2, min(10, round(close_factor * em))))
-    body_n = int(body.sum())
-    silhouette = _fill_holes(body)
-    while radius >= 2:
-        kernel = cv.getStructuringElement(cv.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
-        closed = cv.morphologyEx(body.astype(np.uint8), cv.MORPH_CLOSE, kernel) > 0
-        candidate = _fill_holes(closed)
-        # Closing must not invent territory far from the glyph body.
-        reach = cv.dilate(body.astype(np.uint8), kernel) > 0
-        candidate &= reach
-        if int(candidate.sum()) <= 2.6 * body_n or radius == 2:
-            silhouette = candidate
-            break
-        radius -= 2
+    silhouette = np.zeros_like(body)
+    count, labels = text_clusters(ink, face)
+    for i in range(1, count):
+        cluster = labels == i
+        cluster_body = body & cluster
+        if not cluster_body.any():
+            continue
+        cluster_ink = ink & cluster
+        cluster_em = estimate_em(cluster_ink) if cluster_ink.any() else (
+            em if em is not None else estimate_em(ink))
+        win = _window_of(cluster_body)
+        lines, vertical = _line_masks(cluster_body[win], cluster_em)
+        silhouette[win] |= _silhouette_from_lines(
+            cluster_body[win], lines, vertical, cluster_em, close_factor)
     if permit is not None:
         silhouette &= np.asarray(permit, bool)
     return silhouette
@@ -251,9 +530,8 @@ def clustered_silhouette_backing(ink, face, permit=None):
         if cluster_face.any():
             em = min(em, estimate_em(cluster_face) * 1.25)
         # Verified face chambers are already opaque; closing only has
-        # to seal small keyline gaps.  The full SFX radius bridges the
-        # gap between neighbouring columns and paints a white wedge
-        # over the artwork between them.
+        # to seal small keyline gaps along each single column.  The
+        # per-line silhouette never bridges sideways between columns.
         backing |= silhouette_backing(
             cluster_ink, cluster_face,
             None if permit is None else np.asarray(permit, bool) & cluster,
@@ -348,48 +626,107 @@ def keyline_silhouettes(ink, donor_rgb=None):
 
 def connected_backing(ink, face=None, permit=None, *, em=None, expand=None,
                       donor_rgb=None):
-    """One connected white silhouette behind a text cluster.
+    """Connected white backing, one silhouette per single text line.
 
-    Geometry follows the reference lettering style: the backing hugs
-    the glyph column/row outline with rounded joins, bridges the
-    inter-glyph and inter-column gaps, and covers plate screentone and
-    line art inside it -- neither a per-glyph rim ring nor a rectangle.
-    A source keyline silhouette is authoritative when present;
-    otherwise the ink+face body is closed at ~0.16 em (bridging glyph
-    gaps) and expanded by the rim margin.
+    Geometry follows the reference lettering style: each vertical
+    column (or horizontal row) stands alone -- its backing hugs the
+    column outline with rounded joins and bridges the gaps between
+    successive glyphs *within* the column, covering plate screentone
+    and line art inside it.  It never bridges sideways: the gap
+    between columns/rows stays transparent and shows the plate, so a
+    four-column caption gets four separate column backings, not one
+    multi-column slab.  A source keyline silhouette is authoritative
+    when present (still cut per column); otherwise the ink+face body
+    is closed along the line and expanded by the rim margin, with a
+    transparent gutter enforced between neighbouring lines.
     """
     ink = np.asarray(ink, bool)
     if not ink.any():
         return np.zeros_like(ink)
-    if em is None:
-        em = estimate_em(ink)
-    if expand is None:
-        expand = int(max(2, min(4, round(0.05 * float(em)))))
-    expand = int(max(0, min(16, expand)))
-    body = keyline_silhouettes(ink, donor_rgb)
-    if not body.any() or int((body & ink).sum()) < 0.5 * int(ink.sum()):
-        body = silhouette_backing(ink, face, None, em=em, close_factor=0.16)
-    if expand:
-        kernel = cv.getStructuringElement(
-            cv.MORPH_ELLIPSE, (2 * expand + 1, 2 * expand + 1))
-        body = cv.dilate(body.astype(np.uint8), kernel) > 0
-        body = _fill_holes(body)
+    face = np.zeros_like(ink) if face is None else np.asarray(face, bool)
+    body_all = ink | face
+    out = np.zeros_like(ink)
+    count, labels = text_clusters(ink, face)
+    for i in range(1, count):
+        cluster = labels == i
+        cluster_ink = ink & cluster
+        if not cluster_ink.any():
+            continue
+        cluster_body = body_all & cluster
+        cluster_em = em if em is not None else estimate_em(cluster_ink)
+        cluster_expand = expand
+        if cluster_expand is None:
+            # Match the reference lettering: a thick per-glyph white
+            # stroke (~0.09 em, the thick preset) whose rims meet
+            # along the column, not a thin 0.05 em halo.
+            cluster_expand = outline_preset_width(cluster_em, "thick")
+        cluster_expand = int(max(0, min(16, cluster_expand)))
+        win = _window_of(cluster_body, margin=28 + cluster_expand)
+        cluster_ink = cluster_ink[win]
+        cluster_body = cluster_body[win]
+        lines, vertical = _line_masks(cluster_body, cluster_em)
+        territories = _line_territories(lines)
+        keyline = keyline_silhouettes(
+            cluster_ink, None if donor_rgb is None else np.asarray(donor_rgb)[win])
+        use_keyline = (keyline.any()
+                       and int((keyline & cluster_ink).sum())
+                       >= 0.5 * int(cluster_ink.sum()))
+        if use_keyline:
+            bases = [keyline & territory for territory in territories]
+        else:
+            silhouette = _silhouette_from_lines(
+                cluster_body, lines, vertical, cluster_em, 0.10)
+            bases = [silhouette & territory for territory in territories]
+        for line, territory, base in zip(lines, territories, bases):
+            backing = base | line
+            if cluster_expand:
+                kernel = cv.getStructuringElement(
+                    cv.MORPH_ELLIPSE,
+                    (2 * cluster_expand + 1, 2 * cluster_expand + 1))
+                backing = cv.dilate(backing.astype(np.uint8), kernel) > 0
+                backing = _fill_holes(backing) & territory
+                backing |= line
+            out[win] |= backing
     if permit is not None:
-        body &= np.asarray(permit, bool)
-    return body
+        out &= np.asarray(permit, bool)
+    return out
+
+
+def backing_halo_territory(backing):
+    """Territory a backing halo may occupy without merging lines.
+
+    The halo rim around per-column backing silhouettes must obey the
+    same transparent gutter as the backing itself; otherwise a wide
+    rim re-bridges the columns the backing kept apart.  Each backing
+    component keeps only pixels clearly nearer it than any neighbour.
+    """
+    backing = np.asarray(backing, bool)
+    count, labels = cv.connectedComponents(backing.astype(np.uint8), connectivity=8)
+    if count <= 2:
+        return np.ones(backing.shape, bool)
+    lines = [labels == i for i in range(1, count)
+             if int((labels == i).sum()) >= 40]
+    if len(lines) <= 1:
+        return np.ones(backing.shape, bool)
+    territory = np.zeros(backing.shape, bool)
+    for item in _line_territories(lines):
+        territory |= item
+    return territory
 
 
 def clustered_connected_backing(ink, face, plate, permit=None, *,
                                 donor_rgb=None, expand=None, force=False):
     """Connected backing decided per text cluster.
 
-    Automatic trigger (any one, per cluster): verified hollow face;
-    a source keyline silhouette wrapping the cluster; or dark lettering
-    on a genuinely dark plate (ring median <= 150) where a thin rim
-    cannot separate it from the artwork.  Ordinary dialogue on a light
-    or mid-tone bubble keeps the thin rim only -- a white slab there
-    reads as a sticker.  ``force`` is the manual repair-tool switch and
-    applies to every cluster in the layer.  Returns
+    Automatic trigger (any one, per cluster): verified hollow face or
+    a source keyline silhouette wrapping the cluster.  A dark plate
+    alone never triggers the slab: solid lettering on dark/busy art
+    gets the per-glyph white rim (the stroke-dilation outline other
+    lettering tools use), so inter-glyph and inter-column negative
+    space stays transparent instead of filling into one white sheet.
+    ``force`` is the manual repair-tool switch and applies to every
+    cluster in the layer -- still one backing per single column/row,
+    never a multi-column slab.  Returns
     ``(backing, backed_ink)`` like :func:`clustered_silhouette_backing`.
     """
     ink = np.asarray(ink, bool)
@@ -408,9 +745,6 @@ def clustered_connected_backing(ink, face, plate, permit=None, *,
         if not trigger and keyline.any():
             covered = int((keyline & cluster_ink).sum())
             trigger = covered >= 0.5 * int(cluster_ink.sum())
-        if not trigger and plate is not None:
-            needs, median, _dark = background_needs_outline(cluster_ink, plate)
-            trigger = bool(needs and median <= 150)
         if not trigger:
             continue
         em = estimate_em(cluster_ink)

@@ -537,7 +537,7 @@ def redundant_empty_outline_aliases(owners,allocation,alpha,faces,groups,regions
     verified *face rim* contact as well as an enclosed tight SFX scope; an
     ordinary smaller detector touching the old rectangle is not a match.
     """
-    style_fields=('ink_fill','ink_hollow_lock','ink_face','ink_palette','white_outline_px')
+    style_fields=('ink_fill','ink_hollow_lock','ink_face','ink_palette','white_outline_px','sfx_backing','connected_backing','connected_backing_px')
     items=[]
     for r in regions:
         key=r['id'];e=edits.get(key,{})

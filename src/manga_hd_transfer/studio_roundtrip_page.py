@@ -9,7 +9,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QPointF, QRect, QRectF, QSize, QSettings, QThread, QTimer, Signal, QUrl, QEvent
-from PySide6.QtGui import QColor, QDesktopServices, QImage, QImageReader, QIcon, QPen, QPixmap, QBrush, QPolygonF, QPainterPath, QTransform
+from PySide6.QtGui import QColor, QKeySequence, QShortcut, QDesktopServices, QImage, QImageReader, QIcon, QPen, QPixmap, QBrush, QPolygonF, QPainterPath, QTransform
 from PySide6.QtWidgets import (
     QApplication, QAbstractSpinBox, QComboBox, QTextEdit, QAbstractItemView, QAbstractScrollArea, QButtonGroup, QSizePolicy, QCheckBox, QColorDialog, QFileDialog, QFrame, QGraphicsScene, QGraphicsItem, QInputDialog, QMenu, QMessageBox, QDialog, QDialogButtonBox, QFormLayout, QSpinBox, QSlider,
     QGraphicsView, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QListWidget, QListWidgetItem,
@@ -1195,6 +1195,11 @@ class RoundtripPage(QWidget):
         self._guide_replaced=0
         self._hidden_error=False
         self._build()
+        # Esc must exit brush painting even when focus is on a slider,
+        # spin box or button (canvas-only key handling missed those).
+        self._brush_escape=QShortcut(QKeySequence(Qt.Key.Key_Escape),self)
+        self._brush_escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._brush_escape.activated.connect(self._escape_brush)
 
     def _button(self,name,fn,row,style=''):
         b=QPushButton(name,self)
@@ -1371,8 +1376,9 @@ class RoundtripPage(QWidget):
         direct_flow=QHBoxLayout(self.direct_row);direct_flow.setContentsMargins(0,0,0,0)
         self.direct_unchecked=QCheckBox('一键回贴时跳过逐框检查')
         self.direct_unchecked.setAccessibleDescription('启用后，一键回贴将跳过逐框确认；单独的「直接回贴」按钮始终执行此模式。')
+        self.direct_unchecked.setChecked(True)
         self.direct_unchecked.toggled.connect(self._toggle_direct_unchecked)
-        direct_flow.addWidget(self.direct_unchecked)
+        direct_flow.addWidget(self.direct_unchecked);self.direct_unchecked.hide()  # direct paste only
         self.restore_excluded_original=QCheckBox('未勾选框恢复原日文（本页）')
         self.restore_excluded_original.setAccessibleDescription('直接回贴时启用：取消勾选的框恢复对应原图区域；再次勾选恢复译字。关闭保留原直接回贴行为。不修改原图或清底图。')
         self.restore_excluded_original.setToolTip(self.restore_excluded_original.accessibleDescription())
@@ -1401,7 +1407,7 @@ class RoundtripPage(QWidget):
         self.return_folder_action=return_menu.addAction('选择译图文件夹…',lambda:self.pick_returns(folder=True))
         self.return_manifest_action=return_menu.addAction('按译图对应清单（JSON）导入…',self.pick_return_manifest)
         self.return_btn.setMenu(return_menu)
-        self.batch_compose_btn=self._button('合成已审核页',self.start_compose_batch,batch_row)
+        self.batch_compose_btn=self._button('合成已审核页',self.start_compose_batch,batch_row);self.batch_compose_btn.hide()  # direct paste only
         self.batch_direct_pending_btn=self._button('只直接回贴待处理页',lambda:self.start_batch_direct_finish(pending_only=True),batch_row,'softPrimary')
         self.batch_direct_pending_btn.setAccessibleDescription('跳过已有且记录与当前设置一致的直接成品，仅回贴未完成或设置变化的白底译图页；上方全部回贴按钮仍会更新全部可用页。')
         self.batch_direct_pending_btn.setToolTip(self.batch_direct_pending_btn.accessibleDescription())
@@ -1695,6 +1701,8 @@ class RoundtripPage(QWidget):
         translated_apply=_RepairFlowLayout()
         self.translation_undo_btn=self._button('撤销译图笔刷',self.undo_translation_brush,translated_apply)
         self.translation_apply_btn=self._button('应用译图笔刷',self.apply_translation_brush,translated_apply,'softPrimary')
+        self.translation_exit_btn=self._button('退出译图笔刷',self.exit_translation_brush,translated_apply)
+        self.translation_exit_btn.setToolTip('结束涂抹，恢复普通选择/平移（Esc 也可以）。')
         rt.addLayout(translated_apply)
         self.translation_brush_hint=QLabel('导入清底图和配准译图后可用。');self.translation_brush_hint.setWordWrap(True)
         rt.addWidget(self.translation_brush_hint)
@@ -1709,9 +1717,11 @@ class RoundtripPage(QWidget):
         result_brush_actions=_RepairFlowLayout()
         self.result_erase_btn=self._button('擦除结果笔刷',lambda:self.start_translation_brush('erase',result=True),result_brush_actions)
         self.result_undo_btn=self._button('撤销结果笔刷',self.undo_result_brush,result_brush_actions)
+        self.result_exit_btn=self._button('退出成品修整',self.exit_translation_brush,result_brush_actions,'softPrimary')
+        self.result_exit_btn.setToolTip('结束涂抹，恢复普通选择/平移（Esc 也可以）。')
         self.result_erase_btn.setToolTip('只擦除手工结果笔刷，露出下方正常合成图。')
         rt.addLayout(result_brush_actions)
-        self.result_brush_hint=QLabel('整图回贴后可用。白笔可覆盖成品像素；松手即保存。')
+        self.result_brush_hint=QLabel('整图回贴后可用。白笔可覆盖成品像素；松手即保存。点「退出成品修整」或按 Esc 结束涂抹。')
         self.result_brush_hint.setWordWrap(True);rt.addWidget(self.result_brush_hint)
         rt=self.repair_sections['glyph'][1]
         section_heading(rt,'选择范围')
@@ -1742,13 +1752,13 @@ class RoundtripPage(QWidget):
         self.thick_outline_preset=self._button('白边·粗边',lambda:self.apply_outline_preset('thick'),outline_presets)
         self.thick_outline_preset.setAccessibleDescription('拟声/大字粗白边：宽度按字号取 clamp(0.09em,3,5)px，与自动回贴拟声字同一规则。应用后可用下方字体白边数值逐像素微调，去白边可移除。')
         self.connected_backing_preset=self._button('连片白底',self.apply_connected_backing_preset,outline_presets)
-        self.connected_backing_preset.setAccessibleDescription('在译字列背后铺一整片连通白色背衬：形状贴合字列轮廓、字间列间连成一片、边缘圆润，盖住底图网点与线条，不是逐字描边环带也不是矩形白条。自动回贴对空心字、源图自带外框背衬、深底黑字自动启用；点此手动强制开关，膨胀量用下方字体白边数值（自动为按字号 2–4px）。再次点击关闭。')
+        self.connected_backing_preset.setAccessibleDescription('在每一列译字背后各铺一片单列竖立连通白色背衬：形状贴合单列轮廓、列内字间连成一片、列与列之间不连通保持透明透出底图、边缘圆润，盖住列内底图网点与线条，不是逐字描边环带也不是多列横向连片或矩形白条。自动回贴仅对空心字、源图自带外框背衬自动启用，深底实心字只加逐字白边；点此手动强制开关，膨胀量用下方字体白边数值（自动为按字号 2–4px）。再次点击关闭。')
         rt.addLayout(outline_presets)
         colored_preset=_RepairFlowLayout()
         self.contrast_ink_preset=self._button('清晰强化·贴字白边',self.apply_contrast_ink_preset,colored_preset)
         self.contrast_ink_preset.setAccessibleDescription('对当前译字层逐字自适应加粗内外白边，保留原字色、原有白芯和字孔，不填整框、不修改底图。再次点击恢复自动描边；字色与空心/填充选择仍保持。')
         self.block_ink_preset=self._button('清晰强化·连片白底',self.apply_block_ink_preset,colored_preset)
-        self.block_ink_preset.setAccessibleDescription('在实际译字轮廓的连片包络内铺不透明白底；不扩大到整框或裁剪原译字。再次点击取消。')
+        self.block_ink_preset.setAccessibleDescription('在每一列实际译字轮廓的单列连片包络内铺不透明白底，列间保持透明不横向连片；不扩大到整框或裁剪原译字。再次点击取消。')
         self.dark_white_preset=self._button('一键变白字',self.apply_dark_white_preset,colored_preset)
         self.dark_white_preset.setAccessibleDescription('一键将本框强制改为白字身和细黑描边。自动回贴默认保留翻译图黑字，仅纯黑背景自动转白字；描边宽度可继续调整。再次点击恢复之前样式。')
         self.dark_white_preset.setToolTip(self.dark_white_preset.accessibleDescription())
@@ -1781,10 +1791,10 @@ class RoundtripPage(QWidget):
         outline_tools.addWidget(QLabel('字体白边'))
         self.ink_outline_px=QSpinBox()
         self.ink_outline_px.setRange(-1,16)
-        self.ink_outline_px.setSpecialValueText('自动')
+        self.ink_outline_px.setSpecialValueText('无')
         self.ink_outline_px.setSuffix(' px')
         self.ink_outline_px.setKeyboardTracking(False)
-        self.ink_outline_px.setAccessibleDescription('自动：浅底黑字使用内外白边；深底自动改为白字黑边。深底白字强化时，此宽度控制黑边。0 为关闭，其余为原图像素。')
+        self.ink_outline_px.setAccessibleDescription('回贴不自动加白边：无/0 为不加白边，手动填 1–16 为原图像素白边宽度。')
         self.ink_outline_px.valueChanged.connect(self.change_ink_outline)
         outline_tools.addWidget(self.ink_outline_px)
         self.apply_ink_style_btn=self._button('应用本框字形',self.apply_current_ink_appearance,outline_tools)
@@ -3824,6 +3834,7 @@ class RoundtripPage(QWidget):
         self.begin('native_clean',[(self._clean_job(),(row['source'],self._early_meta(row),self.sfx_checkbox.isChecked()))])
 
     def _toggle_direct_unchecked(self, enabled):
+        enabled=True  # direct paste is the only mode
         row=self.current()
         if row is None or not self._is_white_return(row) or self._task is not None:return
         if not enabled and any(e.get('donor_only') for e in row['edits']):
@@ -4114,7 +4125,11 @@ class RoundtripPage(QWidget):
             self.canvas.set_live_brush_width(n)
 
     def _show_repair_section(self,key):
-        """Switch presentation only, never mutate the active edit or layer."""
+        """Switch section; leaving the brush section ends brush painting."""
+        if getattr(self,'_draw_kind',None)=='translation_brush':
+            brush_section='result' if getattr(self,'_brush_on_result',False) else 'translation'
+            if key!=brush_section:
+                self.end_draw()
         scroll,_=self.repair_sections[key]
         self.repair_stack.setCurrentWidget(scroll)
         self.repair_section_buttons[key].setChecked(True)
@@ -6320,6 +6335,11 @@ class RoundtripPage(QWidget):
             control.setEnabled(ready)
         self.translation_undo_btn.setEnabled(ready and n>0)
         self.translation_apply_btn.setEnabled(ready)
+        brush_active=getattr(self,'_draw_kind',None)=='translation_brush'
+        if hasattr(self,'translation_exit_btn'):
+            self.translation_exit_btn.setEnabled(brush_active and not getattr(self,'_brush_on_result',False))
+        if hasattr(self,'result_exit_btn'):
+            self.result_exit_btn.setEnabled(brush_active and bool(getattr(self,'_brush_on_result',False)))
         self.translation_brush_hint.setText(
             f'已保存 {n} 笔；白色=透明擦除，其他颜色=上色。点应用更新结果。' if ready else '导入清底图和配准白底译图后可用。')
         result_ready=self._result_brush_ready(row)
@@ -6367,7 +6387,27 @@ class RoundtripPage(QWidget):
         # hashing or JSON serialization of a bitmap is needed per stroke.
         return cache['rgb'],('translation-brush-ram',identity,id(cache),cache['version'])
 
+    def _escape_brush(self):
+        if getattr(self,'_draw_kind',None)=='translation_brush':
+            self.exit_translation_brush()
+        elif getattr(self,'_draw_kind',None):
+            self.end_draw()
+
+    def exit_translation_brush(self):
+        """Leave brush painting and restore ordinary select/pan."""
+        if getattr(self,'_draw_kind',None)!='translation_brush':
+            return
+        was_result=bool(getattr(self,'_brush_on_result',False))
+        self.end_draw()
+        self._sync_translation_brush()
+        self.say('已退出成品修整。' if was_result else '已退出译图笔刷。')
+
     def start_translation_brush(self,kind,*,result=False):
+        # Pressing the active brush tool again exits painting.
+        if (getattr(self,'_draw_kind',None)=='translation_brush'
+                and bool(getattr(self,'_brush_on_result',False))==result
+                and getattr(self,'_translation_brush_tool',None)==kind):
+            self.exit_translation_brush();return
         if self._live_pending():
             self.say('请等译字位置保存完成，再使用笔刷。');return
         row=self.current()
@@ -6384,8 +6424,8 @@ class RoundtripPage(QWidget):
         self._translation_brush_source=row['source']
         self.canvas.set_live_brush_width((self.result_brush_width if result else self.translation_brush_width).value())
         self.canvas.set_mode('brush','translation_brush')
-        self.overlay()
-        if result:self.say('结果图笔刷：拖动涂抹，松手立即更新成品。可连续绘制及撤销；Esc 结束。')
+        self.overlay();self._sync_translation_brush()
+        if result:self.say('结果图笔刷：拖动涂抹，松手立即更新成品。可连续绘制及撤销；点「退出成品修整」或按 Esc 结束。')
         else:self.say(('透明擦除（恢复清底图）' if self._translation_brush_kind=='erase' else '译图上色')+'：拖动涂抹，松手保存；可连续多笔、撤销，再点应用。Esc 结束。')
 
     def _store_translation_brush(self,row,payload):
@@ -6504,6 +6544,8 @@ class RoundtripPage(QWidget):
         self.inner_edge_preset.setEnabled(allowed)
         self.thin_outline_preset.setEnabled(allowed)
         self.thick_outline_preset.setEnabled(allowed)
+        self.connected_backing_preset.setEnabled(allowed)
+        self.connected_backing_preset.setText('取消连片白底' if ((bool(members) and all(x.get('connected_backing') is True for x in members)) if batching else (e or {}).get('connected_backing') is True) else '连片白底')
         self.contrast_ink_preset.setEnabled(allowed)
         self.contrast_ink_preset.setText('取消贴字白边' if ((bool(members) and all(x.get('ink_palette',{}).get('contrast')=='adaptive' for x in members)) if batching else (e or {}).get('ink_palette',{}).get('contrast')=='adaptive') else '清晰强化·贴字白边')
         self.block_ink_preset.setEnabled(allowed)
@@ -6699,7 +6741,7 @@ class RoundtripPage(QWidget):
         # old registered source visible and make both modes look identical.
         prior_mode=(edit.get('ink_palette') or {}).get('contrast')
         next_mode=(changes.get('ink_palette') or {}).get('contrast')
-        contrast_edit=prior_mode in ('adaptive','block','dark_white') or next_mode in ('adaptive','block','dark_white')
+        contrast_edit=prior_mode in ('adaptive','block','dark_white') or next_mode in ('adaptive','block','dark_white') or 'connected_backing' in changes
         self._scope_requested_view=3 if contrast_edit or changes.get('reset_frame') else self.view.currentIndex()
         self._scope_frame_reset=False
         self._scope_changes_donor='donor' in changes
@@ -6801,7 +6843,7 @@ class RoundtripPage(QWidget):
         # selected review row, not synchronized styles or detector geometry.
         old=copy.deepcopy(edit)
         edit.update(ink_face='original',ink_fill='auto',ink_palette={},white_outline_px=None,
-                    ink_hollow_lock=False,ink_style_sync=False,paste_offset=[0,0],paste_scale=100)
+                    ink_hollow_lock=False,ink_style_sync=False,connected_backing=None,connected_backing_px=None,paste_offset=[0,0],paste_scale=100)
         try:self.save_row_review(row)
         except (ValueError,OSError) as exc:
             edit.clear();edit.update(old);self._sync_ink_fill()
@@ -6888,7 +6930,7 @@ class RoundtripPage(QWidget):
             def complete(e):
                 on=e.get('connected_backing') is not True
                 return {'connected_backing':on,
-                        'connected_backing_px':current if on and current>=0 else None}
+                        'connected_backing_px':current if on and current>=1 else None}
             if self._style_batch_on():
                 self._apply_style_batch(row,{e['id']:complete(e) for e in self._style_batch_members(row)});return
             self._apply_ink_appearance(row,edit,complete(edit))

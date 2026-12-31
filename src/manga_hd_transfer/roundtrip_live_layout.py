@@ -86,7 +86,13 @@ def open_edit(src,ret,registered,meta,root,output,key,*,stopped=lambda:False, _c
     if not white_return_for_paste(registered.get('metrics')):
         raise ValueError('只有白底译图的复核成品支持逐框调整。')
     dst=service.workspace_path(root,Path('03_回贴成品')/f'{src.stem}.png')
-    direct=service.workspace_path(root,Path('03_回贴成品')/f'{src.stem}-直接回贴.png')
+    direct=service.workspace_path(root,Path('03_回贴成品')/f'{src.stem}-直接回贴.png')  # legacy name
+    if output.resolve()==dst and not output.is_symlink():
+        # Plain name is now the direct output; reviewed legacy receipts keep old path.
+        try:
+            if _document(service.workspace_sidecar(root,dst)).get('skipped_region_checks'):
+                return _open_direct(src,ret,registered,meta,root,dst,key,stopped,_changes,_legacy_white_fill,_legacy_white_outline)
+        except (OSError,ValueError):pass
     if output.resolve()==direct and not output.is_symlink():
         return _open_direct(src,ret,registered,meta,root,direct,key,stopped,_changes,_legacy_white_fill,_legacy_white_outline)
     if dst!=output.resolve() or output.is_symlink():
@@ -469,11 +475,11 @@ def _open_direct(src,ret,registered,meta,root,dst,key,stopped,changes=None,legac
         raw=prepared.get('base_ink_layers',{}).get(key)
         state['raw_alpha']=raw_alpha(raw) if raw is not None else None
         state['stroke_base']=prepared.get('stroke_base_layers',{}).get(key)
-        style_only=set(changes)<={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'}
+        style_only=set(changes)<={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'}
         if archive is not None and style_only and not same_core(
                 archive.get('base',{}).get(key),state['raw_alpha']):
             raise _StoredInkMismatch('样式变更会重分原译字，已保留完整旧图层；请先确认独立取字范围。')
-        if set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'} and changes.get('ink_fill') in ('white','solid_white'):
+        if set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'} and changes.get('ink_fill') in ('white','solid_white'):
             state['verified_preimage']=_verified_glyph_preimage(state,donor,frame)
         return state
     state['fill_owner']=_covered_sfx_owner(donor,prepared,owners,allocation,meta['regions'],by_id,key)
@@ -853,7 +859,7 @@ def _apply_full_sheet_scope(src,ret,registered,meta,root,dst,key,changes,*,stopp
         placements.pop(key,None)
         receipt['free_layer_order']=[ident for ident in receipt.get('free_layer_order',[]) if ident!=key]
         changes=dict(ink_face='original',ink_fill='auto',ink_palette={},
-                     white_outline_px=None,ink_hollow_lock=False,ink_style_sync=False,
+                     white_outline_px=None,ink_hollow_lock=False,ink_style_sync=False,connected_backing=None,connected_backing_px=None,
                      paste_offset=[0,0],paste_scale=100)
 
     def project(rows):
@@ -904,7 +910,7 @@ def _apply_full_sheet_scope(src,ret,registered,meta,root,dst,key,changes,*,stopp
     # Its activation and removal must never re-extract other owners.
     before_contrast=found.get('ink_palette',{}).get('contrast') in ('adaptive','block','dark_white')
     after_contrast=changes.get('ink_palette',found.get('ink_palette',{})).get('contrast') in ('adaptive','block','dark_white')
-    contrast_only=reset_frame or bool(batch_updates) or ((before_contrast or after_contrast) and set(changes)<={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'} and not group_members)
+    contrast_only=reset_frame or bool(batch_updates) or ('connected_backing' in changes and not group_members) or ((before_contrast or after_contrast) and set(changes)<={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'} and not group_members)
     if 'donor' in changes:
         found.pop('split_ink_mask',None)
     found.update(changes)
@@ -916,11 +922,11 @@ def _apply_full_sheet_scope(src,ret,registered,meta,root,dst,key,changes,*,stopp
             if member['id'] in group_members:
                 member.update(ink_style_group=found.get('ink_style_group'),
                               ink_style_sync=bool(found.get('ink_style_sync')))
-                for field in ('ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'):
+                for field in ('ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'):
                     if field in changes:member[field]=copy.deepcopy(changes[field])
     synced_group = found.get('ink_style_group') if found.get('ink_style_sync') else None
     style_changes={k:copy.deepcopy(v) for k,v in changes.items()
-                   if k in {"ink_fill","ink_face","white_outline_px","ink_palette","ink_hollow_lock"}}
+                   if k in {"ink_fill","ink_face","white_outline_px","ink_palette","ink_hollow_lock","connected_backing","connected_backing_px"}}
     if synced_group and style_changes and not batch_updates:
         for member in edits:
             if member.get("ink_style_group") == synced_group and member.get("ink_style_sync"):
@@ -1021,7 +1027,7 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
         if result is NotImplemented:raise ValueError('当前成品没有独立字层，未改成品。')
         return result
     allowed={'donor','ink_fill','white_outline_px','allow_donor_extension','ink_face','ink_palette',
-             'ink_style_group','ink_style_sync','ink_style_members','ink_hollow_lock','ink_batch_updates'}
+             'ink_style_group','ink_style_sync','ink_style_members','ink_hollow_lock','connected_backing','connected_backing_px','ink_batch_updates'}
     if not changes or set(changes)-allowed:
         raise ValueError('此操作只允许更新选框取字范围、字内填色或白边。')
     if 'donor' in changes:
@@ -1029,6 +1035,11 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
     if 'ink_fill' in changes:validated_ink_fill(changes['ink_fill'])
     if 'ink_hollow_lock' in changes and type(changes['ink_hollow_lock']) is not bool:
         raise ValueError('无效的透底设置。')
+    if 'connected_backing' in changes and changes['connected_backing'] is not None and type(changes['connected_backing']) is not bool:
+        raise ValueError('无效的连片白底设置。')
+    if 'connected_backing_px' in changes:
+        width=changes['connected_backing_px']
+        if width is not None and (type(width) is not int or not 0<=width<=16):raise ValueError('连片白底膨胀须为自动或 0–16 像素。')
     if 'ink_palette' in changes:
         from .roundtrip_ink_palette import validated_palette
         changes['ink_palette']=validated_palette(changes['ink_palette'])
@@ -1053,7 +1064,7 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
     if 'ink_batch_updates' in changes:
         from .roundtrip_ink_palette import validated_palette
         updates=changes['ink_batch_updates']
-        style_fields={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'}
+        style_fields={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'}
         if (set(changes)!={'ink_batch_updates'} or not isinstance(updates,dict)
                 or not 1<=len(updates)<=500 or key not in updates):
             raise ValueError('多框修图仅允许一次提交本页独立字层样式。')
@@ -1062,6 +1073,10 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
                 raise ValueError('多框修图选区或样式无效。')
             if 'ink_fill' in patch:validated_ink_fill(patch['ink_fill'])
             if 'ink_hollow_lock' in patch and type(patch['ink_hollow_lock']) is not bool:raise ValueError('无效的透底设置。')
+            if 'connected_backing' in patch and patch['connected_backing'] is not None and type(patch['connected_backing']) is not bool:raise ValueError('无效的连片白底设置。')
+            if 'connected_backing_px' in patch:
+                width=patch['connected_backing_px']
+                if width is not None and (type(width) is not int or not 0<=width<=16):raise ValueError('连片白底膨胀须为自动或 0–16 像素。')
             if 'ink_palette' in patch:patch['ink_palette']=validated_palette(patch['ink_palette'])
             if 'ink_face' in patch and patch['ink_face'] not in ('original','white','white_rim'):raise ValueError('无效的字身颜色设置。')
             if 'white_outline_px' in patch:
@@ -1076,7 +1091,7 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
     existing=_document(service.workspace_sidecar(root,Path(output)))
     if changes.get('ink_palette',{}).get('contrast')=='dark_white' and not existing.get('full_sheet_lettering'):
         raise ValueError('深底白字强化需要整页独立译字层，请先直接回贴整页。')
-    style_fields={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'}
+    style_fields={'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'}
     group_update=bool({'ink_style_group','ink_style_sync','ink_style_members'}&set(changes))
     if existing.get('full_sheet_lettering') and (
             'donor' in changes or existing.get('free_layer_order') or set(changes)<=style_fields or group_update):
@@ -1091,12 +1106,12 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
         old=None
         new_entry=True
     requested_key=key
-    appearance_fill=(set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'} and 'ink_fill' in changes)
+    appearance_fill=(set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'} and 'ink_fill' in changes)
     if old is not None and old.get('selected_alias'):
-        if set(changes)-{'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'}:
+        if set(changes)-{'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'}:
             raise ValueError('当前框和另一框共用同一组译字；请选独立图层的紫框调整取字。')
         key=old['key']
-    styles=set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'}
+    styles=set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'}
     followers=[]
     if old is not None and styles and old.get('direct'):
         saved_edit=next((item for item in old.get('record',{}).get('edits',[])
@@ -1128,7 +1143,7 @@ def apply_scope(src,ret,registered,meta,root,output,key,changes,*,stopped=lambda
         raise ValueError('这个字层没有可绘制的描边像素，原成品未改。')
     if old is not None and new['paths']!=old['paths']:raise ValueError('更新期间成品已变化，请重试。')
     absorbed=[]
-    if old is not None and new.get('direct') and set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock'}:
+    if old is not None and new.get('direct') and set(changes)<= {'ink_fill','ink_face','white_outline_px','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px'}:
         # Older renders may have split a detector fragment into its own
         # layer. Absorb it only after reconstructing that exact old layer.
         present={r['id'] for r in old['receipt']['regions']}

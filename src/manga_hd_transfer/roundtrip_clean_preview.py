@@ -40,7 +40,9 @@ def ui_signature(row):
               **({'split_ink_mask':r['split_ink_mask']} if r.get('split_ink_mask') else {}),
               **({'split_anchor_xy':r['split_anchor_xy']} if r.get('split_anchor_xy') else {}),
               **({'ink_face':r['ink_face']} if r.get('ink_face','original')!='original' else {}),
-              **({'ink_palette':r['ink_palette']} if r.get('ink_palette') else {})}
+              **({'ink_palette':r['ink_palette']} if r.get('ink_palette') else {}),
+              **({'connected_backing':r['connected_backing']} if r.get('connected_backing') is not None else {}),
+              **({'connected_backing_px':r['connected_backing_px']} if r.get('connected_backing_px') is not None else {})}
              for r in row.get('edits',[])])
     if row.get('direct_unchecked') and row.get('direct_excluded'):
         result+= (sorted(row['direct_excluded']),)
@@ -87,7 +89,10 @@ def stale_full_sheet(root,output):
 
 
 def _stored_direct_placements(src,registered,data,root,*,full_sheet=False):
-    dst=service.workspace_path(root,Path('03_回贴成品')/f'{src.stem}-直接回贴.png')
+    dst=service.workspace_path(root,Path('03_回贴成品')/f'{src.stem}.png')
+    if not dst.is_file():  # legacy suffixed direct output
+        legacy=service.workspace_path(root,Path('03_回贴成品')/f'{src.stem}-直接回贴.png')
+        if legacy.is_file():dst=legacy
     receipt=service.workspace_sidecar(root,dst)
     if not (dst.is_file() and receipt.is_file()):
         return {},{},[],[]
@@ -626,7 +631,7 @@ def finish(state, *, stopped=lambda:False):
         if any(not path.is_file() or service.sha(path)!=digest for path,digest in layout_files.items()):
             raise ValueError('直接回贴成品的已保存位置已变化，请重试；旧成品未覆盖。')
     stem=state['source'].stem
-    dst=service.workspace_path(state['root'],Path('03_回贴成品')/f"{stem}{'-直接回贴' if state.get('direct') else ''}.png")
+    dst=service.workspace_path(state['root'],Path('03_回贴成品')/f'{stem}.png')
     if dst in state['files']:raise ValueError('成品不能覆盖输入。')
     reg=state['registered']
     receipt=dict(
@@ -660,7 +665,7 @@ def finish(state, *, stopped=lambda:False):
         imported_clean_sha256=state.get('imported_clean_sha256'),
         detection_reused_pixels=prepared['detection_reused_pixels'],
         detection_fix_actions=prepared['detection_fix_actions'],
-        review_scopes=[{k:r[k] for k in ('id','clear','donor','paste_offset','paste_scale','resample_revision','ink_fill','white_outline_px','allow_donor_extension','ink_face','ink_palette','ink_hollow_lock','split_ink_mask') if k in r} for r in state['reviews']])
+        review_scopes=[{k:r[k] for k in ('id','clear','donor','paste_offset','paste_scale','resample_revision','ink_fill','white_outline_px','allow_donor_extension','ink_face','ink_palette','ink_hollow_lock','connected_backing','connected_backing_px','split_ink_mask') if k in r} for r in state['reviews']])
     if state.get('direct'):
         # Bind first-paste checkpoints to both the registered input and the
         # original detector/transparent export revision.

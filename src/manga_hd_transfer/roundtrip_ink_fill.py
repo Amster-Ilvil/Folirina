@@ -674,21 +674,13 @@ def estimate_source_white_outline(source, scope):
 
 
 def effective_white_outline_px(edit, kind, source, scope, *, legacy=False, ink=None, base=None):
-    """Explicit width wins; otherwise a uniform rim on dark/busy plates.
+    """White outline width for repaste: explicit user width only.
 
-    ``ink``/``base`` are the accepted glyph mask and the plate crop in
-    the same coordinates when the caller has them (direct/layered
-    paths); without them only the legacy coloured-SFX estimate runs.
-    Light uniform paper and bubble lettering get no automatic rim.
+    Automatic white-edge treatment is disabled for extraction/repaste:
+    a region with no explicit ``white_outline_px`` gets no rim, however
+    dark the plate is.  Manual widths (including the one-click presets,
+    which store an explicit width) are honoured unchanged.
     """
     if edit.get('white_outline_px') is not None:
         return validated_white_outline_px(edit['white_outline_px'])
-    if legacy is True or kind not in ('tight_sfx','tight_text'):
-        return 0
-    width=0
-    if ink is not None and base is not None and np.asarray(ink).shape==np.asarray(base).shape[:2]:
-        from .roundtrip_sfx_backing import auto_outline_width
-        width=auto_outline_width(np.asarray(ink,bool),base,kind)
-    if kind=='tight_sfx':
-        width=max(width,estimate_source_white_outline(source,scope))
-    return width
+    return 0

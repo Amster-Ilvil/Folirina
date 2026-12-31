@@ -282,9 +282,8 @@ class RestoreState:
                 metrics=row['registered']['metrics']
                 if metrics.get('origin')==SAME_NAME_RETURN and not metrics.get('same_name_paste_flow'):
                     metrics['same_name_paste_flow']=1
-                    row['direct_unchecked']=True
-                else:
-                    row['direct_unchecked']=s.get('direct_unchecked') is True
+                # Direct paste is the only mode; migrate old reviewed configs.
+                row['direct_unchecked']=True
                 from .roundtrip_translation_brush import from_record
                 payload=from_record(s,row['registered'],w,h)
                 if payload and payload['actions']:row['translation_brush']=payload
