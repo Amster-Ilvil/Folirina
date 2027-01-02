@@ -4839,8 +4839,10 @@ class RoundtripPage(QWidget):
         self.end_draw()
         t=RoundtripTask(mode,jobs,self.dest,(self.model,self.studio.state.config.bubbles.model_copy(deep=True)),parent=self)
         self._task=t
-        t.result.connect(self.done_one);t.fault.connect(self.fail_one)
-        t.progress.connect(self.tick);t.finished.connect(self.ended)
+        # Keep restore callbacks on the GUI thread. The worker only emits.
+        queued=Qt.ConnectionType.QueuedConnection
+        t.result.connect(self.done_one,queued);t.fault.connect(self.fail_one,queued)
+        t.progress.connect(self.tick,queued);t.finished.connect(self.ended,queued)
         self.configure_buttons();t.start()
 
     def tick(self,i,n,key):
