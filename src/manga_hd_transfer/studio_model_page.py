@@ -206,7 +206,7 @@ class ModelPage(QWidget):
         self._ocr_settings_widgets = []
         settings.layout.addLayout(net)
 
-        status = Card("模型下载与接入状态", "如果你选择了本地配准 / 检测 / 修补模型，但本机还没有它们，处理开始前会自动补齐依赖并下载所需模型；这里仍可手动检查/修复。")
+        status = Card("模型下载与接入状态", "模型只在真正用到时安装依赖并下载权重。没用到的模型不会预先安装；这里仍可手动检查或单独下载。")
         self.status_labels = {}
         self.model_download_buttons = {}
         self.model_import_buttons = {}

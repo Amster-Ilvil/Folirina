@@ -156,6 +156,31 @@ def installed_ort_distribution() -> str:
     return ""
 
 
+_ORT_PREPARED = False
+
+
+def prepare_onnx_runtime_before_import() -> None:
+    """Install the Windows GPU ONNX wheel the first time an ONNX model runs.
+
+    The replacement has to happen before this process imports onnxruntime.
+    A later pip install cannot reload a CPU module that is already loaded.
+    """
+    global _ORT_PREPARED
+    if _ORT_PREPARED or not _is_windows():
+        return
+    if "onnxruntime" in sys.modules:
+        _ORT_PREPARED = True
+        return
+    ensure_windows_onnx_runtime()
+    _ORT_PREPARED = True
+
+
+def load_onnxruntime():
+    prepare_onnx_runtime_before_import()
+    import onnxruntime as ort
+    return ort
+
+
 def ensure_windows_onnx_runtime(python: str | Path | None = None) -> str:
     """Install the ONNX Runtime wheel selected for this Windows GPU.
 

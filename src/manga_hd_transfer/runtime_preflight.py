@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import Iterable
 
 from .config import PipelineConfig
-from .detector_policy import configured_runtime_detectors, primary_detector, detector_strategy
+from .detector_policy import (
+    STRATEGY_ALWAYS,
+    auxiliary_detectors,
+    detector_strategy,
+    primary_detector,
+    sam2_refine_enabled,
+)
 from .model_downloads import (
     DIRECTORY_MODEL_REQUIREMENTS,
     discovered_model_path,
@@ -58,8 +64,8 @@ def plan_runtime_requirements(config: PipelineConfig) -> RuntimePreflightPlan:
         "sam2": "SAM 2.1",
     }
     primary_key = primary_detector(config.bubbles)
-    scheduled_detectors = configured_runtime_detectors(config.bubbles)
-    add(primary_key, detector_labels[primary_key], reason=f"主检测器 · {detector_strategy(config.bubbles)}", runtime_key=primary_key)
+    strategy = detector_strategy(config.bubbles)
+    add(primary_key, detector_labels[primary_key], reason=f"主检测器 · {strategy}", runtime_key=primary_key)
 
     reg = str(config.registration.backend or "auto").lower()
     if reg == "lightglue":
@@ -67,11 +73,16 @@ def plan_runtime_requirements(config: PipelineConfig) -> RuntimePreflightPlan:
     elif reg == "loftr":
         add("loftr", "LoFTR", reason="页面配准明确选择 LoFTR")
 
-    for key in scheduled_detectors:
-        if key == primary_key:
-            continue
-        role = "边界精修" if key == "sam2" else "辅助检测器"
-        add(key, detector_labels[key], reason=f"{role} · {detector_strategy(config.bubbles)}", runtime_key=key)
+    # Conditional auxiliaries are installed only if that detector actually
+    # runs.  Preparing them before the page would download models this job
+    # may never use.
+    if strategy == STRATEGY_ALWAYS:
+        for key in auxiliary_detectors(config.bubbles):
+            if key == primary_key or key not in detector_labels:
+                continue
+            add(key, detector_labels[key], reason=f"辅助检测器 · {strategy}", runtime_key=key)
+    if sam2_refine_enabled(config.bubbles) and strategy != "primary_only":
+        add("sam2", detector_labels["sam2"], reason=f"边界精修 · {strategy}", runtime_key="sam2")
 
     return RuntimePreflightPlan(tuple(rows))
 

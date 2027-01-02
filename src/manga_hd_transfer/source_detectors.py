@@ -479,7 +479,8 @@ def detect_source_koharu_layout(source: np.ndarray, mask_cfg: MaskReplaceConfig,
 def detect_source_mangalens(source: np.ndarray, mask_cfg: MaskReplaceConfig, bubble_cfg: BubbleConfig, existing=None, **kwargs) -> list[BubbleInstance]:
     resolved=discovered_model_path("mangalens",getattr(bubble_cfg,"mangalens_model_path",None))
     if resolved is None:
-        return []
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("mangalens", getattr(bubble_cfg, "mangalens_model_path", None))
     bubble_cfg.mangalens_model_path=str(resolved)
     from .bubbles import detect_mangalens_bubbles
     return detect_mangalens_bubbles(source, [], bubble_cfg)
@@ -494,7 +495,8 @@ def detect_source_ysg_obb(source: np.ndarray, mask_cfg: MaskReplaceConfig, bubbl
     """
     resolved = discovered_model_path("ysg_obb", getattr(bubble_cfg, "ysg_obb_model_path", None))
     if resolved is None:
-        return []
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("ysg_obb", getattr(bubble_cfg, "ysg_obb_model_path", None))
     bubble_cfg.ysg_obb_model_path = str(resolved)
     try:
         from .vision_runtime import run_ysg_obb
@@ -544,6 +546,9 @@ def detect_source_ysg_obb(source: np.ndarray, mask_cfg: MaskReplaceConfig, bubbl
 def detect_source_rtdetr_v2(source: np.ndarray, mask_cfg: MaskReplaceConfig, bubble_cfg: BubbleConfig, existing=None, **kwargs) -> list[BubbleInstance]:
     """RT-DETR-v2 SOURCE detector executed in the isolated Torch worker."""
     resolved=discovered_model_path("rtdetr_v2",getattr(bubble_cfg,"rtdetr_model_path",None))
+    if resolved is None:
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("rtdetr_v2", getattr(bubble_cfg, "rtdetr_model_path", None))
     model_path=str(resolved) if resolved is not None else getattr(bubble_cfg,"rtdetr_model_path",None)
     if resolved is not None: bubble_cfg.rtdetr_model_path=str(resolved)
     allow=bool(getattr(bubble_cfg,"rtdetr_allow_model_downloads",False))
@@ -583,6 +588,9 @@ def detect_source_rtdetr_v2(source: np.ndarray, mask_cfg: MaskReplaceConfig, bub
 def detect_source_sam2(source: np.ndarray, mask_cfg: MaskReplaceConfig, bubble_cfg: BubbleConfig, existing=None, **kwargs) -> list[BubbleInstance]:
     """SAM 2 / 2.1 SOURCE-only refiner executed in the isolated Torch worker."""
     resolved=discovered_model_path("sam2",getattr(bubble_cfg,"sam2_checkpoint",None))
+    if resolved is None:
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("sam2", getattr(bubble_cfg, "sam2_checkpoint", None))
     checkpoint=str(resolved) if resolved is not None else getattr(bubble_cfg,"sam2_checkpoint",None)
     if resolved is not None: bubble_cfg.sam2_checkpoint=str(resolved)
     allow=bool(getattr(bubble_cfg,"sam2_allow_model_downloads",False))

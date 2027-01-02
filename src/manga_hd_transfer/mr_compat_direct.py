@@ -28,7 +28,8 @@ def resolve_local_model(path=""):
     found = service.existing_model(None, remembered=str(path or ""))
     if found:
         return found
-    raise ValueError("MR 模式需要本机已安装的 Koharu 模型（1152 ONNX 或本机 HighRes/1152 目录）；不会下载模型，也不会回退旧 Direct。")
+    from .model_use import resolve_model_for_use
+    return str(resolve_model_for_use("koharu_layout", path or None))
 
 
 def _cpu_threads():
@@ -54,7 +55,8 @@ def inference_providers():
     forks and manga-translator-ui for AMD/Intel adapters.  CPU stays last.
     """
     try:
-        import onnxruntime as ort
+        from .windows_gpu_runtime import load_onnxruntime
+        ort = load_onnxruntime()
         available = {str(item) for item in ort.get_available_providers()}
     except Exception:
         return ["CPUExecutionProvider"]
@@ -74,7 +76,8 @@ def inference_providers():
 
 
 def _open_onnx_session(path):
-    import onnxruntime as ort
+    from .windows_gpu_runtime import load_onnxruntime
+    ort = load_onnxruntime()
     options = ort.SessionOptions()
     options.intra_op_num_threads = _cpu_threads()
     options.inter_op_num_threads = 1

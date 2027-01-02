@@ -46,7 +46,8 @@ def find_local_ctd_weights():
 
 @functools.lru_cache(maxsize=1)
 def _session(path, mtime_ns):
-    import onnxruntime as ort
+    from .windows_gpu_runtime import load_onnxruntime
+    ort = load_onnxruntime()
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1048576), b""):

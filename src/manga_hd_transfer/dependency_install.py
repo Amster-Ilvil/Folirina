@@ -2,8 +2,8 @@ from __future__ import annotations
 
 """Explicit optional-dependency installer used by the GUI.
 
-Nothing is installed at import/startup time.  Every installation path is only
-entered after the user explicitly presses an Install button in the model center.
+Nothing is installed at import/startup time.  A model runtime is installed
+when that model is used, or when the user presses its Install button.
 The installer uses the model-center proxy/TLS settings. Pure GUI helpers may target
 the GUI interpreter, while Paddle and all Torch-based model backends are installed
 into compatible isolated runtimes and verified in fresh subprocesses before success.

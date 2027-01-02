@@ -372,6 +372,14 @@ def runtime_summary(preferred: str = "auto", *, probe_torch: bool = False) -> di
     except Exception as exc:
         summary["mlx"] = {"available": False, "error": f"{type(exc).__name__}: {exc}"}
     try:
+        if os.name == "nt" and "onnxruntime" not in sys.modules:
+            from .windows_gpu_runtime import installed_ort_distribution, onnx_runtime_plan
+            if onnx_runtime_plan().kind != "cpu" and installed_ort_distribution() == "onnxruntime":
+                summary["coreml"] = {
+                    "available": False,
+                    "error": "Windows GPU ONNX Runtime installs when the first ONNX model runs.",
+                }
+                return summary
         import onnxruntime as ort
         from .onnx_coreml import probe_coreml
         summary["coreml"] = {"version": getattr(ort, "__version__", ""), **probe_coreml(ort)}

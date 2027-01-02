@@ -160,6 +160,63 @@ def test_windows_default_font_resolves_when_fonts_exist():
     assert Path(path).is_file()
 
 
+def test_shared_runtime_does_not_install_registration_packages():
+    from manga_hd_transfer.deep_registration_runtime import shared_runtime_base_specs
+
+    specs = " ".join(shared_runtime_base_specs())
+    assert "kornia" not in specs
+    assert "lightglue" not in specs
+    source = Path(__file__).resolve().parents[1].joinpath("src/manga_hd_transfer/vision_runtime.py").read_text(encoding="utf-8")
+    assert "ensure_shared_runtime" in source
+    assert "ensure_deep_runtime" not in source
+
+
+def test_default_job_prepares_only_the_primary_detector():
+    from manga_hd_transfer.config import PipelineConfig
+    from manga_hd_transfer.runtime_preflight import plan_runtime_requirements
+
+    config = PipelineConfig()
+    keys = [row.key for row in plan_runtime_requirements(config).requirements]
+    assert keys == ["koharu_layout"]
+
+    config.bubbles.auxiliary_detectors = ["mangalens"]
+    config.bubbles.detector_strategy = "primary_conditional_aux"
+    keys = [row.key for row in plan_runtime_requirements(config).requirements]
+    assert keys == ["koharu_layout"]
+
+    config.bubbles.detector_strategy = "primary_plus_aux"
+    keys = [row.key for row in plan_runtime_requirements(config).requirements]
+    assert keys == ["koharu_layout", "mangalens"]
+
+
+def test_windows_setup_does_not_install_models_or_gpu_runtime_up_front():
+    root = Path(__file__).resolve().parents[1]
+    install = root.joinpath("scripts/install_windows.bat").read_text(encoding="utf-8")
+    launch = root.joinpath("scripts/launch_windows.bat").read_text(encoding="utf-8")
+    assert "ensure_windows_onnx_runtime" not in install
+    assert "ensure_windows_onnx_runtime" not in launch
+    assert "download_builtin_model" not in install
+    assert "install_all_model_dependencies" not in install
+
+
+def test_missing_model_is_downloaded_only_when_resolved_for_use(monkeypatch, tmp_path):
+    from manga_hd_transfer import model_use
+
+    downloaded = []
+
+    def fake_download(key, config, progress=None, variant=None):
+        downloaded.append(key)
+        target = tmp_path / "best.pt"
+        target.write_bytes(b"weights")
+        return type("Result", (), {"path": str(target), "config_updates": {}})()
+
+    monkeypatch.setattr(model_use, "discovered_model_path", lambda key, configured=None: None)
+    monkeypatch.setattr(model_use, "download_builtin_model", fake_download)
+    path = model_use.resolve_model_for_use("mangalens")
+    assert downloaded == ["mangalens"]
+    assert path == tmp_path / "best.pt"
+
+
 def test_koharu_download_variant_follows_shape():
     class Bubbles:
         koharu_layout_model_path = None

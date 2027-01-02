@@ -161,8 +161,23 @@ class RoundtripTask(QThread):
         self.interrupted=True
         super().requestInterruption()
 
+    def _ready_model_session(self):
+        path = self.model[0] if self.model else ""
+        cfg = self.model[1] if self.model and len(self.model) > 1 else None
+        if not path or not Path(path).exists():
+            from .config import PipelineConfig
+            from .model_use import ensure_runtime_for_use, resolve_model_for_use
+            self.progress.emit(0, max(1, len(self.jobs)), "正在安装 Koharu")
+            config = PipelineConfig()
+            if cfg is not None:
+                config.bubbles = cfg
+            path = str(resolve_model_for_use("koharu_layout", path or None, config=config))
+            ensure_runtime_for_use("koharu_layout")
+            self.model = (path, cfg)
+        return service.model_session(*self.model)
+
     def _detect_and_clean(self):
-        try:session=service.model_session(*self.model)
+        try:session=self._ready_model_session()
         except Exception as exc:
             self.fault.emit('',str(exc));return
         rows=[];n=len(self.jobs)
@@ -209,7 +224,7 @@ class RoundtripTask(QThread):
         if self.mode=='detect':
             self._detect_and_clean();return
         try:
-            session=service.model_session(*self.model) if self.mode in {'detect','pair_detect'} else None
+            session=self._ready_model_session() if self.mode in {'detect','pair_detect'} else None
         except Exception as exc:
             self.fault.emit('',str(exc));return
         total=len(self.jobs)
@@ -255,7 +270,7 @@ class RoundtripTask(QThread):
                     if mr_compat and not meta:meta=service.manual_meta(jp)
                     if not edits and not mr_compat:
                         if self.isInterruptionRequested():break
-                        lease=service.model_session(*self.model)
+                        lease=self._ready_model_session()
                         include_sfx = bool(options[9]) if len(options)>9 else True
                         meta=service.detect_paired(lease,jp,registered['path'], include_sfx)
                         del lease
@@ -2916,7 +2931,7 @@ class RoundtripPage(QWidget):
                 version='HighRes 1920' if variant=='highres' else '1152' if variant=='1152' else '原生目录'
                 self.model_label.setText(f'复用本机 Koharu · {version} · {path.name}')
             else:self.model_label.setText('复用本机 Koharu · 1152 ONNX · '+path.name)
-        else:self.model_label.setText('本机未找到 Koharu；可在「更换本机模型」里指定原有目录或 ONNX。无需下载其他模型即可手动画框。')
+        else:self.model_label.setText('本机未找到 Koharu。检测时会安装当前模型；手动画框不必先下载。')
 
     def reuse_model(self):
         self.model=service.existing_model(self.studio.state.config)
@@ -3229,9 +3244,7 @@ class RoundtripPage(QWidget):
                 self.settings.setValue('model',self.model)
                 self.model_status()
             else:
-                self.say('没有发现可用的本机 Koharu 模型。请打开“更换本机模型”，选择已安装的 1152 或 HighRes 模型目录；不会下载模型。')
-                self.configure_buttons()
-                return False
+                self.say('本机还没有 Koharu。开始检测时会安装当前选用的 Koharu 模型。')
         return True
 
     def _ensure_output_dir(self,anchor):

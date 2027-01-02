@@ -162,7 +162,9 @@ def model_session(path,cfg=None):
     # Official process-level opt-out must be set before importing ORT.
     import os
     os.environ.setdefault('ORT_DISABLE_TELEMETRY','1')
-    try:import onnxruntime as ort
+    try:
+        from .windows_gpu_runtime import load_onnxruntime
+        ort = load_onnxruntime()
     except ImportError as exc:raise ValueError('这个 ONNX 模型还缺 ONNX Runtime 依赖；可改选原有 Folirina Koharu 模型目录。') from exc
     if not Path(path).is_file() or sha(Path(path))!=MODEL_SHA256:
         raise ValueError('请选择说明指定的 Koharu 1152 ONNX 文件；文件版本或校验值不匹配。')
