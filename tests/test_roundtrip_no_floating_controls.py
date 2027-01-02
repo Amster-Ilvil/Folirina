@@ -37,7 +37,7 @@ class RoundtripNativeWindows(unittest.TestCase):
                     page=main.loaded_page('roundtrip')
                     self.assertEqual([a.text() for a in page.upload_btn.menu().actions()],['导入图片','导入文件夹'])
                     self.assertFalse([k for k,v in vars(page).items() if isinstance(v,QPushButton) and v.isWindow()])
-                    with patch.object(QFileDialog,'getOpenFileName',return_value=(str(first),'')) as choose:
+                    with patch.object(QFileDialog,'getOpenFileNames',return_value=([str(first)],'')) as choose:
                         page.add_action.trigger()
                         choose.assert_called_once()
                         self.assertIs(choose.call_args.args[0],page)
@@ -48,7 +48,7 @@ class RoundtripNativeWindows(unittest.TestCase):
                     self.assertEqual(set(page.pages),{'page-one','page-two'})
                     self.assertEqual(visible_native()-baseline,{main})
                     self.assertTrue(callable(page.open_project_pairs))
-                    self.assertTrue(callable(getattr(main, 'open_text_layer_replace', None)))
+                    self.assertTrue(callable(main.open_text_layer_replace))
                     from manga_hd_transfer.modes.registry import SUPPORTED_MODES
                     self.assertNotIn('mtu_replace',SUPPORTED_MODES)
                     self.assertIs(page.single_flow.itemAtPosition(0,1).widget(),page.detect_btn)
