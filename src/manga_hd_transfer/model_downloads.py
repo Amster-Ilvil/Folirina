@@ -94,6 +94,7 @@ def model_local_paths() -> dict[str, Path]:
         "rtdetr_v2": root / "rtdetr_v2" / "comic-text-and-bubble-detector",
         "sam2": root / "sam2" / "sam2.1_hiera_tiny.pt",
         "koharu_layout": root / "koharu_layout" / "koharu-layout-rfdetr-seg-2xl-1152",
+        "koharu_layout_highres": root / "koharu_layout" / "koharu-layout-highres",
         "lama_manga": root / "inpainting" / "lama-manga.safetensors",
         "aot_inpainting": root / "inpainting" / "aot-inpainting",
         "flux2_klein": root / "inpainting" / "FLUX.2-klein-base-4B",
@@ -318,20 +319,120 @@ def _copytree_replace(source: Path, destination: Path) -> Path:
     return destination
 
 
+KOHARU_HIGHRES_REPO = "mayocream/koharu-layout-highres"
+KOHARU_HIGHRES_REVISION = "68077eb09401a46e548190ff2786bd405113ea8b"
+KOHARU_HIGHRES_SHA256 = "03de2f77281974f5084cdd8652ace2b55dc15ac0378aed66654e62537cdda255"
+KOHARU_CLASS_NAMES = ("text", "onomatopoeia", "bubble", "panel")
+
+
+def _koharu_config_payload(model_dir: Path) -> dict[str, Any] | None:
+    for name in ("inference_config.json", "config.json"):
+        path = model_dir / name
+        if not path.is_file():
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
 def koharu_variant_for_model_dir(path: str | Path | None) -> str | None:
     """Read the declared Koharu network resolution without guessing by name."""
     if not path:
         return None
-    model_dir = Path(path).expanduser()
+    payload = _koharu_config_payload(Path(path).expanduser())
+    if payload is None:
+        return None
     try:
-        resolution = int(json.loads((model_dir / "inference_config.json").read_text(encoding="utf-8")).get("resolution", 1152))
-    except (OSError, ValueError, TypeError):
+        resolution = int(payload.get("resolution", 1152))
+    except (TypeError, ValueError):
         return None
     if resolution == 1152:
         return "1152"
     if resolution == 1920:
         return "highres"
     return None
+
+
+def _koharu_load_model_source(resolution: int) -> str:
+    names = ", ".join(repr(name) for name in KOHARU_CLASS_NAMES)
+    return (
+        '"""SafeTensors-only loader for KoharuLayout RF-DETR Seg 2XL."""\n\n'
+        "from __future__ import annotations\n\n"
+        "from pathlib import Path\n"
+        "import warnings\n\n"
+        "from rfdetr import RFDETRSeg2XLarge\n"
+        "from rfdetr.config import PretrainWeightsCompatibilityWarning\n"
+        "from safetensors.torch import load_file\n\n\n"
+        f"CLASS_NAMES = [{names}]\n\n\n"
+        "def load_model(weights: str | Path) -> RFDETRSeg2XLarge:\n"
+        "    with warnings.catch_warnings():\n"
+        "        warnings.simplefilter(\"ignore\", PretrainWeightsCompatibilityWarning)\n"
+        "        model = RFDETRSeg2XLarge(\n"
+        "            pretrain_weights=None,\n"
+        f"            resolution={int(resolution)},\n"
+        "            num_select=160,\n"
+        "            num_classes=len(CLASS_NAMES),\n"
+        "        )\n"
+        "    incompatible = model.model.model.load_state_dict(load_file(str(weights), device=\"cpu\"), strict=True)\n"
+        "    if incompatible.missing_keys or incompatible.unexpected_keys:\n"
+        "        raise RuntimeError(f\"Incompatible weights: {incompatible}\")\n"
+        "    model.model.class_names = CLASS_NAMES.copy()\n"
+        "    return model\n"
+    )
+
+
+def ensure_koharu_runtime_files(model_dir: str | Path) -> bool:
+    """Make an official Koharu snapshot loadable by Folirina.
+
+    The 1152 repository already ships ``inference_config.json`` and
+    ``load_model.py``.  HighRes publishes ``config.json`` plus weights only, so
+    Folirina writes the missing Folirina-facing files in place when the
+    checkpoint and declared resolution are present.
+    """
+    root = Path(model_dir).expanduser()
+    if not root.is_dir() or not (root / "model.safetensors").is_file():
+        return False
+    payload = _koharu_config_payload(root)
+    if payload is None:
+        return False
+    try:
+        resolution = int(payload.get("resolution", 1152))
+    except (TypeError, ValueError):
+        return False
+    if resolution not in {1152, 1920}:
+        return False
+    inference = root / "inference_config.json"
+    if not inference.is_file():
+        try:
+            inference.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            return False
+    loader = root / "load_model.py"
+    if not loader.is_file():
+        try:
+            loader.write_text(_koharu_load_model_source(resolution), encoding="utf-8")
+        except OSError:
+            return False
+    return all((root / name).is_file() for name in ("inference_config.json", "load_model.py", "model.safetensors"))
+
+
+def koharu_download_variant(config: PipelineConfig | None = None) -> str:
+    """Choose 1152 or HighRes from the active Folirina Koharu settings."""
+    if config is None:
+        return "1152"
+    path = getattr(getattr(config, "bubbles", None), "koharu_layout_model_path", None)
+    variant = koharu_variant_for_model_dir(path)
+    if variant:
+        return variant
+    try:
+        shape = int(getattr(getattr(config, "bubbles", None), "koharu_layout_shape", 1152) or 1152)
+    except (TypeError, ValueError):
+        shape = 1152
+    return "highres" if shape == 1920 else "1152"
 
 
 def koharu_model_dir_for_variant(variant: str, configured: str | Path | None = None) -> Path:
@@ -347,13 +448,10 @@ def koharu_model_dir_for_variant(variant: str, configured: str | Path | None = N
     )
     if configured and koharu_variant_for_model_dir(configured) == key:
         candidate = Path(configured).expanduser().resolve()
-        if all((candidate / name).is_file() for name in ("inference_config.json", "load_model.py", "model.safetensors")):
+        if ensure_koharu_runtime_files(candidate):
             return candidate
     for candidate in candidates:
-        if (
-            koharu_variant_for_model_dir(candidate) == key
-            and all((candidate / name).is_file() for name in ("inference_config.json", "load_model.py", "model.safetensors"))
-        ):
+        if koharu_variant_for_model_dir(candidate) == key and ensure_koharu_runtime_files(candidate):
             return candidate.resolve()
     return candidates[0]
 
@@ -371,7 +469,7 @@ def import_builtin_model(key: str, source: str | Path, config: PipelineConfig | 
         dst = _copytree_replace(src, paths[key])
         return ModelDownloadResult(key, MODEL_LABELS[key], str(dst), "RT-DETR-v2 已离线导入并自动配置。", {"bubbles.rtdetr_model_path": str(dst), "bubbles.rtdetr_allow_model_downloads": False})
     directory_models = {
-        "koharu_layout": ("inference_config.json", "load_model.py", "model.safetensors"),
+        "koharu_layout": ("model.safetensors",),
         "aot_inpainting": ("config.json", "model.safetensors"),
         "rorem_mixed": ("rorem-mixed-unet-q4_K.gguf", "sdxl-version-marker.safetensors"),
     }
@@ -382,10 +480,14 @@ def import_builtin_model(key: str, source: str | Path, config: PipelineConfig | 
         if key == "koharu_layout":
             variant = koharu_variant_for_model_dir(src)
             if variant is None:
-                raise ValueError("Koharu 模型仅支持 inference_config.json 声明分辨率为 1152 或 1920 的目录。")
+                raise ValueError(
+                    "Koharu 模型目录需要 model.safetensors，以及 inference_config.json 或官方 HighRes 的 config.json（分辨率 1152 或 1920）。"
+                )
             dst = koharu_model_dir_for_variant(variant)
             if src.resolve() != dst.resolve():
                 dst = _copytree_replace(src, dst)
+            if not ensure_koharu_runtime_files(dst):
+                raise ValueError("Koharu 模型已复制，但未能补齐 load_model.py / inference_config.json。")
             resolution = 1920 if variant == "highres" else 1152
             updates = {
                 "bubbles.koharu_layout_model_path": str(dst),
@@ -447,7 +549,13 @@ def import_builtin_model(key: str, source: str | Path, config: PipelineConfig | 
             updates["inpainting.lama_manga_command"] = command
     return ModelDownloadResult(key, MODEL_LABELS[key], str(dst), f"{MODEL_LABELS[key]} 已离线导入。", updates)
 
-def download_builtin_model(key: str, config: PipelineConfig, progress: ProgressFn | None = None) -> ModelDownloadResult:
+def download_builtin_model(
+    key: str,
+    config: PipelineConfig,
+    progress: ProgressFn | None = None,
+    *,
+    variant: str | None = None,
+) -> ModelDownloadResult:
     key = str(key)
     if key not in MODEL_LABELS:
         raise KeyError(f"unknown built-in model: {key}")
@@ -530,6 +638,40 @@ def download_builtin_model(key: str, config: PipelineConfig, progress: ProgressF
             {"bubbles.sam2_checkpoint": str(path), "bubbles.sam2_allow_model_downloads": False},
         )
 
+    chosen_koharu = str(variant or "").strip().lower() or koharu_download_variant(config)
+    if key == "koharu_layout" and chosen_koharu == "highres":
+        root = paths["koharu_layout_highres"]
+        root.mkdir(parents=True, exist_ok=True)
+        files = (
+            ("config.json", None),
+            ("model.safetensors", KOHARU_HIGHRES_SHA256),
+        )
+        for i, (name, digest) in enumerate(files):
+            def cb(done: int, total: int | None, msg: str, *, _i=i, _name=name):
+                if progress:
+                    progress(done, total, f"{_i + 1}/{len(files)} {_name}")
+            _download_file(
+                _hf_revision_fallback_urls(KOHARU_HIGHRES_REPO, name, KOHARU_HIGHRES_REVISION),
+                root / name,
+                sha256=digest,
+                progress=cb,
+                label=name,
+                timeout=180.0,
+            )
+        if not ensure_koharu_runtime_files(root):
+            raise RuntimeError("Koharu HighRes 下载完成，但未能生成 Folirina 所需的 load_model.py / inference_config.json。")
+        return ModelDownloadResult(
+            key, "Koharu Layout HighRes 1920", str(root),
+            "Koharu HighRes 1920 已下载并补齐 Folirina 加载文件；1152 权重保持不变。",
+            {
+                "bubbles.koharu_layout_model_path": str(root),
+                "bubbles.koharu_layout_shape": 1920,
+                "bubbles.koharu_layout_postprocess_max_side": 1920,
+                "ocr.koharu_layout_model_path": str(root),
+                "ocr.koharu_layout_shape": 1920,
+            },
+        )
+
     if key in {"koharu_layout", "aot_inpainting", "rorem_mixed"}:
         from .koharu_model_stack import model_spec
         spec = model_spec(key)
@@ -555,6 +697,8 @@ def download_builtin_model(key: str, config: PipelineConfig, progress: ProgressF
             )
         updates: dict[str, Any] = {}
         if key == "koharu_layout":
+            if not ensure_koharu_runtime_files(root):
+                raise RuntimeError("Koharu 1152 下载完成，但模型目录仍不完整。")
             updates.update({
                 "bubbles.koharu_layout_model_path": str(root),
                 "bubbles.koharu_layout_shape": 1152,
@@ -654,6 +798,8 @@ def model_candidate_paths(key: str, configured: str | Path | None = None) -> lis
 
 
 def model_path_complete(key: str, path: Path) -> bool:
+    if str(key) == "koharu_layout":
+        return ensure_koharu_runtime_files(path)
     required = DIRECTORY_MODEL_REQUIREMENTS.get(str(key))
     if required:
         return path.is_dir() and all((path / name).is_file() for name in required)

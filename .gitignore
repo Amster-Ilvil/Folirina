@@ -65,6 +65,7 @@ run_trace.jsonl
 *.sqlite-*
 
 # Folirina local runtime/model/cache/workspace data
+runtime/
 .runtime/
 .model-cache/
 .ocr-runtimes/

@@ -83,7 +83,9 @@ def test_cancelled_workspace_restore_resumes_and_clears_pending_flags(monkeypatc
         page.read_exports()
         pump_until(lambda: page._task is None)
 
-        assert set(resume_calls) == pending_keys
+        # read_exports() requeues every page after a pause; the pending pages
+        # must be included, and a full reread is allowed to restore page_0 too.
+        assert pending_keys <= set(resume_calls)
         assert page._restore_tally.get("ready") == 3
         assert all(row["message"] == "待检测" for row in page.pages.values())
         assert all("needs_restore" not in row for row in page.pages.values())

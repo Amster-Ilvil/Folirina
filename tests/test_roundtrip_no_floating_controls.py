@@ -48,7 +48,7 @@ class RoundtripNativeWindows(unittest.TestCase):
                     self.assertEqual(set(page.pages),{'page-one','page-two'})
                     self.assertEqual(visible_native()-baseline,{main})
                     self.assertTrue(callable(page.open_project_pairs))
-                    self.assertFalse(hasattr(main, 'open_text_layer_replace'))
+                    self.assertTrue(callable(getattr(main, 'open_text_layer_replace', None)))
                     from manga_hd_transfer.modes.registry import SUPPORTED_MODES
                     self.assertNotIn('mtu_replace',SUPPORTED_MODES)
                     self.assertIs(page.single_flow.itemAtPosition(0,1).widget(),page.detect_btn)

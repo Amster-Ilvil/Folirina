@@ -116,6 +116,10 @@ def _run_selftest_fixtures() -> dict:
         pair = PagePair(str(sp), str(tp), 0, 0, .99, .01, [])
         direct_cfg = cfg.model_copy(deep=True)
         direct_cfg.transfer.mode = "direct_patch"
+        # The release selftest is an offline synthetic fixture and must not
+        # require a downloaded Koharu checkpoint. Production Direct still
+        # defaults to the MR route, which needs a local model.
+        direct_cfg.direct_patch.mr_compat_direct = False
         direct_cfg.qa.fail_empty_mask_replace = False
         mtu_out = root / "out"
         _selftest_stage("direct_fixture_pipeline")
@@ -181,7 +185,7 @@ def _run_selftest_fixtures() -> dict:
 
         dsp,dtp=root/"direct_cn.png",root/"direct_jp.png"
         write_image(dsp,direct_page(True)); write_image(dtp,direct_page(False))
-        dcfg=PipelineConfig(); dcfg.transfer.mode="direct_patch"; dcfg.registration.backend="opencv"; dcfg.registration.feature="orb"; dcfg.registration.min_matches=6; dcfg.export.layer_bundle=False; dcfg.qa.fail_empty_mask_replace=False
+        dcfg=PipelineConfig(); dcfg.transfer.mode="direct_patch"; dcfg.direct_patch.mr_compat_direct=False; dcfg.registration.backend="opencv"; dcfg.registration.feature="orb"; dcfg.registration.min_matches=6; dcfg.export.layer_bundle=False; dcfg.qa.fail_empty_mask_replace=False
         dp=TransferPipeline(dcfg)
         _selftest_stage("direct_pipeline")
         dproject=dp.process_page(PagePair(str(dsp),str(dtp),0,0,.99,.01,[]),root/"direct_out")
@@ -415,7 +419,7 @@ def _run_selftest_fixtures() -> dict:
         proot=root/"passthrough_isolation"; proot.mkdir(parents=True,exist_ok=True)
         write_image(proot/"mask_transfer_mask.png",np.ones((20,20),np.uint8)*255)
         write_image(proot/"jp_layer_rgba.png",np.ones((20,20,4),np.uint8)*255)
-        pcfg=PipelineConfig(); pcfg.transfer.mode="direct_patch"; pcfg.export.layer_bundle=False
+        pcfg=PipelineConfig(); pcfg.transfer.mode="direct_patch"; pcfg.direct_patch.mr_compat_direct=False; pcfg.export.layer_bundle=False
         _selftest_stage("passthrough_pipeline")
         pproj=TransferPipeline(pcfg).process_page(
             fp_pair, proot, page_mark=PageMark(page_type="skip",origin="manual",reason="selftest")

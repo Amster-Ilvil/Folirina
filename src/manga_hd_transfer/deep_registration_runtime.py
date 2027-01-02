@@ -41,12 +41,18 @@ DEEP_MAX_MINOR = 13
 # a different Torch build after LightGlue/LoFTR created it.
 APPLE_TORCH_SPECS = ("torch==2.14.0", "torchvision==0.29.0")
 APPLE_ONNXRUNTIME_SPEC = "onnxruntime>=1.26,<1.31"
+# torch 2.16 removed the public ``torch.jit.script`` entry point (TorchScript).
+# RF-DETR 1.7.x (Koharu Layout) still calls it at import time, so an unpinned
+# ``pip install torch`` silently bricks the auto-prepared vision runtime with
+# "module 'torch.jit' has no attribute 'script'".  Keep the shared Windows and
+# Linux runtime on the newest verified Torch line instead.
+GENERAL_TORCH_SPECS = ("torch>=2.2,<2.16", "torchvision")
 
 
 def shared_torch_specs() -> list[str]:
     if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         return list(APPLE_TORCH_SPECS)
-    return ["torch", "torchvision"]
+    return list(GENERAL_TORCH_SPECS)
 
 
 def shared_runtime_base_specs() -> list[str]:
@@ -64,18 +70,27 @@ def shared_runtime_base_specs() -> list[str]:
 
 def _runtime_contract_issue(payload: dict[str, Any]) -> str:
     """Return a human-readable version drift reason for the shared runtime."""
-    if platform.system() != "Darwin" or platform.machine().lower() not in {"arm64", "aarch64"}:
-        return ""
-    actual_torch = str(payload.get("torch") or "").split("+", 1)[0]
-    actual_tv = str(payload.get("torchvision") or "").split("+", 1)[0]
-    expected_torch = "2.14.0"
-    expected_tv = "0.29.0"
-    mismatches: list[str] = []
-    if actual_torch != expected_torch:
-        mismatches.append(f"Torch {actual_torch or 'unknown'} != {expected_torch}")
-    if actual_tv != expected_tv:
-        mismatches.append(f"torchvision {actual_tv or 'unknown'} != {expected_tv}")
-    return "; ".join(mismatches)
+    if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        actual_torch = str(payload.get("torch") or "").split("+", 1)[0]
+        actual_tv = str(payload.get("torchvision") or "").split("+", 1)[0]
+        expected_torch = "2.14.0"
+        expected_tv = "0.29.0"
+        mismatches: list[str] = []
+        if actual_torch != expected_torch:
+            mismatches.append(f"Torch {actual_torch or 'unknown'} != {expected_torch}")
+        if actual_tv != expected_tv:
+            mismatches.append(f"torchvision {actual_tv or 'unknown'} != {expected_tv}")
+        return "; ".join(mismatches)
+    # Windows / Linux: RF-DETR 1.7.x (Koharu Layout) executes torch.jit.script
+    # at import time, and Torch >= 2.16 no longer exposes it. Treat such an
+    # environment as drifted so ensure_runtime() downgrades Torch in place
+    # instead of only failing later inside the vision model probe.
+    if payload.get("torchscript") is False:
+        actual_torch = str(payload.get("torch") or "unknown").split("+", 1)[0]
+        return (
+            f"Torch {actual_torch} 缺少 torch.jit.script（RF-DETR 1.7 / Koharu Layout 需要 torch<2.16）"
+        )
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,9 +298,10 @@ def _runtime_marker(py: Path) -> tuple[bool, str, dict[str, Any]]:
         "import json,platform; import torch,torchvision,kornia,lightglue; "
         "from importlib.metadata import version; "
         "mps=bool(getattr(torch.backends,'mps',None) and torch.backends.mps.is_available()); "
+        "torchscript=bool(callable(getattr(getattr(torch,'jit',None),'script',None))); "
         "print(json.dumps({'torch':version('torch'),'torchvision':version('torchvision'),"
         "'kornia':version('kornia'),'lightglue':getattr(lightglue,'__version__','source'),"
-        "'machine':platform.machine(),'mps':mps}))"
+        "'machine':platform.machine(),'mps':mps,'torchscript':torchscript}))"
     )
     try:
         proc = subprocess.run([str(py), "-c", script], capture_output=True, text=True, timeout=90, env=_install_env())
@@ -388,7 +404,7 @@ def ensure_runtime(progress: ProgressFn | None = None) -> DeepRegistrationRuntim
         # A previously-created runtime may still import successfully while
         # carrying an older Torch build. Repair only the shared base contract;
         # keep already-installed optional models and LightGlue intact.
-        _emit(progress, "检测到 Apple Silicon 共享运行时版本漂移，原位修复：" + contract_issue)
+        _emit(progress, "检测到共享运行时版本漂移，原位修复：" + contract_issue)
         _pip_install(py, shared_runtime_base_specs(), progress)
 
     ok, detail, payload = _runtime_marker(py)
@@ -396,7 +412,7 @@ def ensure_runtime(progress: ProgressFn | None = None) -> DeepRegistrationRuntim
         raise RuntimeError("独立 LightGlue / LoFTR 环境安装后仍无法导入。\n" + detail[-5000:])
     contract_issue = _runtime_contract_issue(payload)
     if contract_issue:
-        raise RuntimeError("独立 LightGlue / LoFTR 环境修复后仍不符合 Apple Silicon 运行时合同：" + contract_issue)
+        raise RuntimeError("独立 LightGlue / LoFTR 环境修复后仍不符合共享运行时合同：" + contract_issue)
     runtime_status.cache_clear()
     status = runtime_status()
     if not status.ready:

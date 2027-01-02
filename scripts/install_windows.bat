@@ -1,0 +1,53 @@
+@echo off
+chcp 65001 >nul
+rem Folirina Windows source install (counterpart of scripts/install_macos.command)
+setlocal EnableExtensions
+cd /d "%~dp0\.."
+
+set "PY="
+where py >nul 2>nul
+if not errorlevel 1 (
+    for %%V in (3.13 3.12 3.11) do (
+        if not defined PY (
+            py -%%V -c "import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)" >nul 2>nul
+            if not errorlevel 1 set "PY=py -%%V"
+        )
+    )
+)
+if not defined PY (
+    where python >nul 2>nul && set "PY=python"
+)
+if not defined PY (
+    echo [Folirina] Python 3.11+ was not found. Install Python 3.11-3.13 and enable Add to PATH.
+    exit /b 1
+)
+%PY% -c "import sys; raise SystemExit(0 if sys.version_info >= (3,11) else 1)" >nul 2>nul
+if errorlevel 1 (
+    echo [Folirina] Python 3.11 or newer is required.
+    exit /b 1
+)
+if not exist "%SystemRoot%\System32\vcruntime140.dll" (
+    echo [Folirina] Microsoft Visual C++ Redistributable x64 is missing.
+    echo [Folirina] Torch / Koharu cannot load without it. Install:
+    echo [Folirina] https://aka.ms/vs/17/release/vc_redist.x64.exe
+)
+
+if not exist ".venv\Scripts\python.exe" (
+    echo [Folirina] Creating local .venv ...
+    %PY% -m venv .venv
+    if errorlevel 1 (
+        echo [Folirina] Failed to create .venv.
+        exit /b 1
+    )
+)
+
+echo [Folirina] Installing GUI dependencies ...
+".venv\Scripts\python.exe" -m pip install --upgrade pip setuptools wheel
+if errorlevel 1 exit /b 1
+".venv\Scripts\python.exe" -m pip install -e ".[gui,roundtrip]"
+if errorlevel 1 (
+    echo [Folirina] Dependency install failed. Check the network or proxy and retry.
+    exit /b 1
+)
+echo [Folirina] Install complete. Run scripts\launch_windows.bat
+exit /b 0

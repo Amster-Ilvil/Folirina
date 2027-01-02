@@ -37,6 +37,9 @@ def test_active_modes_are_unique_and_available():
 def test_desktop_entrypoints_and_platform_icons_present():
     assert (ROOT / "run_gui.py").is_file()
     assert (ROOT / "scripts" / "build_desktop.py").is_file()
+    assert (ROOT / "scripts" / "install_windows.bat").is_file()
+    assert (ROOT / "scripts" / "launch_windows.bat").is_file()
+    assert (ROOT / "start_folirina.bat").is_file()
     for filename in ("icon.ico", "icon.icns", "icon.png"):
         assert (ROOT / "assets" / filename).stat().st_size > 0
 

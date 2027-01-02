@@ -155,6 +155,11 @@ class RoundtripTask(QThread):
         self.jobs=jobs
         self.out=out
         self.model=model
+        self.interrupted=False
+
+    def requestInterruption(self):
+        self.interrupted=True
+        super().requestInterruption()
 
     def _detect_and_clean(self):
         try:session=service.model_session(*self.model)
@@ -4850,6 +4855,7 @@ class RoundtripPage(QWidget):
         row=self.pages[key]
         if self._mode=='restore_workspace':
             row.update(val['restored_row'])
+            row.pop('needs_restore', None)
             status=val['status']
             self._restore_tally[status]=self._restore_tally.get(status,0)+1
             self.paint_queue(key)
@@ -5165,7 +5171,7 @@ class RoundtripPage(QWidget):
     def ended(self):
         t=self._task
         if t is None:return
-        cancelled=t.isInterruptionRequested() or bool(
+        cancelled=t.isInterruptionRequested() or bool(getattr(t, 'interrupted', False)) or bool(
             self._mode=='batch_direct_finish' and (self._batch_direct_run or {}).get('stop_requested'))
         self._task=None;t.deleteLater()
         if self._mode=='restore_workspace':

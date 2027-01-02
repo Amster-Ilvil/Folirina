@@ -81,7 +81,7 @@ python -m pip install -e ".[gui]"
 python run_gui.py
 ```
 
-Windows PowerShell 将激活命令改为 `.venv\Scripts\Activate.ps1`，其余步骤相同（`python3` 改为 `python`）。
+Windows 可直接运行 `scripts\install_windows.bat`，然后运行 `scripts\launch_windows.bat`（或根目录的 `start_folirina.bat`）。也可以在 PowerShell 中把激活命令改为 `.venv\Scripts\Activate.ps1`，其余步骤相同（`python3` 改为 `python`）。可选模型（Koharu / Torch）需要 [Microsoft Visual C++ Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
 自行构建桌面包：`python -m pip install pyinstaller`，然后 `python scripts/build_desktop.py --clean`。macOS 可再运行 `bash scripts/build_macos_dmg.sh`。
 

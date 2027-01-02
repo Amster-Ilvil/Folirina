@@ -176,6 +176,32 @@ def _install_koharu_layout(py: Path, progress: ProgressFn | None) -> None:
     deep_pip_install(py, ["rfdetr>=1.7,<1.8", "safetensors>=0.4", "pillow>=9.4", "einops>=0.8", "rich>=13"], progress)
 
 
+def _ensure_compatible_torch(py: Path, progress: ProgressFn | None) -> None:
+    """Keep the isolated venv on a Torch build the vision stack can import.
+
+    Torch 2.16 removed ``torch.jit.script``; RF-DETR 1.7.x (Koharu Layout)
+    executes it at import time, so a previously created venv that was upgraded
+    to the newest Torch would otherwise fail forever after installing only
+    ``rfdetr``.  Downgrade/repair Torch in place before the per-model install.
+    """
+    script = (
+        "import torch; "
+        "raise SystemExit(0 if callable(getattr(getattr(torch,'jit',None),'script',None)) else 3)"
+    )
+    try:
+        proc = subprocess.run(
+            [str(py), "-c", script], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120, env=deep_install_env(),
+        )
+    except Exception as exc:
+        _emit(progress, f"检查独立环境 Torch 兼容性失败：{exc}")
+        return
+    if proc.returncode == 0:
+        return
+    _emit(progress, "独立环境 Torch 缺少 torch.jit.script（Torch ≥2.16 已移除），安装兼容版本 torch<2.16 …")
+    deep_pip_install(py, list(shared_torch_specs()), progress)
+
+
 def ensure_runtime(key: str, progress: ProgressFn | None = None) -> VisionRuntimeStatus:
     key = str(key)
     # Dependency installation can change importability inside this process.
@@ -194,6 +220,7 @@ def ensure_runtime(key: str, progress: ProgressFn | None = None) -> VisionRuntim
     if status.ready:
         _emit(progress, status.detail)
         return status
+    _ensure_compatible_torch(py, progress)
     if key == "mangalens":
         _install_mangalens(py, progress)
     elif key == "ysg_obb":
