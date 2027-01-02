@@ -169,7 +169,7 @@ def model_session(path,cfg=None):
     # Apple Silicon uses the same CoreML GPU session as MR detection. CPU keeps
     # the older allocator limits, because the 1152 masks are large.
     from .mr_compat_direct import inference_providers, _open_onnx_session
-    if inference_providers()[0] == "CoreMLExecutionProvider":
+    if inference_providers()[0] != "CPUExecutionProvider":
         try:
             return _open_onnx_session(path)
         except Exception:

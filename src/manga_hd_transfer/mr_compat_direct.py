@@ -46,7 +46,13 @@ def _coreml_cache_dir():
 
 
 def inference_providers():
-    """Prefer Apple GPU through CoreML on Apple Silicon, then fall back to CPU."""
+    """Prefer a GPU execution provider, then fall back to CPU.
+
+    Apple Silicon uses CoreML.  Windows and Linux use CUDA when the installed
+    ONNX Runtime exposes it, which is the same split comic-translate uses with
+    onnxruntime-gpu.  DirectML is the Windows fallback used by BallonsTranslator
+    forks and manga-translator-ui for AMD/Intel adapters.  CPU stays last.
+    """
     try:
         import onnxruntime as ort
         available = {str(item) for item in ort.get_available_providers()}
@@ -55,6 +61,13 @@ def inference_providers():
     apple = platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}
     if apple and "CoreMLExecutionProvider" in available:
         return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+    preferred = str(os.environ.get("MHD_VISION_DEVICE", "") or "").strip().lower()
+    if preferred == "cpu":
+        return ["CPUExecutionProvider"]
+    if "CUDAExecutionProvider" in available:
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if platform.system() == "Windows" and "DmlExecutionProvider" in available:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
     return ["CPUExecutionProvider"]
 
 
@@ -75,6 +88,14 @@ def _open_onnx_session(path):
             return ort.InferenceSession(
                 str(path), sess_options=options, providers=providers, provider_options=provider_options
             )
+        except Exception:
+            pass
+    elif providers[0] in {"CUDAExecutionProvider", "DmlExecutionProvider"}:
+        # DirectML rejects the memory-pattern planner used by the CPU session.
+        options.enable_mem_pattern = False
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        try:
+            return ort.InferenceSession(str(path), sess_options=options, providers=providers)
         except Exception:
             pass
     options.enable_cpu_mem_arena = False

@@ -83,6 +83,8 @@ python run_gui.py
 
 Windows 可直接运行 `scripts\install_windows.bat`，然后运行 `scripts\launch_windows.bat`（或根目录的 `start_folirina.bat`）。也可以在 PowerShell 中把激活命令改为 `.venv\Scripts\Activate.ps1`，其余步骤相同（`python3` 改为 `python`）。可选模型（Koharu / Torch）需要 [Microsoft Visual C++ Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe)。
 
+Windows 上 PyPI 的默认 Torch 是 CPU 版。安装脚本会用 `nvidia-smi` 检查驱动；发现 CUDA 12.6 或更新的 NVIDIA 驱动后，独立模型环境会改装对应的 CUDA Torch（`cu126` / `cu130` / `cu132`），Koharu、LightGlue、YOLO 和 SAM 即可走 GPU。没有 NVIDIA 驱动时继续用 CPU。ONNX 路径在运行时提供 `CUDAExecutionProvider` 或 `DmlExecutionProvider` 时也会优先使用 GPU。
+
 自行构建桌面包：`python -m pip install pyinstaller`，然后 `python scripts/build_desktop.py --clean`。macOS 可再运行 `bash scripts/build_macos_dmg.sh`。
 
 ## Star History

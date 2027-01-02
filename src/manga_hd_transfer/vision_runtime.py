@@ -36,7 +36,7 @@ from .deep_registration_runtime import (
     _install_env as deep_install_env,
     _pip_install as deep_pip_install,
     _run as deep_run,
-    shared_torch_specs,
+    install_shared_torch,
 )
 
 ProgressFn = Callable[[str], None]
@@ -146,7 +146,8 @@ def _install_rtdetr(py: Path, progress: ProgressFn | None) -> None:
 
 def _install_sam2(py: Path, progress: ProgressFn | None) -> None:
     _emit(progress, "在独立 Torch venv 中安装 SAM 2.1 运行依赖；macOS 禁用 CUDA 扩展。")
-    deep_pip_install(py, [*shared_torch_specs(), "hydra-core>=1.3.2", "iopath>=0.1.10", "tqdm>=4.66.1", "pillow>=9.4"], progress)
+    deep_pip_install(py, ["hydra-core>=1.3.2", "iopath>=0.1.10", "tqdm>=4.66.1", "pillow>=9.4"], progress)
+    install_shared_torch(py, progress)
     urls = [
         "https://github.com/facebookresearch/sam2/archive/refs/heads/main.zip",
         "https://codeload.github.com/facebookresearch/sam2/zip/refs/heads/main",
@@ -185,21 +186,28 @@ def _ensure_compatible_torch(py: Path, progress: ProgressFn | None) -> None:
     ``rfdetr``.  Downgrade/repair Torch in place before the per-model install.
     """
     script = (
-        "import torch; "
-        "raise SystemExit(0 if callable(getattr(getattr(torch,'jit',None),'script',None)) else 3)"
+        "import json,torch; "
+        "print(json.dumps({'torchscript': bool(callable(getattr(getattr(torch,'jit',None),'script',None))),"
+        "'cuda_built': bool(getattr(torch.version,'cuda',None))}))"
     )
     try:
         proc = subprocess.run(
             [str(py), "-c", script], capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=120, env=deep_install_env(),
         )
+        payload = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.returncode == 0 else {}
     except Exception as exc:
         _emit(progress, f"检查独立环境 Torch 兼容性失败：{exc}")
         return
-    if proc.returncode == 0:
+    from .cuda_runtime import cuda_torch_plan
+    needs_cuda = cuda_torch_plan() is not None and not payload.get("cuda_built")
+    if payload.get("torchscript") and not needs_cuda:
         return
-    _emit(progress, "独立环境 Torch 缺少 torch.jit.script（Torch ≥2.16 已移除），安装兼容版本 torch<2.16 …")
-    deep_pip_install(py, list(shared_torch_specs()), progress)
+    if needs_cuda:
+        _emit(progress, "检测到 NVIDIA GPU，但独立环境还是 CPU 版 Torch，正在改装 CUDA 构建…")
+    else:
+        _emit(progress, "独立环境 Torch 缺少 torch.jit.script（Torch ≥2.16 已移除），安装兼容版本 torch<2.16 …")
+    install_shared_torch(py, progress)
 
 
 def ensure_runtime(key: str, progress: ProgressFn | None = None) -> VisionRuntimeStatus:
@@ -233,6 +241,9 @@ def ensure_runtime(key: str, progress: ProgressFn | None = None) -> VisionRuntim
         _install_koharu_layout(py, progress)
     else:
         raise ValueError(key)
+    # Model packages often depend on torch and can replace a CUDA wheel with
+    # the CPU build from PyPI. Put the machine's Torch contract back afterwards.
+    install_shared_torch(py, progress)
     ok, detail = _feature_marker(py, key)
     if not ok:
         raise RuntimeError(f"{key} 独立运行环境安装后仍无法导入。\n{detail}")

@@ -924,7 +924,8 @@ class ModelPage(QWidget):
             extra = f" · {chip}" if chip else ""
             if memory:
                 extra += f" · 内存 {memory:g}GB"
-            extra += f" · MPS {precision}"
+            if self._platform_family == "macos":
+                extra += f" · MPS {precision}"
         except Exception:
             extra = ""
         self.device_status.setText(f"计划设备：{selected} · {detail}{extra}")

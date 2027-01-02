@@ -49,5 +49,11 @@ if errorlevel 1 (
     echo [Folirina] Dependency install failed. Check the network or proxy and retry.
     exit /b 1
 )
+echo [Folirina] Checking NVIDIA CUDA driver ...
+".venv\Scripts\python.exe" -c "from manga_hd_transfer.cuda_runtime import cuda_torch_plan, probe_nvidia; gpu=probe_nvidia(); plan=cuda_torch_plan(gpu); print('[Folirina] ' + (gpu.detail if gpu.present else 'No NVIDIA driver; models will use CPU until a CUDA GPU is available.')); print('[Folirina] CUDA Torch plan: ' + (plan.tag + ' torch ' + plan.torch_version if plan else 'CPU'))"
+if errorlevel 1 (
+    echo [Folirina] GPU probe failed; the app can still start and will use CPU.
+)
 echo [Folirina] Install complete. Run scripts\launch_windows.bat
+echo [Folirina] First Koharu / LightGlue install prepares the isolated Torch runtime. NVIDIA machines get the CUDA wheel.
 exit /b 0

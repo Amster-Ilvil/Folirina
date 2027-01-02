@@ -79,7 +79,19 @@ def probe_components(config: PipelineConfig | None = None, *, deep: bool = False
         elif platform.system() == "Darwin":
             cuda_detail = "macOS Studio 默认使用 Apple MPS；Windows/Linux NVIDIA 显卡在任务启动时再验证。"
         else:
-            cuda_detail = "PyTorch 已检测；任务启动时再验证 NVIDIA CUDA，失败自动回退 CPU。"
+            try:
+                from .cuda_runtime import cuda_torch_plan, probe_nvidia
+                gpu = probe_nvidia()
+                plan = cuda_torch_plan(gpu)
+            except Exception:
+                gpu = None
+                plan = None
+            if gpu is not None and gpu.present and plan is not None:
+                cuda_detail = f"{gpu.detail}；独立环境会安装 CUDA Torch {plan.torch_version}（{plan.tag}），任务启动时再验证。"
+            elif gpu is not None and gpu.present:
+                cuda_detail = gpu.detail
+            else:
+                cuda_detail = "未检测到可用的 NVIDIA 驱动；任务启动时再验证 CUDA，失败自动回退 CPU。"
     rows["cuda"] = ComponentStatus("cuda", "NVIDIA CUDA", cuda_ready, torch_ok, cuda_detail, "accelerator")
     local_models = model_local_paths()
     lg_weights = local_models["lightglue"].is_file()

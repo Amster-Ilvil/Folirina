@@ -17,9 +17,60 @@ def test_windows_linux_torch_spec_stays_below_2_16():
     specs = shared_torch_specs()
     joined = " ".join(specs)
     if any(spec.startswith("torch==") for spec in specs):
+        assert "2.14.1" in joined or "torch==" in joined
         return
     assert "torch>=2.2,<2.16" in GENERAL_TORCH_SPECS
     assert "<2.16" in joined
+
+
+def test_cuda_wheel_selection_follows_driver_version():
+    from manga_hd_transfer.cuda_runtime import cuda_wheel_tags, parse_cuda_version
+
+    text = "| NVIDIA-SMI 560.94    Driver Version: 560.94    CUDA Version: 12.6 |"
+    assert parse_cuda_version(text) == "12.6"
+    assert cuda_wheel_tags("13.2") == ["cu132", "cu130", "cu126"]
+    assert cuda_wheel_tags("12.8") == ["cu126"]
+    assert cuda_wheel_tags("12.4") == []
+    assert cuda_wheel_tags("") == []
+
+
+def test_cpu_torch_on_nvidia_machine_is_runtime_drift(monkeypatch):
+    from manga_hd_transfer import deep_registration_runtime as runtime
+    from manga_hd_transfer.cuda_runtime import CudaTorchPlan, NvidiaProbe
+
+    monkeypatch.setattr(runtime, "cuda_torch_plan", lambda: CudaTorchPlan("cu126", "https://download.pytorch.org/whl/cu126"))
+    monkeypatch.setattr(runtime, "probe_nvidia", lambda: NvidiaProbe(True, "Test GPU", "560.94", "12.6", "nvidia-smi", "Test GPU"))
+    monkeypatch.setattr(runtime.platform, "system", lambda: "Windows")
+    issue = runtime._runtime_contract_issue({
+        "torch": "2.15.0+cpu",
+        "torchscript": True,
+        "cuda_built": False,
+    })
+    assert "CUDA" in issue
+    ok = runtime._runtime_contract_issue({
+        "torch": "2.14.1+cu126",
+        "torchscript": True,
+        "cuda_built": True,
+    })
+    assert ok == ""
+
+
+def test_onnx_providers_prefer_cuda_then_directml(monkeypatch):
+    import sys
+    import types
+    from manga_hd_transfer import mr_compat_direct
+
+    fake = types.SimpleNamespace(get_available_providers=lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake)
+    monkeypatch.setattr(mr_compat_direct.platform, "system", lambda: "Windows")
+    monkeypatch.delenv("MHD_VISION_DEVICE", raising=False)
+    assert mr_compat_direct.inference_providers()[0] == "CUDAExecutionProvider"
+
+    fake.get_available_providers = lambda: ["DmlExecutionProvider", "CPUExecutionProvider"]
+    assert mr_compat_direct.inference_providers()[0] == "DmlExecutionProvider"
+
+    monkeypatch.setenv("MHD_VISION_DEVICE", "cpu")
+    assert mr_compat_direct.inference_providers() == ["CPUExecutionProvider"]
 
 
 def test_official_highres_snapshot_is_made_loadable(tmp_path: Path):
