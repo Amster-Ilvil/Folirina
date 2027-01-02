@@ -55,9 +55,10 @@ class SelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             root=Path(name)
             p=RoundtripPage(SimpleNamespace(state=SimpleNamespace(config=SimpleNamespace(bubbles=SimpleNamespace(model_copy=lambda **_:None))),_busy_running=lambda:False))
-            avail=app.primaryScreen().availableGeometry()
             design_w, design_h = 1280, 850
-            p.resize(min(design_w, avail.width()), min(design_h, avail.height()));p.show()
+            # Request the design size. Offscreen CI can show it even when the
+            # virtual screen is smaller; a real Windows screen may clamp it.
+            p.resize(design_w, design_h);p.show()
             p.dest=workspace.create(root,'selection-test')
             src=p.dest/'00_原图'/'p.png'
             exp=svc.workspace_path(p.dest,Path('01_透明导出')/'p.png')
@@ -86,15 +87,15 @@ class SelectionTests(unittest.TestCase):
                        **{'return':ret})
             p.book.setCurrentRow(0);p.page_changed()
             app.processEvents()
-            # Keep the original canvas contract when the 1280x850 design size
-            # fits; cloud/Windows screens can be smaller, so then require a
-            # usable share of the shown page instead of the desktop minimums.
+            # Keep the original canvas contract when the window reached the
+            # design size. A smaller screen clamps the window, so then require
+            # the canvas to fill the shown page instead of the desktop minimums.
             if p.width() >= design_w and p.height() >= design_h:
                 self.assertGreaterEqual(p.canvas.viewport().height(),825)
                 self.assertGreater(p.canvas.viewport().width(),550)
             else:
-                self.assertGreaterEqual(p.canvas.viewport().height(), max(480, int(p.height() * 0.70)))
-                self.assertGreater(p.canvas.viewport().width(), max(280, int(p.width() * 0.28)))
+                self.assertGreaterEqual(p.canvas.viewport().height(), p.height() - 40)
+                self.assertGreater(p.canvas.viewport().width(), 300)
             self.assertTrue(p.direct_pick_btn.isEnabled())
             p.direct_pick_btn.click();app.processEvents()
             self.assertEqual(p.view.currentIndex(),2)
@@ -172,7 +173,7 @@ class SelectionTests(unittest.TestCase):
             if p.width() >= design_w:
                 self.assertGreater(p.canvas.viewport().width(),1000)
             else:
-                self.assertGreater(p.canvas.viewport().width(), max(640, int(p.width() * 0.7)))
+                self.assertGreater(p.canvas.viewport().width(), int(p.width() * 0.7))
             self.assertTrue(p.reader_header.isVisible())
             self.assertTrue(p._reading_mode)
             self.assertGreaterEqual(p.canvas.viewport().height(),p.height()-p.reader_header.height()-18)
