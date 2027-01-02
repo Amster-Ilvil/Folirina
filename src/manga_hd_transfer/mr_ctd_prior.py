@@ -58,6 +58,9 @@ def _session(path, mtime_ns):
     options.inter_op_num_threads = 1
     from .mr_compat_direct import inference_providers
     providers = inference_providers()
+    if providers and providers[0] == "DmlExecutionProvider":
+        # DirectML rejects the memory-pattern planner used by the CPU session.
+        options.enable_mem_pattern = False
     try:
         return ort.InferenceSession(path, sess_options=options, providers=providers)
     except Exception:

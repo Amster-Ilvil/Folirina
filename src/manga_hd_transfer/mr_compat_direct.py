@@ -65,6 +65,8 @@ def inference_providers():
     if preferred == "cpu":
         return ["CPUExecutionProvider"]
     if "CUDAExecutionProvider" in available:
+        from .windows_gpu_runtime import preload_cuda_libraries
+        preload_cuda_libraries()
         return ["CUDAExecutionProvider", "CPUExecutionProvider"]
     if platform.system() == "Windows" and "DmlExecutionProvider" in available:
         return ["DmlExecutionProvider", "CPUExecutionProvider"]

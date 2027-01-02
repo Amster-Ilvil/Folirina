@@ -4840,10 +4840,39 @@ class RoundtripPage(QWidget):
         t=RoundtripTask(mode,jobs,self.dest,(self.model,self.studio.state.config.bubbles.model_copy(deep=True)),parent=self)
         self._task=t
         # Keep restore callbacks on the GUI thread. The worker only emits.
+        # Connect QObject methods, not a replaced Python attribute: the restore
+        # test swaps ``ended`` and a queued call to that plain function can miss
+        # the GUI thread on some Python builds.
         queued=Qt.ConnectionType.QueuedConnection
         t.result.connect(self.done_one,queued);t.fault.connect(self.fail_one,queued)
-        t.progress.connect(self.tick,queued);t.finished.connect(self.ended,queued)
+        t.progress.connect(self.tick,queued);t.finished.connect(self._task_finished,queued)
         self.configure_buttons();t.start()
+        self._watch_task_finish()
+
+    def _task_finished(self):
+        if self._task is None:
+            return
+        self.ended()
+
+    def _watch_task_finish(self):
+        timer=getattr(self,'_task_finish_timer',None)
+        if timer is None:
+            timer=QTimer(self);timer.setInterval(30)
+            timer.timeout.connect(self._reap_finished_task)
+            self._task_finish_timer=timer
+        timer.start()
+
+    def _reap_finished_task(self):
+        task=self._task
+        if task is None:
+            timer=getattr(self,'_task_finish_timer',None)
+            if timer is not None:timer.stop()
+            return
+        if not task.isFinished():
+            return
+        # The thread is done. Give result signals already posted to this
+        # thread one more turn, then clear the busy flag if finished was missed.
+        QTimer.singleShot(0,self._task_finished)
 
     def tick(self,i,n,key):
         total=max(1,int(n))
@@ -5173,6 +5202,8 @@ class RoundtripPage(QWidget):
     def ended(self):
         t=self._task
         if t is None:return
+        timer=getattr(self,'_task_finish_timer',None)
+        if timer is not None:timer.stop()
         cancelled=t.isInterruptionRequested() or bool(getattr(t, 'interrupted', False)) or bool(
             self._mode=='batch_direct_finish' and (self._batch_direct_run or {}).get('stop_requested'))
         self._task=None;t.deleteLater()

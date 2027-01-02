@@ -55,6 +55,48 @@ def test_cpu_torch_on_nvidia_machine_is_runtime_drift(monkeypatch):
     assert ok == ""
 
 
+def test_windows_onnx_plan_ignores_software_adapters_and_prefers_cuda():
+    from manga_hd_transfer.cuda_runtime import NvidiaProbe
+    from manga_hd_transfer.windows_gpu_runtime import DxgiAdapter, hardware_adapters, onnx_runtime_plan
+
+    software = DxgiAdapter("Microsoft Basic Render Driver", 0x1414, 0x008C, 0, 8190, 2)
+    virtual = DxgiAdapter("Virtual Display Driver", 0, 0, 0, 0, 0)
+    amd = DxgiAdapter("AMD Radeon RX 7800 XT", 0x1002, 0x747E, 16384, 8192, 0)
+    assert hardware_adapters([software, virtual]) == []
+    assert hardware_adapters([software, amd]) == [amd]
+
+    none = onnx_runtime_plan([software, virtual], NvidiaProbe(False, detail="none"))
+    assert none.kind == "cpu"
+    directml = onnx_runtime_plan([software, amd], NvidiaProbe(False, detail="none"))
+    assert directml.kind == "directml"
+    assert directml.spec == "onnxruntime-directml==1.24.4"
+
+    cuda12 = onnx_runtime_plan(
+        [amd],
+        NvidiaProbe(True, "RTX", "560.94", "12.6", "nvidia-smi", "RTX"),
+    )
+    assert cuda12.kind == "cuda"
+    assert "1.26.0" in cuda12.spec
+    cuda13 = onnx_runtime_plan(
+        [amd],
+        NvidiaProbe(True, "RTX", "580.00", "13.0", "nvidia-smi", "RTX"),
+    )
+    assert cuda13.kind == "cuda"
+    assert "1.32.0" in cuda13.spec
+
+
+def test_listed_cuda_provider_is_not_enough_without_a_gpu_session():
+    import sys
+    from manga_hd_transfer.windows_gpu_runtime import _provider_runs
+
+    # This VM has no NVIDIA GPU.  onnxruntime-gpu can still advertise CUDA and
+    # then run the session on CPU, so the install check must reject that.
+    if sys.platform != "win32":
+        return
+    assert _provider_runs(sys.executable, "CUDAExecutionProvider") is False
+    assert _provider_runs(sys.executable, "CPUExecutionProvider") is True
+
+
 def test_onnx_providers_prefer_cuda_then_directml(monkeypatch):
     import sys
     import types
