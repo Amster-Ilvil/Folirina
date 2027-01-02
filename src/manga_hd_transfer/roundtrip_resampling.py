@@ -186,8 +186,14 @@ def resize_ink(alpha,rgb,target,scale,*,resample_revision=LETTERING_RESAMPLE_REV
         # Colour follows the restored alpha by ratio so pigment density
         # matches the sharpened coverage instead of lagging behind it.
         base=np.clip(_bounded(alpha,w,h,cv.INTER_LANCZOS4),0,1)
-        ratio=np.where(base>1e-4,alpha_out/np.maximum(base,1e-4),0.0)
-        premul=premul*ratio[...,None]
+        # Fall back to directly resampled RGB where base alpha is tiny so
+        # white/light strokes never pick up a dark fringe (local source).
+        # rev4 alpha itself is unchanged: 0.5 Lanczos/coverage blend.
+        safe_rgb=(_bounded(rgb,w,h,cv.INTER_CUBIC) if scale>100
+                  else cv.resize(rgb,(w,h),interpolation=cv.INTER_AREA))
+        has_base=base>1e-4
+        ratio=np.where(has_base,alpha_out/np.maximum(base,1e-4),0.0)
+        premul=np.where(has_base[...,None],premul*ratio[...,None],safe_rgb*alpha_out[...,None])
     elif scale<100 or mode==LEGACY_RESAMPLE:
         premul=cv.resize(premul,(w,h),interpolation=cv.INTER_AREA if scale<100 else cv.INTER_LINEAR)
     else:

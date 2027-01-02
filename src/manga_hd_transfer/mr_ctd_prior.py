@@ -62,8 +62,16 @@ def _session(path, mtime_ns):
     if providers and providers[0] == "DmlExecutionProvider":
         # DirectML rejects the memory-pattern planner used by the CPU session.
         options.enable_mem_pattern = False
+    provider_options = None
+    if providers and providers[0] == "CoreMLExecutionProvider":
+        # Apple GPU via CoreML with static shapes (merged from local source);
+        # CUDA/DirectML/CPU selection above is unchanged.
+        from .onnx_coreml import coreml_provider_options
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        provider_options = [coreml_provider_options(compute_units="gpu", static_shapes=True), {}]
     try:
-        return ort.InferenceSession(path, sess_options=options, providers=providers)
+        return ort.InferenceSession(path, sess_options=options, providers=providers,
+                                    provider_options=provider_options)
     except Exception:
         if providers == ["CPUExecutionProvider"]:
             raise
