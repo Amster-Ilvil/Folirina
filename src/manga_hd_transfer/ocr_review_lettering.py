@@ -28,6 +28,36 @@ _FORBID_LINE_START = set("，。！？：；、）》】」』〉〕］｝…—
 _FORBID_LINE_END = set("（《【「『〈〔［｛(［【《")
 
 
+def _windows_font_paths() -> list[str]:
+    fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    if not fonts.is_dir():
+        return []
+    names = ("msyh.ttc", "msyhbd.ttc", "simsun.ttc", "msgothic.ttc", "YuGothR.ttc", "meiryo.ttc")
+    return [str(fonts / name) for name in names if (fonts / name).is_file()]
+
+
+def _windows_font_for_family(family: str) -> str | None:
+    fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    if not fonts.is_dir():
+        return None
+    mapping = {
+        "sans": ("msyh.ttc", "msyh.ttf", "simsun.ttc", "msgothic.ttc"),
+        "serif": ("simsun.ttc", "simsunb.ttf", "msyh.ttc"),
+        "rounded": ("msyh.ttc", "YuGothR.ttc"),
+        "comic": ("msyh.ttc", "YuGothR.ttc"),
+        "microsoft yahei ui": ("msyh.ttc", "msyh.ttf"),
+        "microsoft yahei": ("msyh.ttc", "msyh.ttf"),
+        "simsun": ("simsun.ttc",),
+        "ms gothic": ("msgothic.ttc",),
+        "yu gothic": ("YuGothR.ttc", "YuGothM.ttc"),
+    }
+    for name in mapping.get(family.strip().lower(), ()):
+        path = fonts / name
+        if path.is_file():
+            return str(path)
+    return None
+
+
 def _split_font_candidates(explicit: str | None = None) -> list[str]:
     raw: list[str] = []
     if explicit:
@@ -44,6 +74,7 @@ def _split_font_candidates(explicit: str | None = None) -> list[str]:
         "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
         "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        *_windows_font_paths(),
     ]
     raw.extend(defaults)
     out: list[str] = []
@@ -72,6 +103,9 @@ def _resolve_font_candidate(candidate: str) -> str | None:
     family_candidates = aliases.get(candidate.strip().lower(), [candidate])
     fc = shutil.which("fc-match")
     for fam in family_candidates:
+        windows = _windows_font_for_family(fam)
+        if windows:
+            return windows
         if fc:
             try:
                 out = subprocess.check_output([fc, "-f", "%{file}\n", fam], text=True, timeout=3).splitlines()
@@ -79,7 +113,7 @@ def _resolve_font_candidate(candidate: str) -> str | None:
                     return out[0]
             except Exception:
                 pass
-    return None
+    return _windows_font_for_family(candidate)
 
 
 @lru_cache(maxsize=128)

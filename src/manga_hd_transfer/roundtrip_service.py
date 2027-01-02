@@ -89,8 +89,11 @@ def existing_model(config, remembered='', extra=''):
     for choice in (remembered,local_path(native_cfg),local_path(ocr_cfg),extra):
         if not choice:continue
         p=Path(choice).expanduser()
-        if p.is_dir() and koharu_variant_for_model_dir(p) and all((p/x).is_file() for x in ('load_model.py','model.safetensors')):
-            return str(p)
+        if p.is_dir() and koharu_variant_for_model_dir(p):
+            from .model_downloads import ensure_koharu_runtime_files
+            ensure_koharu_runtime_files(p)
+            if all((p/x).is_file() for x in ('load_model.py','model.safetensors')):
+                return str(p)
         if p.is_file() and p.suffix.lower()=='.onnx':return str(p)
     native=discovered_model_path('koharu_layout',None)
     if native:return str(native)
@@ -108,7 +111,8 @@ def existing_model(config, remembered='', extra=''):
 class NativeDetector:
     def __init__(self,path,cfg):
         from .config import BubbleConfig
-        from .model_downloads import koharu_variant_for_model_dir
+        from .model_downloads import ensure_koharu_runtime_files, koharu_variant_for_model_dir
+        ensure_koharu_runtime_files(path)
         variant=koharu_variant_for_model_dir(path)
         if not variant or not all((Path(path)/f).is_file() for f in ('load_model.py','model.safetensors')):
             raise ValueError('该目录不是 Folirina 的 Koharu 模型目录。请选择含 inference_config.json、load_model.py、model.safetensors 的现有目录。')
@@ -165,7 +169,7 @@ def model_session(path,cfg=None):
     # Apple Silicon uses the same CoreML GPU session as MR detection. CPU keeps
     # the older allocator limits, because the 1152 masks are large.
     from .mr_compat_direct import inference_providers, _open_onnx_session
-    if inference_providers()[0] == "CoreMLExecutionProvider":
+    if inference_providers()[0] != "CPUExecutionProvider":
         try:
             return _open_onnx_session(path)
         except Exception:

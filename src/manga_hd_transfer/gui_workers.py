@@ -82,10 +82,11 @@ class ModelDownloadWorker(QThread):
     failed = Signal(str)
     progress = Signal(int, str)
 
-    def __init__(self, key: str, config: PipelineConfig):
+    def __init__(self, key: str, config: PipelineConfig, variant: str | None = None):
         super().__init__()
         self.key = str(key)
         self.config = config
+        self.variant = variant
 
     def run(self):
         try:
@@ -96,7 +97,7 @@ class ModelDownloadWorker(QThread):
                     percent = -1
                 self.progress.emit(percent, str(message))
 
-            result = download_builtin_model(self.key, self.config, report)
+            result = download_builtin_model(self.key, self.config, report, variant=self.variant)
             self.done.emit(result)
         except Exception as exc:
             import traceback

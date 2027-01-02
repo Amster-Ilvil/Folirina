@@ -576,26 +576,10 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
             with autocast_context(torch, effective_device, precision):
                 det = predict_with_device_receipt()
     except Exception as first:
-        if effective_device != "mps":
+        if effective_device not in {"mps", "cuda"}:
             raise first
-        fallback_reason = str(first)
-        # Retry MPS in full precision first. If the backend still cannot place
-        # the model (e.g. a runtime/OS mismatch), move RF-DETR's context to CPU
-        # and make one explicit CPU attempt instead of leaking a stale MPS
-        # device from the model's constructor.
-        mps_error = first
-        if precision != "fp32":
-            try:
-                with torch.inference_mode():
-                    with autocast_context(torch, "mps", "fp32"):
-                        det = predict_with_device_receipt()
-                precision = "fp32"
-            except Exception as exc:
-                mps_error = exc
-                det = None
-        else:
-            det = None
-        if det is None:
+        if effective_device == "cuda":
+            fallback_reason = str(first)
             if model_context is not None and hasattr(model_context, "device"):
                 model_context.device = torch.device("cpu")
             try:
@@ -606,8 +590,39 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
                 precision = "fp32"
             except Exception as cpu_error:
                 raise RuntimeError(
-                    f"RF-DETR failed on MPS and CPU fallback: MPS={mps_error}; CPU={cpu_error}"
+                    f"RF-DETR failed on CUDA and CPU fallback: CUDA={first}; CPU={cpu_error}"
                 ) from cpu_error
+        else:
+            fallback_reason = str(first)
+            # Retry MPS in full precision first. If the backend still cannot place
+            # the model (e.g. a runtime/OS mismatch), move RF-DETR's context to CPU
+            # and make one explicit CPU attempt instead of leaking a stale MPS
+            # device from the model's constructor.
+            mps_error = first
+            if precision != "fp32":
+                try:
+                    with torch.inference_mode():
+                        with autocast_context(torch, "mps", "fp32"):
+                            det = predict_with_device_receipt()
+                    precision = "fp32"
+                except Exception as exc:
+                    mps_error = exc
+                    det = None
+            else:
+                det = None
+            if det is None:
+                if model_context is not None and hasattr(model_context, "device"):
+                    model_context.device = torch.device("cpu")
+                try:
+                    with torch.inference_mode():
+                        with autocast_context(torch, "cpu", "fp32"):
+                            det = predict_with_device_receipt()
+                    effective_device = "cpu-fallback"
+                    precision = "fp32"
+                except Exception as cpu_error:
+                    raise RuntimeError(
+                        f"RF-DETR failed on MPS and CPU fallback: MPS={mps_error}; CPU={cpu_error}"
+                    ) from cpu_error
     predict_seconds = time.perf_counter() - predict_started
 
     xyxy = np.asarray(getattr(det, "xyxy", []), dtype=np.float32)

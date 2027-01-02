@@ -29,6 +29,7 @@ from typing import Callable, Iterable, Any
 
 import numpy as np
 
+from .cuda_runtime import cuda_torch_plan, cuda_torch_plans, probe_nvidia
 from .storage_paths import model_home
 from .tls_support import apply_runtime_tls_environment, ssl_failure_hint
 
@@ -41,12 +42,21 @@ DEEP_MAX_MINOR = 13
 # a different Torch build after LightGlue/LoFTR created it.
 APPLE_TORCH_SPECS = ("torch==2.14.0", "torchvision==0.29.0")
 APPLE_ONNXRUNTIME_SPEC = "onnxruntime>=1.26,<1.31"
+# torch 2.16 removed the public ``torch.jit.script`` entry point (TorchScript).
+# RF-DETR 1.7.x (Koharu Layout) still calls it at import time, so an unpinned
+# ``pip install torch`` silently bricks the auto-prepared vision runtime with
+# "module 'torch.jit' has no attribute 'script'".  Keep the shared Windows and
+# Linux runtime on the newest verified Torch line instead.
+GENERAL_TORCH_SPECS = ("torch>=2.2,<2.16", "torchvision")
 
 
 def shared_torch_specs() -> list[str]:
     if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         return list(APPLE_TORCH_SPECS)
-    return ["torch", "torchvision"]
+    plan = cuda_torch_plan()
+    if plan is not None and platform.system() in {"Windows", "Linux"}:
+        return plan.specs
+    return list(GENERAL_TORCH_SPECS)
 
 
 def shared_runtime_base_specs() -> list[str]:
@@ -56,7 +66,9 @@ def shared_runtime_base_specs() -> list[str]:
     CoreML-capable OCR backends (for example Baberu) do not depend on whatever
     happens to be installed in the GUI interpreter.
     """
-    specs = ["numpy<3", "opencv-python-headless>=4.8", *shared_torch_specs(), "kornia>=0.8"]
+    # Torch is installed separately so a later dependency cannot leave a
+    # Windows NVIDIA machine on the CPU-only PyPI wheel.
+    specs = ["numpy<3", "opencv-python-headless>=4.8", "kornia>=0.8"]
     if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         specs.append(APPLE_ONNXRUNTIME_SPEC)
     return specs
@@ -64,18 +76,33 @@ def shared_runtime_base_specs() -> list[str]:
 
 def _runtime_contract_issue(payload: dict[str, Any]) -> str:
     """Return a human-readable version drift reason for the shared runtime."""
-    if platform.system() != "Darwin" or platform.machine().lower() not in {"arm64", "aarch64"}:
-        return ""
-    actual_torch = str(payload.get("torch") or "").split("+", 1)[0]
-    actual_tv = str(payload.get("torchvision") or "").split("+", 1)[0]
-    expected_torch = "2.14.0"
-    expected_tv = "0.29.0"
-    mismatches: list[str] = []
-    if actual_torch != expected_torch:
-        mismatches.append(f"Torch {actual_torch or 'unknown'} != {expected_torch}")
-    if actual_tv != expected_tv:
-        mismatches.append(f"torchvision {actual_tv or 'unknown'} != {expected_tv}")
-    return "; ".join(mismatches)
+    if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
+        actual_torch = str(payload.get("torch") or "").split("+", 1)[0]
+        actual_tv = str(payload.get("torchvision") or "").split("+", 1)[0]
+        expected_torch = "2.14.0"
+        expected_tv = "0.29.0"
+        mismatches: list[str] = []
+        if actual_torch != expected_torch:
+            mismatches.append(f"Torch {actual_torch or 'unknown'} != {expected_torch}")
+        if actual_tv != expected_tv:
+            mismatches.append(f"torchvision {actual_tv or 'unknown'} != {expected_tv}")
+        return "; ".join(mismatches)
+    # Windows / Linux: RF-DETR 1.7.x (Koharu Layout) executes torch.jit.script
+    # at import time, and Torch >= 2.16 no longer exposes it. Treat such an
+    # environment as drifted so ensure_runtime() downgrades Torch in place
+    # instead of only failing later inside the vision model probe.
+    if payload.get("torchscript") is False:
+        actual_torch = str(payload.get("torch") or "unknown").split("+", 1)[0]
+        return (
+            f"Torch {actual_torch} 缺少 torch.jit.script（RF-DETR 1.7 / Koharu Layout 需要 torch<2.16）"
+        )
+    # Windows PyPI ships a CPU-only Torch wheel.  An NVIDIA machine that kept
+    # that wheel can select CUDA in the UI and still run every model on CPU.
+    if platform.system() in {"Windows", "Linux"} and cuda_torch_plan() is not None and not payload.get("cuda_built"):
+        gpu = probe_nvidia()
+        actual_torch = str(payload.get("torch") or "unknown")
+        return f"检测到 {gpu.name or 'NVIDIA GPU'}，但 Torch {actual_torch} 不是 CUDA 构建"
+    return ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,8 +284,15 @@ def _run(cmd: list[str], progress: ProgressFn | None = None, *, timeout: int = 3
     return code, "\n".join(tail)
 
 
-def _pip_install(py: Path, specs: list[str], progress: ProgressFn | None, *, extra: list[str] | None = None) -> None:
-    attempts = [
+def _pip_install(
+    py: Path,
+    specs: list[str],
+    progress: ProgressFn | None,
+    *,
+    extra: list[str] | None = None,
+    indexes: list[tuple[str, list[str]]] | None = None,
+) -> None:
+    attempts = indexes or [
         ("当前/默认 PyPI", []),
         ("PyPI 官方", ["-i", "https://pypi.org/simple"]),
         ("清华 PyPI", ["-i", "https://pypi.tuna.tsinghua.edu.cn/simple"]),
@@ -278,14 +312,94 @@ def _pip_install(py: Path, specs: list[str], progress: ProgressFn | None, *, ext
     raise RuntimeError("所有可用安装源均失败。\n" + detail)
 
 
+def _torch_payload(py: Path) -> dict[str, Any]:
+    script = (
+        "import json,torch; "
+        "print(json.dumps({'torch':torch.__version__,"
+        "'cuda_built':bool(getattr(torch.version,'cuda',None)),"
+        "'cuda':bool(torch.cuda.is_available()),"
+        "'torchscript':bool(callable(getattr(getattr(torch,'jit',None),'script',None)))}))"
+    )
+    try:
+        proc = subprocess.run(
+            [str(py), "-c", script], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=90, env=_install_env(),
+        )
+    except Exception:
+        return {}
+    if proc.returncode != 0:
+        return {}
+    try:
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception:
+        return {}
+
+
+def install_shared_torch(py: Path, progress: ProgressFn | None = None) -> None:
+    """Install the Torch build this machine can actually use.
+
+    Apple Silicon stays on the pinned MPS wheels.  Windows and Linux keep the
+    ``torch<2.16`` contract required by RF-DETR.  When nvidia-smi reports a
+    CUDA 12.6+ driver, install the matching CUDA wheel; otherwise use the
+    normal package index.  A later ``pip install`` of Ultralytics or RF-DETR
+    can replace a CUDA wheel with the CPU build, so callers re-run this after
+    optional model installs.
+    """
+    apple = platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}
+    if apple:
+        _pip_install(py, list(APPLE_TORCH_SPECS), progress)
+        return
+    plans = cuda_torch_plans() if platform.system() in {"Windows", "Linux"} else []
+    current = _torch_payload(py)
+    if plans:
+        wanted = plans[0].torch_version
+        if (
+            str(current.get("torch") or "").split("+", 1)[0] == wanted
+            and current.get("cuda_built")
+            and current.get("torchscript")
+        ):
+            return
+        failures: list[str] = []
+        for plan in plans:
+            _emit(progress, f"检测到 NVIDIA GPU，安装 CUDA Torch {plan.torch_version}（{plan.tag}）…")
+            try:
+                _pip_install(
+                    py, plan.specs, progress,
+                    extra=["--force-reinstall"],
+                    indexes=[(
+                        f"PyTorch {plan.tag}",
+                        ["--index-url", plan.index_url, "--extra-index-url", "https://pypi.org/simple"],
+                    )],
+                )
+            except RuntimeError as exc:
+                failures.append(str(exc)[-1500:])
+                continue
+            installed = _torch_payload(py)
+            if installed.get("cuda_built") and installed.get("torchscript"):
+                _emit(progress, f"CUDA Torch 已就绪：{installed.get('torch')}")
+                return
+            failures.append(f"{plan.tag} 安装后仍不是 CUDA 构建：{installed}")
+        raise RuntimeError("NVIDIA GPU 已检测到，但 CUDA Torch 安装失败。\n" + "\n".join(failures[-3:]))
+    if current.get("torchscript") and str(current.get("torch") or ""):
+        version = str(current.get("torch") or "").split("+", 1)[0]
+        parts = version.split(".")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit() and (int(parts[0]), int(parts[1])) < (2, 16):
+            return
+    _pip_install(py, list(GENERAL_TORCH_SPECS), progress)
+
+
 def _runtime_marker(py: Path) -> tuple[bool, str, dict[str, Any]]:
     script = (
         "import json,platform; import torch,torchvision,kornia,lightglue; "
         "from importlib.metadata import version; "
         "mps=bool(getattr(torch.backends,'mps',None) and torch.backends.mps.is_available()); "
+        "torchscript=bool(callable(getattr(getattr(torch,'jit',None),'script',None))); "
+        "cuda_built=bool(getattr(torch.version,'cuda',None)); "
+        "cuda=bool(getattr(torch,'cuda',None) and torch.cuda.is_available()); "
         "print(json.dumps({'torch':version('torch'),'torchvision':version('torchvision'),"
         "'kornia':version('kornia'),'lightglue':getattr(lightglue,'__version__','source'),"
-        "'machine':platform.machine(),'mps':mps}))"
+        "'machine':platform.machine(),'mps':mps,'torchscript':torchscript,"
+        "'cuda_built':cuda_built,'cuda':cuda}))"
     )
     try:
         proc = subprocess.run([str(py), "-c", script], capture_output=True, text=True, timeout=90, env=_install_env())
@@ -323,7 +437,9 @@ def runtime_status() -> DeepRegistrationRuntimeStatus:
         )
     version = f"Torch {payload.get('torch','')} / Kornia {payload.get('kornia','')} / LightGlue"
     return DeepRegistrationRuntimeStatus(
-        True, str(py), f"独立配准环境已就绪：{version} · {info.get('machine','')}" + (" · MPS" if payload.get("mps") else " · CPU"),
+        True, str(py), f"独立配准环境已就绪：{version} · {info.get('machine','')}" + (
+            " · MPS" if payload.get("mps") else (" · CUDA" if payload.get("cuda") else " · CPU")
+        ),
         version=version, architecture=info.get("machine", ""), mps_available=bool(payload.get("mps")),
     )
 
@@ -370,6 +486,7 @@ def ensure_runtime(progress: ProgressFn | None = None) -> DeepRegistrationRuntim
         _emit(progress, "安装 LightGlue / LoFTR 独立运行依赖…")
         # Keep every optional model on the exact same shared Torch contract.
         _pip_install(py, shared_runtime_base_specs(), progress)
+        install_shared_torch(py, progress)
         # LightGlue is installed from its official source package.  --no-deps
         # prevents pip from replacing the already isolated OpenCV/Torch stack.
         urls = [
@@ -388,15 +505,16 @@ def ensure_runtime(progress: ProgressFn | None = None) -> DeepRegistrationRuntim
         # A previously-created runtime may still import successfully while
         # carrying an older Torch build. Repair only the shared base contract;
         # keep already-installed optional models and LightGlue intact.
-        _emit(progress, "检测到 Apple Silicon 共享运行时版本漂移，原位修复：" + contract_issue)
+        _emit(progress, "检测到共享运行时版本漂移，原位修复：" + contract_issue)
         _pip_install(py, shared_runtime_base_specs(), progress)
+        install_shared_torch(py, progress)
 
     ok, detail, payload = _runtime_marker(py)
     if not ok:
         raise RuntimeError("独立 LightGlue / LoFTR 环境安装后仍无法导入。\n" + detail[-5000:])
     contract_issue = _runtime_contract_issue(payload)
     if contract_issue:
-        raise RuntimeError("独立 LightGlue / LoFTR 环境修复后仍不符合 Apple Silicon 运行时合同：" + contract_issue)
+        raise RuntimeError("独立 LightGlue / LoFTR 环境修复后仍不符合共享运行时合同：" + contract_issue)
     runtime_status.cache_clear()
     status = runtime_status()
     if not status.ready:

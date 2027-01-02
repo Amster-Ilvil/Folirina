@@ -117,18 +117,32 @@ def _windows_gpu_info() -> tuple[str, float]:
     tool = shutil.which("powershell") or shutil.which("pwsh")
     if not tool:
         return "", 0.0
-    script = "Get-CimInstance Win32_VideoController | Select-Object -First 1 Name,AdapterRAM | ConvertTo-Csv -NoTypeInformation"
+    try:
+        from .windows_gpu_runtime import hardware_adapters
+        adapters = hardware_adapters()
+        if adapters:
+            best = max(adapters, key=lambda row: (row.dedicated_mb, row.shared_mb))
+            memory_gb = (best.dedicated_mb or best.shared_mb) / 1024.0
+            return best.name, memory_gb
+    except Exception:
+        pass
+    script = "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Csv -NoTypeInformation"
     raw = _run([tool, "-NoProfile", "-Command", script], timeout=6.0)
     lines = raw.splitlines()
     if len(lines) < 2:
         return "", 0.0
     try:
         import csv
-        row = next(csv.reader([lines[1]]))
-        name = str(row[0]).strip() if row else ""
-        ram_text = row[1].strip() if len(row) > 1 else ""
-        ram = float(ram_text) / (1024 ** 3) if ram_text.isdigit() else 0.0
-        return name, ram
+        for line in lines[1:]:
+            row = next(csv.reader([line]))
+            name = str(row[0]).strip() if row else ""
+            lowered = name.casefold()
+            if not name or any(marker in lowered for marker in ("virtual display", "basic render", "basic display", "remote display")):
+                continue
+            ram_text = row[1].strip() if len(row) > 1 else ""
+            ram = float(ram_text) / (1024 ** 3) if ram_text.isdigit() else 0.0
+            return name, ram
+        return "", 0.0
     except Exception:
         return "", 0.0
 

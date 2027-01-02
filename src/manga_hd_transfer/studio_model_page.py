@@ -580,12 +580,13 @@ class ModelPage(QWidget):
             notify(self, "请等待当前页面处理、模型维护或程序更新任务结束后再下载模型。", "warning")
             return
         self._apply_model_network_settings(show_message=False)
-        sizes={"lightglue":"约 45 MB","loftr":"约 45 MB","mangalens":"约 12 MB","ysg_obb":"YSG OBB 模型","rtdetr_v2":"约 172 MB + 配置","sam2":"约 156 MB","lama_manga":"约 200 MB","koharu_layout":"大型实例分割模型","aot_inpainting":"模型 + 配置","flux2_klein":"超大型目录，建议离线导入","rorem_mixed":"约 1.9 GiB UNet + SDXL 运行组件"}
+        sizes={"lightglue":"约 45 MB","loftr":"约 45 MB","mangalens":"约 12 MB","ysg_obb":"YSG OBB 模型","rtdetr_v2":"约 172 MB + 配置","sam2":"约 156 MB","lama_manga":"约 200 MB","koharu_layout":"1152 约 161 MB / HighRes 约 186 MB","aot_inpainting":"模型 + 配置","flux2_klein":"超大型目录，建议离线导入","rorem_mixed":"约 1.9 GiB UNet + SDXL 运行组件"}
         label={"lightglue":"LightGlue SIFT","loftr":"LoFTR outdoor","mangalens":"MangaLens","ysg_obb":"YSG YOLO OBB","rtdetr_v2":"RT-DETR-v2","sam2":"SAM 2.1 Hiera Tiny","koharu_layout":"Koharu Layout RF-DETR Seg 2XL","lama_manga":"LaMa Manga","aot_inpainting":"AOT Inpainting","flux2_klein":"FLUX.2 Klein","rorem_mixed":"RORem Mixed"}.get(key,key)
         self.model_download_status.setText(f"正在主动下载 {label} · {sizes.get(key,'')}。下载使用临时 .part 文件，完成后原子替换。")
         self._model_download_key=str(key); self._set_model_download_busy(True,key)
         self.model_progress.setRange(0,0)
-        worker=ModelDownloadWorker(key,self.window.state.config.model_copy(deep=True)); self._model_download_worker=worker
+        variant = str(self.koharu_variant.currentData() or "1152") if key == "koharu_layout" and hasattr(self, "koharu_variant") else None
+        worker=ModelDownloadWorker(key,self.window.state.config.model_copy(deep=True), variant); self._model_download_worker=worker
         self.window._set_busy(None)
         worker.progress.connect(self._model_download_progress); worker.done.connect(self._model_download_done); worker.failed.connect(self._model_download_failed)
         worker.finished.connect(self._model_download_finished); worker.finished.connect(worker.deleteLater); worker.start()
@@ -663,7 +664,7 @@ class ModelPage(QWidget):
         required = ("model.safetensors", "load_model.py", "inference_config.json")
         if not path.is_dir() or not all((path / name).is_file() for name in required) or koharu_variant_for_model_dir(path) != variant:
             self.refresh()
-            notify(self, f"缺少 Koharu {variant} 完整权重：{path}。请先在模型状态区离线导入。", "warning")
+            notify(self, f"缺少 Koharu {variant} 完整权重：{path}。请先在模型状态区下载/校验或离线导入。", "warning")
             return
         resolved = str(path.resolve())
         resolution = 1920 if variant == "highres" else 1152
@@ -923,7 +924,8 @@ class ModelPage(QWidget):
             extra = f" · {chip}" if chip else ""
             if memory:
                 extra += f" · 内存 {memory:g}GB"
-            extra += f" · MPS {precision}"
+            if self._platform_family == "macos":
+                extra += f" · MPS {precision}"
         except Exception:
             extra = ""
         self.device_status.setText(f"计划设备：{selected} · {detail}{extra}")
