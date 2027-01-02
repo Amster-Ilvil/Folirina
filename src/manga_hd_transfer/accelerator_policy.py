@@ -264,6 +264,12 @@ def _apple_identity() -> tuple[bool, str, str, bool]:
 
 def _probe_onnx_providers() -> tuple[str, ...]:
     try:
+        # Importing the CPU wheel before the first ONNX model runs would lock
+        # this process onto CPU.  Report nothing until that model prepares GPU.
+        if os.name == "nt" and "onnxruntime" not in sys.modules:
+            from .windows_gpu_runtime import installed_ort_distribution, onnx_runtime_plan
+            if onnx_runtime_plan().kind != "cpu" and installed_ort_distribution() == "onnxruntime":
+                return ()
         import onnxruntime as ort  # type: ignore
         return tuple(str(x) for x in ort.get_available_providers())
     except Exception:

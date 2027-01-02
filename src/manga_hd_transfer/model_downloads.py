@@ -2,8 +2,8 @@ from __future__ import annotations
 
 """Explicit, user-triggered download support for built-in optional models.
 
-Nothing in this module downloads at import/probe time.  The GUI must call
-``download_builtin_model`` from a worker only after the user presses Download.
+Nothing in this module downloads at import/probe time.  A download starts
+when the user presses Download, or when inference first needs that model.
 Weights are written atomically through ``.part`` files and known upstream hashes
 are verified where the publisher exposes them.
 """

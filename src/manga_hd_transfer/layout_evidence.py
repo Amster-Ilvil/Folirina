@@ -613,6 +613,9 @@ def collect_koharu_layout_evidence(
     cfg = bubble_cfg or BubbleConfig()
     shape = tuple(int(v) for v in image.shape[:2])
     resolved = discovered_model_path("koharu_layout", getattr(cfg, "koharu_layout_model_path", None))
+    if resolved is None and not allow_missing:
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("koharu_layout", getattr(cfg, "koharu_layout_model_path", None))
     if resolved is None:
         detail = {
             "role": role,
@@ -762,10 +765,10 @@ def collect_ysg_obb_layout_evidence(
     shape = tuple(int(v) for v in image.shape[:2])
     resolved = discovered_model_path("ysg_obb", getattr(cfg, "ysg_obb_model_path", None))
     if resolved is None:
-        detail = {"role": role, "available": False, "reason": "model_missing", "shape": shape}
-        if allow_missing:
-            return LayoutEvidence(False, "ysg_obb", [], detail)
-        raise ValueError("YSG YOLO OBB 模型缺失；请在模型中心主动下载/离线导入。")
+        # This collector runs only when YSG was selected and the page needs it.
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("ysg_obb", getattr(cfg, "ysg_obb_model_path", None))
+        cfg.ysg_obb_model_path = str(resolved)
     from .vision_runtime import run_ysg_obb
     try:
         payload = run_ysg_obb(

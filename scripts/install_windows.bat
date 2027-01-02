@@ -54,11 +54,11 @@ echo [Folirina] Checking NVIDIA CUDA driver ...
 if errorlevel 1 (
     echo [Folirina] GPU probe failed; the app can still start and will use CPU.
 )
-echo [Folirina] Preparing Windows ONNX GPU runtime ...
-".venv\Scripts\python.exe" -c "from manga_hd_transfer.windows_gpu_runtime import ensure_windows_onnx_runtime, hardware_adapters, list_dxgi_adapters, onnx_runtime_plan; adapters=list_dxgi_adapters(); print('[Folirina] DXGI adapters: ' + ('; '.join(a.name + (' [software]' if a.software else '') for a in adapters) or 'none')); print('[Folirina] Hardware GPUs: ' + (', '.join(a.name for a in hardware_adapters()) or 'none')); print('[Folirina] ONNX plan: ' + onnx_runtime_plan().detail); print('[Folirina] ' + ensure_windows_onnx_runtime())"
+echo [Folirina] Checking Windows GPU plan. Model runtimes install only when that model is used.
+".venv\Scripts\python.exe" -c "from manga_hd_transfer.windows_gpu_runtime import hardware_adapters, list_dxgi_adapters, onnx_runtime_plan; adapters=list_dxgi_adapters(); print('[Folirina] DXGI adapters: ' + ('; '.join(a.name + (' [software]' if a.software else '') for a in adapters) or 'none')); print('[Folirina] Hardware GPUs: ' + (', '.join(a.name for a in hardware_adapters()) or 'none')); print('[Folirina] ONNX plan: ' + onnx_runtime_plan().detail); print('[Folirina] GPU ONNX Runtime is installed the first time an ONNX model runs.')"
 if errorlevel 1 (
-    echo [Folirina] ONNX GPU setup failed; the app can still start and will use CPU.
+    echo [Folirina] GPU probe failed; the app can still start and will use CPU.
 )
 echo [Folirina] Install complete. Run scripts\launch_windows.bat
-echo [Folirina] First Koharu / LightGlue install prepares the isolated Torch runtime. NVIDIA machines get the CUDA wheel.
+echo [Folirina] Models and the isolated Torch runtime install when that model is first used. NVIDIA machines get the CUDA wheel at that time.
 exit /b 0

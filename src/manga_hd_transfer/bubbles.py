@@ -624,7 +624,8 @@ def detect_mangalens_bubbles(
     cfg = config or BubbleConfig()
     resolved = discovered_model_path("mangalens", cfg.mangalens_model_path)
     if resolved is None:
-        raise ValueError("MangaLens 权重缺失；请到“识别与配准 → 模型下载与接入状态”主动下载 MangaLens，或选择本地 best.pt。")
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("mangalens", cfg.mangalens_model_path)
     cfg.mangalens_model_path = str(resolved)
     from .vision_runtime import run_mangalens
     payload = run_mangalens(
@@ -681,7 +682,8 @@ def detect_koharu_layout_bubbles(
     cfg = config or BubbleConfig()
     resolved = discovered_model_path("koharu_layout", cfg.koharu_layout_model_path)
     if resolved is None:
-        raise ValueError("Koharu Layout 模型缺失；请在模型中心主动下载/离线导入，或切回几何白底气泡。")
+        from .model_use import resolve_model_for_use
+        resolved = resolve_model_for_use("koharu_layout", cfg.koharu_layout_model_path)
     cfg.koharu_layout_model_path = str(resolved)
     from .vision_runtime import run_koharu_layout
     payload = run_koharu_layout(

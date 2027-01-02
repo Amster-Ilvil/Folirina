@@ -67,8 +67,9 @@ def shared_runtime_base_specs() -> list[str]:
     happens to be installed in the GUI interpreter.
     """
     # Torch is installed separately so a later dependency cannot leave a
-    # Windows NVIDIA machine on the CPU-only PyPI wheel.
-    specs = ["numpy<3", "opencv-python-headless>=4.8", "kornia>=0.8"]
+    # Windows NVIDIA machine on the CPU-only PyPI wheel.  Kornia and LightGlue
+    # belong to registration and are installed only when that model is used.
+    specs = ["numpy<3", "opencv-python-headless>=4.8"]
     if platform.system() == "Darwin" and platform.machine().lower() in {"arm64", "aarch64"}:
         specs.append(APPLE_ONNXRUNTIME_SPEC)
     return specs
@@ -388,6 +389,32 @@ def install_shared_torch(py: Path, progress: ProgressFn | None = None) -> None:
     _pip_install(py, list(GENERAL_TORCH_SPECS), progress)
 
 
+def _shared_runtime_marker(py: Path) -> tuple[bool, str, dict[str, Any]]:
+    """Probe the shared Torch venv without requiring any optional model package."""
+    script = (
+        "import json,platform; import torch,torchvision; "
+        "from importlib.metadata import version; "
+        "mps=bool(getattr(torch.backends,'mps',None) and torch.backends.mps.is_available()); "
+        "torchscript=bool(callable(getattr(getattr(torch,'jit',None),'script',None))); "
+        "cuda_built=bool(getattr(torch.version,'cuda',None)); "
+        "cuda=bool(getattr(torch,'cuda',None) and torch.cuda.is_available()); "
+        "print(json.dumps({'torch':version('torch'),'torchvision':version('torchvision'),"
+        "'machine':platform.machine(),'mps':mps,'torchscript':torchscript,"
+        "'cuda_built':cuda_built,'cuda':cuda}))"
+    )
+    try:
+        proc = subprocess.run([str(py), "-c", script], capture_output=True, text=True, timeout=90, env=_install_env())
+    except Exception as exc:
+        return False, str(exc), {}
+    if proc.returncode != 0:
+        return False, (proc.stderr or proc.stdout or "runtime import failed").strip()[-4000:], {}
+    try:
+        payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    except Exception:
+        payload = {}
+    return True, proc.stdout.strip().splitlines()[-1], payload
+
+
 def _runtime_marker(py: Path) -> tuple[bool, str, dict[str, Any]]:
     script = (
         "import json,platform; import torch,torchvision,kornia,lightglue; "
@@ -444,68 +471,95 @@ def runtime_status() -> DeepRegistrationRuntimeStatus:
     )
 
 
-def ensure_runtime(progress: ProgressFn | None = None) -> DeepRegistrationRuntimeStatus:
-    runtime_status.cache_clear()
+def ensure_shared_runtime(progress: ProgressFn | None = None) -> Path:
+    """Create the isolated Torch venv without installing any model package.
+
+    Koharu, YOLO, SAM and the registration models share this interpreter.
+    LightGlue, Kornia and each vision package are added later, only for the
+    model that is actually being installed or run.
+    """
     root = runtime_root(); root.mkdir(parents=True, exist_ok=True)
     py = venv_python()
     if py.exists():
         ok_py, detail, _ = _probe_python(py)
         if not ok_py:
-            _emit(progress, "现有深度配准 venv 不兼容，将重建：" + detail)
+            _emit(progress, "现有独立模型 venv 不兼容，将重建：" + detail)
             shutil.rmtree(venv_dir(), ignore_errors=True)
     if not py.exists():
         base = find_compatible_python()
         ok, detail, _ = _probe_python(base)
         if not ok:
             raise RuntimeError(detail)
-        _emit(progress, f"使用兼容解释器创建独立 LightGlue / LoFTR 环境：{base}（{detail}）")
+        _emit(progress, f"使用兼容解释器创建独立模型环境：{base}（{detail}）")
         code, tail = _run([str(base), "-m", "venv", str(venv_dir())], progress, timeout=300)
         if code != 0:
-            raise RuntimeError("创建深度配准独立 venv 失败。\n" + tail[-3000:])
+            raise RuntimeError("创建独立模型 venv 失败。\n" + tail[-3000:])
         py = venv_python()
         # venv/ensurepip is local and must not require HTTPS.  Only after pip is
         # seeded do we access package indexes through the repaired CA bundle.
         code, tail = _run([str(py), "-m", "ensurepip", "--upgrade"], progress, timeout=300)
         if code != 0:
-            raise RuntimeError("初始化深度配准 venv 的内置 pip 失败。\n" + tail[-3000:])
+            raise RuntimeError("初始化独立模型 venv 的内置 pip 失败。\n" + tail[-3000:])
 
-    ok, detail, payload = _runtime_marker(py)
+    ok, detail, payload = _shared_runtime_marker(py)
     contract_issue = _runtime_contract_issue(payload) if ok else ""
     if not ok:
         # Also repair a half-created venv left by an earlier TLS failure.
         code, tail = _run([str(py), "-m", "ensurepip", "--upgrade"], progress, timeout=300)
         if code != 0:
-            raise RuntimeError("修复深度配准 venv 的内置 pip 失败。\n" + tail[-3000:])
+            raise RuntimeError("修复独立模型 venv 的内置 pip 失败。\n" + tail[-3000:])
         _emit(progress, "初始化/修复独立环境的 pip 构建工具…")
         try:
             _pip_install(py, ["pip", "setuptools", "wheel"], progress)
         except RuntimeError as exc:
             if "certificate" in str(exc).lower() or "ssl" in str(exc).lower():
-                raise RuntimeError("初始化深度配准 venv 的 pip 失败。\n" + ssl_failure_hint(py) + "\n\n" + str(exc)[-5000:]) from exc
+                raise RuntimeError("初始化独立模型 venv 的 pip 失败。\n" + ssl_failure_hint(py) + "\n\n" + str(exc)[-5000:]) from exc
             raise
-        _emit(progress, "安装 LightGlue / LoFTR 独立运行依赖…")
-        # Keep every optional model on the exact same shared Torch contract.
+        _emit(progress, "安装共享 Torch 运行依赖，暂不安装具体模型…")
         _pip_install(py, shared_runtime_base_specs(), progress)
         install_shared_torch(py, progress)
-        # LightGlue is installed from its official source package.  --no-deps
-        # prevents pip from replacing the already isolated OpenCV/Torch stack.
-        urls = [
-            "https://github.com/cvg/LightGlue/archive/refs/heads/main.zip",
-            "https://codeload.github.com/cvg/LightGlue/zip/refs/heads/main",
-        ]
-        failures: list[str] = []
-        for url in urls:
-            code, tail = _run([str(py), "-m", "pip", "install", "--upgrade", "--no-deps", url], progress, timeout=3600)
-            if code == 0:
-                break
-            failures.append(tail[-2500:])
-        else:
-            raise RuntimeError("LightGlue 官方源码包安装失败。\n" + "\n".join(failures[-2:]))
     elif contract_issue:
-        # A previously-created runtime may still import successfully while
-        # carrying an older Torch build. Repair only the shared base contract;
-        # keep already-installed optional models and LightGlue intact.
         _emit(progress, "检测到共享运行时版本漂移，原位修复：" + contract_issue)
+        _pip_install(py, shared_runtime_base_specs(), progress)
+        install_shared_torch(py, progress)
+
+    ok, detail, payload = _shared_runtime_marker(py)
+    if not ok:
+        raise RuntimeError("独立模型环境安装后仍无法导入 Torch。\n" + detail[-5000:])
+    contract_issue = _runtime_contract_issue(payload)
+    if contract_issue:
+        raise RuntimeError("独立模型环境修复后仍不符合共享运行时合同：" + contract_issue)
+    _emit(progress, f"共享 Torch 运行环境已就绪：{py}")
+    return py
+
+
+def _install_lightglue_package(py: Path, progress: ProgressFn | None) -> None:
+    _emit(progress, "安装 LightGlue / LoFTR 配准依赖…")
+    _pip_install(py, ["kornia>=0.8"], progress)
+    # LightGlue is installed from its official source package.  --no-deps
+    # prevents pip from replacing the already isolated OpenCV/Torch stack.
+    urls = [
+        "https://github.com/cvg/LightGlue/archive/refs/heads/main.zip",
+        "https://codeload.github.com/cvg/LightGlue/zip/refs/heads/main",
+    ]
+    failures: list[str] = []
+    for url in urls:
+        code, tail = _run([str(py), "-m", "pip", "install", "--upgrade", "--no-deps", url], progress, timeout=3600)
+        if code == 0:
+            install_shared_torch(py, progress)
+            return
+        failures.append(tail[-2500:])
+    raise RuntimeError("LightGlue 官方源码包安装失败。\n" + "\n".join(failures[-2:]))
+
+
+def ensure_runtime(progress: ProgressFn | None = None) -> DeepRegistrationRuntimeStatus:
+    runtime_status.cache_clear()
+    py = ensure_shared_runtime(progress)
+    ok, detail, payload = _runtime_marker(py)
+    if not ok:
+        _install_lightglue_package(py, progress)
+    elif _runtime_contract_issue(payload):
+        _emit(progress, "检测到共享运行时版本漂移，原位修复：" + _runtime_contract_issue(payload))
         _pip_install(py, shared_runtime_base_specs(), progress)
         install_shared_torch(py, progress)
 
@@ -648,6 +702,8 @@ def run_deep_registration(
 ) -> tuple[np.ndarray, np.ndarray, str, dict[str, Any]]:
     if kind not in {"lightglue", "loftr"}:
         raise ValueError(kind)
+    from .model_use import ensure_registration_model_for_use
+    ensure_registration_model_for_use(kind)
     runtime_root().mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="mhd-deep-reg-", dir=str(runtime_root())) as td:
         root = Path(td)

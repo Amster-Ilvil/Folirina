@@ -29,7 +29,7 @@ from typing import Any, Callable
 import numpy as np
 
 from .deep_registration_runtime import (
-    ensure_runtime as ensure_deep_runtime,
+    ensure_shared_runtime,
     require_runtime_python,
     venv_python as deep_venv_python,
     runtime_root as deep_runtime_root,
@@ -217,13 +217,9 @@ def ensure_runtime(key: str, progress: ProgressFn | None = None) -> VisionRuntim
     runtime_status.cache_clear()
     if key not in {"mangalens", "ysg_obb", "rtdetr_v2", "sam2", "koharu_layout"}:
         raise ValueError(key)
-    # Reuse the isolated Torch venv. Vision readiness is intentionally independent
-    # from optional LightGlue/Kornia registration extras.
-    try:
-        py = _vision_runtime_python()
-    except Exception:
-        ensure_deep_runtime(progress)
-        py = _vision_runtime_python()
+    # Shared Torch only. LightGlue and the other vision packages stay
+    # uninstalled until that specific model is requested.
+    py = ensure_shared_runtime(progress)
     status = runtime_status(key)
     if status.ready:
         _emit(progress, status.detail)
@@ -433,27 +429,32 @@ def _run_image_batch_request(op: str, images: list[np.ndarray], payload: dict[st
         return _WORKER.request({"op":op,"images":paths,"batch":True,**payload})
 
 def run_mangalens(image: np.ndarray, *, model_path: str, confidence: float, imgsz: int, device: str) -> dict[str, Any]:
-    status = runtime_status("mangalens")
-    if not status.ready:
-        raise RuntimeError("MangaLens 独立运行环境尚未就绪。请在模型中心点击 MangaLens → 安装依赖。\n" + status.detail)
+    from .model_use import ensure_runtime_for_use, resolve_model_for_use
+    ensure_runtime_for_use("mangalens")
+    resolved = Path(model_path)
+    if not resolved.is_file():
+        resolved = resolve_model_for_use("mangalens", model_path)
     return _run_image_request("mangalens", image, {
-        "model_path": str(model_path), "confidence": float(confidence), "imgsz": int(imgsz), "device": str(device),
+        "model_path": str(resolved), "confidence": float(confidence), "imgsz": int(imgsz), "device": str(device),
     })
 
 
 def run_rtdetr(image: np.ndarray, *, model_ref: str, local_only: bool, confidence: float, imgsz: int, device: str) -> dict[str, Any]:
-    status = runtime_status("rtdetr_v2")
-    if not status.ready:
-        raise RuntimeError("RT-DETR-v2 独立运行环境尚未就绪。请在模型中心点击 RT-DETR-v2 → 安装依赖。\n" + status.detail)
+    from .model_use import ensure_runtime_for_use, resolve_model_for_use
+    ensure_runtime_for_use("rtdetr_v2")
+    ref = Path(str(model_ref)).expanduser()
+    if local_only and not ref.exists():
+        model_ref = str(resolve_model_for_use("rtdetr_v2", model_ref))
     return _run_image_request("rtdetr_v2", image, {
         "model_ref": str(model_ref), "local_only": bool(local_only), "confidence": float(confidence), "imgsz": int(imgsz), "device": str(device),
     })
 
 
 def run_sam2(image: np.ndarray, *, checkpoint: str | None, model_id: str, config_file: str, allow_download: bool, prompts: list[dict[str, Any]], device: str) -> dict[str, Any]:
-    status = runtime_status("sam2")
-    if not status.ready:
-        raise RuntimeError("SAM 2.1 独立运行环境尚未就绪。请在模型中心点击 SAM 2.1 → 安装依赖。\n" + status.detail)
+    from .model_use import ensure_runtime_for_use, resolve_model_for_use
+    ensure_runtime_for_use("sam2")
+    if not checkpoint or not Path(checkpoint).is_file():
+        checkpoint = str(resolve_model_for_use("sam2", checkpoint))
     return _run_image_request("sam2", image, {
         "checkpoint": checkpoint or "", "model_id": str(model_id), "config_file": str(config_file),
         "allow_download": bool(allow_download), "prompts": prompts, "device": str(device),
@@ -464,8 +465,13 @@ def run_ysg_obb(
     image: np.ndarray, *, model_path: str | Path, confidence: float = .25,
     iou: float = .50, imgsz: int = 1600, device: str = "auto",
 ) -> dict[str, Any]:
+    from .model_use import ensure_runtime_for_use, resolve_model_for_use
+    ensure_runtime_for_use("ysg_obb")
+    resolved = Path(model_path)
+    if not resolved.is_file():
+        resolved = resolve_model_for_use("ysg_obb", model_path)
     return _run_image_request("ysg_obb", image, {
-        "model_path": str(model_path), "confidence": float(confidence),
+        "model_path": str(resolved), "confidence": float(confidence),
         "iou": float(iou), "imgsz": int(imgsz), "device": str(device),
     })
 
@@ -536,9 +542,10 @@ def run_koharu_layout(
     sfx_threshold = (.30 if variant == "highres" else .20) if sfx_threshold is None else sfx_threshold
     panel_threshold = (.40 if variant == "highres" else .50) if panel_threshold is None else panel_threshold
     with _koharu_memory_lease(device) as leased:
-        status = runtime_status("koharu_layout")
-        if not status.ready:
-            raise RuntimeError("Koharu Layout 独立运行环境尚未就绪。请在模型中心安装依赖。\n" + status.detail)
+        from .model_use import ensure_runtime_for_use, resolve_model_for_use
+        ensure_runtime_for_use("koharu_layout")
+        if not Path(model_dir).is_dir():
+            model_dir = str(resolve_model_for_use("koharu_layout", model_dir, variant=variant))
         global _KOHARU_CPU_REQUESTS
         koharu_timeout = max(30.0, float(os.environ.get("MHD_KOHARU_REQUEST_TIMEOUT", "180") or 180))
         result = _run_image_request("koharu_layout", image, {

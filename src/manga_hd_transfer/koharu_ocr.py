@@ -133,10 +133,8 @@ class KoharuCropOCRBackend(OCRBackend):
     def recognize(self, image: np.ndarray, *, image_path=None) -> list[TextBlock]:
         layout = discovered_model_path("koharu_layout", self.config.koharu_layout_model_path)
         if layout is None:
-            raise RuntimeError(
-                f"{self.backend} 是区域 OCR。整页识别需要 Koharu Layout 模型；"
-                "请下载/导入 Layout 模型，或只在已知 Region 上使用该 OCR。"
-            )
+            from .model_use import resolve_model_for_use
+            layout = resolve_model_for_use("koharu_layout", self.config.koharu_layout_model_path)
         from .vision_runtime import run_koharu_layout
         from .koharu_highres import configured_thresholds
         thresholds = configured_thresholds(str(layout), self.config)

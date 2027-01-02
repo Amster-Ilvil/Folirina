@@ -139,6 +139,10 @@ def inpaint_koharu_text(
         return image, {**flat, 'backend':'verified-local-flat', 'outside_mask_changed_pixels':0}
     current = status(model_path)
     if not current.ready:
+        from .model_use import ensure_lama_for_use
+        ensure_lama_for_use(model_path)
+        current = status(model_path)
+    if not current.ready:
         hint = "请先在模型管理中下载 LaMa Manga。" if not current.model_path.is_file() else "请先安装本机隔离的 Torch 运行环境。"
         raise RuntimeError(f"LaMa Manga 尚未就绪，{hint}（{current.detail}）")
     command = command_template() if model_path is None else " ".join((
