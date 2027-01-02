@@ -117,6 +117,9 @@ class ReaderImageView(ImageView):
             self.actionRequested.emit('previous')
 
     def wheelEvent(self, event):
+        if not getattr(self, 'wheel_paging_enabled', True):
+            super().wheelEvent(event)
+            return
         if not self._reader_wheel.handle(event, lambda step: self.actionRequested.emit('next' if step > 0 else 'previous')):
             super().wheelEvent(event)
 
@@ -172,6 +175,13 @@ class MangaReaderDialog(QDialog):
         self.mode.setToolTip('按 C 切换单图和三图并列')
         self.mode.currentIndexChanged.connect(self._render)
         bar.addWidget(self.mode)
+        self.wheel_button = self._button('滚轮翻页', self._toggle_wheel_paging)
+        self.wheel_button.setCheckable(True)
+        wheel_on = _reader_settings().value('wheel_paging', True, type=bool)
+        self.wheel_button.setChecked(bool(wheel_on))
+        self.wheel_button.setText('滚轮翻页' if wheel_on else '滚轮关闭')
+        self.wheel_button.setToolTip('开启：鼠标滚轮翻页；关闭：禁用阅读器滚轮翻页。')
+        bar.addWidget(self.wheel_button)
         self.background_button = self._button('', self.toggle_background)
         self.background_button.setToolTip('按 B 切换白底和黑底')
         bar.addWidget(self.background_button)
@@ -193,6 +203,7 @@ class MangaReaderDialog(QDialog):
             label = QLabel(caption); label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             layout.addWidget(label)
             stack = QStackedWidget(); view = ReaderImageView(wheel=self._reader_wheel)
+            view.wheel_paging_enabled = bool(wheel_on)
             missing = QLabel(); missing.setAlignment(Qt.AlignmentFlag.AlignCenter)
             missing.setObjectName('readerMissing')
             missing.installEventFilter(self)
@@ -214,6 +225,13 @@ class MangaReaderDialog(QDialog):
     @property
     def background(self):
         return self._background
+
+    def _toggle_wheel_paging(self):
+        enabled = bool(self.wheel_button.isChecked())
+        self.wheel_button.setText('滚轮翻页' if enabled else '滚轮关闭')
+        _reader_settings().setValue('wheel_paging', enabled)
+        for _, _, view, _ in self.panels.values():
+            view.wheel_paging_enabled = enabled
 
     def toggle_background(self):
         self._background = 'dark' if self._background == 'light' else 'light'

@@ -490,6 +490,7 @@ class RoundtripCanvas(QGraphicsView):
         self._zoom=GraphicsZoomController(self,on_manual_zoom=self._leave_fit)
         self._reader_wheel=ReaderWheel()
         self.reading_mode=False
+        self.reading_wheel_enabled=True
         self._scrollbars(False)
         self.image_size=(0,0)
         self.mode='pan';self.target='clear';self._selected=None
@@ -530,8 +531,8 @@ class RoundtripCanvas(QGraphicsView):
             height,width=preview_rgb.shape[:2]
             img=QImage(preview_rgb.data,width,height,preview_rgb.strides[0],QImage.Format.Format_RGB888)
             size=(width,height)
-            if max(size)>2300:
-                img=img.scaled(2300,2300,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
+            if max(size)>3200:
+                img=img.scaled(3200,3200,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
             pix=QPixmap.fromImage(img)
             in_memory=(pix,size)
             if preserve_view and self._pix is not None and self.image_size==size:
@@ -570,17 +571,18 @@ class RoundtripCanvas(QGraphicsView):
                     return
                 size=(img.width(),img.height())
                 # The scene keeps original coordinates; only the view raster is limited.
-                if max(size)>2300:
-                    img=img.scaled(2300,2300,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
+                if max(size)>3200:
+                    img=img.scaled(3200,3200,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation)
                 cached=(QPixmap.fromImage(img),size)
             pix,self.image_size=cached
             if key is not None:
                 self._preview_key=key
                 if in_memory is None:
                     self._preview_cache[key]=cached
-                    while len(self._preview_cache)>3:
+                    while len(self._preview_cache)>8:
                         self._preview_cache.popitem(last=False)
             self._pix=self.scene().addPixmap(pix)
+            self._pix.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
             self._pix.setTransform(QTransform.fromScale(
                 self.image_size[0]/pix.width(),self.image_size[1]/pix.height()))
             self.setSceneRect(0,0,*self.image_size)
@@ -963,7 +965,7 @@ class RoundtripCanvas(QGraphicsView):
         if mode!='pan':self.setFocus()
 
     def wheelEvent(self,event):
-        if self.reading_mode and self._reader_wheel.handle(event,self.page_turn.emit):return
+        if self.reading_mode and self.reading_wheel_enabled and self._reader_wheel.handle(event,self.page_turn.emit):return
         if self._pix is None:return super().wheelEvent(event)
         self._zoom.handle_wheel(event)
         event.accept()
@@ -1595,6 +1597,23 @@ class RoundtripPage(QWidget):
         self.reader_name_jump_btn=self._button('按文件名…',self.jump_page,header,'pageNav')
         self.reader_name_jump_btn.setMinimumWidth(94)
         self.reader_name_jump_btn.setAccessibleDescription('按完整原图文件名或队列页码定位。')
+        from PySide6.QtCore import QSettings as _ReaderSettings
+        _wheel_on=_ReaderSettings('Folirina','Reader').value('wheel_paging',True,type=bool)
+        self.reader_wheel_btn=QPushButton('滚轮翻页',self.reader_header)
+        self.reader_wheel_btn.setObjectName('pageNav')
+        self.reader_wheel_btn.setCheckable(True)
+        self.reader_wheel_btn.setChecked(bool(_wheel_on))
+        self.reader_wheel_btn.setMinimumWidth(78)
+        self.reader_wheel_btn.setToolTip('开启：鼠标滚轮翻页；关闭：鼠标滚轮改为缩放画面。')
+        self.reader_wheel_btn.setAccessibleName('阅读模式鼠标滚轮翻页开关')
+        def _toggle_reader_wheel(checked):
+            if hasattr(self,'canvas'):
+                self.canvas.reading_wheel_enabled=bool(checked)
+            self.reader_wheel_btn.setText('滚轮翻页' if checked else '滚轮缩放')
+            _ReaderSettings('Folirina','Reader').setValue('wheel_paging',bool(checked))
+        self.reader_wheel_btn.setText('滚轮翻页' if _wheel_on else '滚轮缩放')
+        self.reader_wheel_btn.toggled.connect(_toggle_reader_wheel)
+        header.addWidget(self.reader_wheel_btn)
         header.addStretch(1)
         self._reader_cursor_state=None
         self.reader_header.hide();m.addWidget(self.reader_header)
@@ -5893,6 +5912,8 @@ class RoundtripPage(QWidget):
             self._focus_snapshot=([b.isChecked() for b in self._side_controls],
                                   self.tools_btn.isChecked(),self.view.currentIndex())
             self._reading_mode=True
+            if hasattr(self,'reader_wheel_btn'):
+                self.canvas.reading_wheel_enabled=self.reader_wheel_btn.isChecked()
             self._layout_reader_navigation(True)
             self.focus_btn.setChecked(True)
             self.tools_btn.setChecked(False)

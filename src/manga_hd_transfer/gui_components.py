@@ -604,7 +604,7 @@ class ImageView(QGraphicsView):
         self._pixmap_cache: OrderedDict[tuple[str, int, int, int], QPixmap] = OrderedDict()
         # The workbench has 10 view tabs. Five cached views churn on normal
         # compare cycles; with a bounded ~2K overview allow eight cached tabs.
-        self._pixmap_cache_limit = 8 if self._max_decode_side else 5
+        self._pixmap_cache_limit = 8
         # Screen-sized previews are cheap to keep and expensive to rebuild on
         # every tab switch.  The key includes the source pixmap and the exact
         # device size, so a resize cannot reuse a stale raster.
@@ -723,6 +723,7 @@ class ImageView(QGraphicsView):
                 if item is not self._item:
                     self._scene.removeItem(item)
             self._item.setPixmap(pix)
+        self._item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self._item.setPos(0.0, 0.0)
         self._item.setTransform(QTransform())
         # Scene coordinates stay in source pixels so review boxes keep matching

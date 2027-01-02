@@ -443,7 +443,10 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
         if optimize_weights_fp16 and callable(getattr(model, "optimize_for_inference", None)):
             optimize_started = time.perf_counter()
             try:
-                model.optimize_for_inference(compile=False, inplace=True, dtype="float16")
+                try:
+                    model.optimize_for_inference(compile=False, dtype=torch.float16)
+                except TypeError:
+                    model.optimize_for_inference(compile=False, inplace=True, dtype="float16")
                 optimized_weights_fp16 = True
             except Exception:
                 optimized_weights_fp16 = False
@@ -476,15 +479,37 @@ def _koharu_layout(image: np.ndarray, req: dict[str, Any]) -> dict[str, Any]:
             kwargs = {"threshold": threshold, "shape": (model_shape, model_shape), "include_source_image": False}
             with torch.inference_mode():
                 try:
-                    det = model.predict(pil, **kwargs)
+                    with autocast_context(torch, effective_device, precision):
+                        det = model.predict(pil, **kwargs)
                 except TypeError:
                     kwargs.pop("include_source_image", None)
-                    det = model.predict(pil, **kwargs)
+                    with autocast_context(torch, effective_device, precision):
+                        det = model.predict(pil, **kwargs)
+                except Exception:
+                    if effective_device != "mps":
+                        raise
+                    if precision != "fp32":
+                        try:
+                            with autocast_context(torch, "mps", "fp32"):
+                                det = model.predict(pil, **kwargs)
+                            precision = "fp32"
+                        except Exception:
+                            det = None
+                    else:
+                        det = None
+                    if det is None:
+                        if model_context is not None and hasattr(model_context, "device"):
+                            model_context.device = torch.device("cpu")
+                        with autocast_context(torch, "cpu", "fp32"):
+                            det = model.predict(pil, **kwargs)
+                        effective_device = "cpu-fallback"
+                        precision = "fp32"
             groups = detect_native_1152_groups(det, (orig_h, orig_w), (orig_h, orig_w))
         return {
             "groups": encode_groups(groups),
             "counts": [len(group) for group in groups],
             "device": effective_device,
+            "precision": precision,
             "model_variant": variant,
             "mr_groups": True,
             "model_cache_hit": model_cache_hit,
