@@ -23,6 +23,7 @@ from . import roundtrip_imported_clean as imported_clean
 from . import roundtrip_detect_clean as detect_clean
 from . import roundtrip_project
 from .roundtrip_queue_filter import RoundtripQueueFilter
+from .io_utils import natural_key as _natural_key
 from .graphics_zoom import GraphicsZoomController
 from .gui_components import StableComboBox, PageNumberControl
 from .reader_navigation import ReaderWheel
@@ -155,10 +156,18 @@ class RoundtripTask(QThread):
         self.jobs=jobs
         self.out=out
         self.model=model
-        self.interrupted=False
+        self._interrupted=False
+
+    @property
+    def interrupted(self):
+        return self._interrupted or self.isInterruptionRequested()
+
+    @interrupted.setter
+    def interrupted(self,value):
+        self._interrupted=bool(value)
 
     def requestInterruption(self):
-        self.interrupted=True
+        self._interrupted=True
         super().requestInterruption()
 
     def _ready_model_session(self):
@@ -1215,6 +1224,7 @@ class RoundtripPage(QWidget):
         self._guide_replaced=0
         self._hidden_error=False
         self._build()
+        self.setAcceptDrops(True)
         # Esc must exit brush painting even when focus is on a slider,
         # spin box or button (canvas-only key handling missed those).
         self._brush_escape=QShortcut(QKeySequence(Qt.Key.Key_Escape),self)
@@ -2817,10 +2827,10 @@ class RoundtripPage(QWidget):
         except (ValueError,OSError) as exc:self.say('无法新建工作区：'+str(exc))
 
     def pick_originals(self):
-        path,_=QFileDialog.getOpenFileName(self,'导入一张漫画原图',str(self.settings.value('source_directory','')),IMAGE_FILTER)
-        if path:
-            self.settings.setValue('source_directory',str(Path(path).parent))
-            added=self.add_paths([path])
+        paths,_=QFileDialog.getOpenFileNames(self,'导入漫画原图（可多选，任意张数）',str(self.settings.value('source_directory','')),IMAGE_FILTER)
+        if paths:
+            self.settings.setValue('source_directory',str(Path(paths[0]).parent))
+            added=self.add_paths(sorted(paths,key=lambda x:_natural_key(Path(x))))
             if added:self.book.setCurrentItem(self.pages[added[0]]['item'])
 
     def pick_folder(self):
@@ -2831,6 +2841,25 @@ class RoundtripPage(QWidget):
                 added=self.add_paths(service.image_files(folder),project_name=Path(folder).name)
                 if added:self.book.setCurrentItem(self.pages[added[0]]['item'])
             except OSError as e:self.say(str(e))
+
+    def dragEnterEvent(self,event):
+        urls=event.mimeData().urls() if event.mimeData() else []
+        if urls and any(u.isLocalFile() for u in urls):event.acceptProposedAction()
+        else:event.ignore()
+
+    def dropEvent(self,event):
+        paths=[]
+        for url in event.mimeData().urls():
+            if not url.isLocalFile():continue
+            local=Path(url.toLocalFile())
+            if local.is_dir():
+                try:paths.extend(service.image_files(local))
+                except Exception:pass
+            elif local.is_file():paths.append(local)
+        if not paths:event.ignore();return
+        event.acceptProposedAction()
+        added=self.add_paths(sorted(paths,key=lambda x:_natural_key(Path(x))))
+        if added:self.book.setCurrentItem(self.pages[added[0]]['item'])
 
     def _install_sources(self,paths,*,initial_index=0):
         added=[]
@@ -2857,7 +2886,7 @@ class RoundtripPage(QWidget):
             self.say('没有可导入的图片；工作区未变。')
             return []
         from .io_utils import natural_key
-        if project_name:valid.sort(key=natural_key)
+        valid.sort(key=natural_key)  # any number of originals, natural order
         try:
             if self.dest is None:
                 self.set_destination(ws.create(self._workspace_root(),project_name or valid[0].stem))
@@ -4147,7 +4176,7 @@ class RoundtripPage(QWidget):
         if getattr(self,'_draw_kind',None)=='translation_brush':
             brush_section='result' if getattr(self,'_brush_on_result',False) else 'translation'
             if key!=brush_section:
-                self.end_draw()
+                self.exit_translation_brush()
         scroll,_=self.repair_sections[key]
         self.repair_stack.setCurrentWidget(scroll)
         self.repair_section_buttons[key].setChecked(True)
@@ -4252,7 +4281,10 @@ class RoundtripPage(QWidget):
                 self._arm_clean_repair()
                 self.say('已取消这次选区，仍在修复模式。完成后点「确认修复」。')
             return
+        was_brush=getattr(self,'_draw_kind',None) in ('translation_brush','restore_original','add_donor_only')
         self.end_draw()
+        if was_brush:
+            self._sync_translation_brush();self.overlay()
 
     def confirm_clean_repair(self):
         if not self.clean_repair_active() or self._task is not None:return
@@ -6443,7 +6475,7 @@ class RoundtripPage(QWidget):
         if getattr(self,'_draw_kind',None)=='translation_brush':
             self.exit_translation_brush()
         elif getattr(self,'_draw_kind',None):
-            self.end_draw()
+            self.end_draw();self.overlay()
 
     def exit_translation_brush(self):
         """Leave brush painting and restore ordinary select/pan."""
@@ -6452,6 +6484,10 @@ class RoundtripPage(QWidget):
         was_result=bool(getattr(self,'_brush_on_result',False))
         self.end_draw()
         self._sync_translation_brush()
+        # Entering the brush cleared overlay boxes/pick state; rebuild the
+        # purple placement boxes so selection editing works again.
+        self.overlay()
+        if hasattr(self,'_sync_move_ink_button'):self._sync_move_ink_button()
         self.say('已退出成品修整。' if was_result else '已退出译图笔刷。')
 
     def start_translation_brush(self,kind,*,result=False):

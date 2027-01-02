@@ -2294,13 +2294,16 @@ def render_move_scale(state: dict, offset, scale_pct) -> dict:
     if (c - a, d - b) != (x1 - x0, y1 - y0):
         # Premultiplied resize: resizing colour and alpha separately lets
         # background paper bleed into thin strokes; premultiplying keeps
-        # stroke colour pure and alpha as true coverage.
-        interp = cv2.INTER_AREA if scale < 100 else cv2.INTER_LINEAR
-        t0 = (alpha.astype(np.float32) / 255.0)[..., None]
-        premul = cv2.resize(content.astype(np.float32) * t0, (c - a, d - b),
-                            interpolation=interp)
-        alpha = cv2.resize(alpha, (c - a, d - b), interpolation=interp)
-        t1 = np.maximum(alpha.astype(np.float32) / 255.0, 1e-6)[..., None]
+        # stroke colour pure and alpha as true coverage.  Use the shared
+        # lettering sampler (rev4 coverage-blend, no sharpening):
+        # area/linear resampling greys small glyph strokes at any scale,
+        # which reads as blur even for a 1% change.
+        from .roundtrip_resampling import resize_ink
+        alpha_f = alpha.astype(np.float32) / 255.0
+        alpha_out, premul = resize_ink(alpha_f, content.astype(np.float32),
+                                      (c - a, d - b), scale)
+        alpha = np.rint(np.clip(alpha_out, 0, 1) * 255).astype(np.uint8)
+        t1 = np.maximum(alpha_out, 1e-6)[..., None]
         content = np.clip(premul / t1, 0, 255).astype(np.uint8)
     # Clip the destination to the page; source crop follows the same slice.
     pa, pb = max(0, a), max(0, b)
